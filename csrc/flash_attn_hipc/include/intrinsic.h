@@ -196,6 +196,19 @@ __forceinline__ __device__ void inline_buffer_store_dword(const DataType v_data,
 }
 
 template<class DataType, const int shfl_count>
+__forceinline__ __device__ void inline_buffer_store_dwordx2(const DataType v_data, const int &v_offset, const vec4_uint global_addr, const int &s_offset, const int s_constant=0) {
+
+  int v_offset_bytes = v_offset << shfl_count;
+  int s_offset_bybes = s_offset << shfl_count;
+  const int s_constant_bytes = s_constant << shfl_count;
+
+  asm volatile(
+      "buffer_store_dwordx2 %0, %1, %2, %3, offen offset:%4 \n"
+      :: "v"(v_data), "v"(v_offset_bytes), "s"(global_addr), "s"(s_offset_bybes), "B"(s_constant_bytes)
+      :);
+}
+
+template<class DataType, const int shfl_count>
 __forceinline__ __device__ void inline_buffer_store_dwordx4(const DataType v_data, const int &v_offset, const vec4_uint global_addr, const int &s_offset, const int s_constant=0) {
 
   int v_offset_bytes = v_offset << shfl_count;
@@ -219,6 +232,23 @@ __forceinline__ __device__ void inline_buffer_store_dword_glc_slc(DataType v_dat
   asm volatile(
       "buffer_store_dword %0, %1, %2, %3, offen  offset:%4  glc slc\n"
       :: "v"(v_data), "v"(v_offset_bytes), "s"(global_addr), "s"(s_offset_bybes), "B"(s_constant_bytes)
+      :);
+#endif
+}
+
+template<class DataType, const int shfl_count>
+__forceinline__ __device__ void inline_buffer_store_dwordx2_glc_slc(
+        DataType v_data, int &v_offset, vec4_uint global_addr,
+        int &s_offset, const int s_constant = 0) {
+  const int v_offset_bytes = v_offset << shfl_count;
+  const int s_offset_bytes = s_offset << shfl_count;
+  const int s_constant_bytes = s_constant << shfl_count;
+
+#if !defined(__gfx916__) && !defined(__gfx926__)
+  asm volatile(
+      "buffer_store_dwordx2 %0, %1, %2, %3, offen offset:%4 glc slc\n"
+      :: "v"(v_data), "v"(v_offset_bytes), "s"(global_addr),
+         "s"(s_offset_bytes), "B"(s_constant_bytes)
       :);
 #endif
 }
@@ -269,6 +299,43 @@ __forceinline__  __device__ void  inline_ds_read2_b32_no_wait_bytes(const int &l
       : "v"(lds_offset), "B"(offset1)
       :);
 }
+
+// Use one VGPR LDS base plus an SGPR offset to reduce unrolled address registers.
+template<typename dwordx2>
+__forceinline__  __device__ void  inline_ds_read2_b32_no_wait_bytes_offset(
+    const int lds_base, const int byte_offset, dwordx2& reg_val, const int offset1) {
+  int lds_addr;
+  asm volatile(
+      "v_add_u32_e32 %0, %3, %2\n"
+      "ds_read2_b32 %1, %0 offset0:0 offset1:%4\n"
+      : "=&v"(lds_addr), "=v"(reg_val)
+      : "v"(lds_base), "s"(byte_offset), "B"(offset1)
+      :);
+}
+
+
+template<int kOffset0Dwords, int kOffset1Dwords, typename Dwordx2>
+__forceinline__ __device__ void inline_ds_read2_b32_imm(const int lds_addr, Dwordx2 &reg_val) {
+    asm volatile("ds_read2_b32 %0, %1 offset0:%2 offset1:%3\n"
+                 : "=v"(reg_val)
+                 : "v"(lds_addr), "n"(kOffset0Dwords), "n"(kOffset1Dwords));
+}
+
+
+#if defined(__gfx936__) || defined(__gfx938__)
+template <typename Dst>
+__forceinline__ __device__ void inline_ds_read_m32x16_b16_alt(const int lds_addr, Dst &reg_val) {
+    auto packed = __builtin_amdgcn_ds_read_m32x16f16_alt(
+        (__attribute__((address_space(3))) __fp16*)lds_addr, short(0));
+    reg_val = *reinterpret_cast<Dst*>(&packed);
+}
+#else
+// Parsing stub for architectures without this matrix-load path.
+template <typename Dst>
+__forceinline__ __device__ void inline_ds_read_m32x16_b16_alt(const int, Dst &reg_val) {
+    reg_val = Dst{};
+}
+#endif
 
 
 template<typename DataType>

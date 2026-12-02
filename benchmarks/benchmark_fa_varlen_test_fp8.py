@@ -1,7 +1,6 @@
 import csv
 import pickle
 import math
-import argparse
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -18,35 +17,24 @@ from flash_attn import flash_attn_varlen_func
 # ws = wb.active
 
 
-parser = argparse.ArgumentParser(description='test')
-parser.add_argument('--prof', default=False, action='store_true', help='prof or not')
-parser.add_argument('--fwd', default=False, action='store_true', help='only run fwd')
-args = parser.parse_args()
 
+def flops(batch, seqlen_q, seqlen_kv, headdim, nheads, causal, mode="fwd"):
+    assert mode in ("fwd", "bwd", "fwd_bwd")
+    if causal:
+        m = min(seqlen_q, seqlen_kv)
+        pairs = m * (2 * seqlen_kv - m + 1) // 2
+    else:
+        pairs = seqlen_q * seqlen_kv
 
-def flops(batch, seqlen, nheads, seqlen_k, nheads_kv, headdim, headdimv, causal, mode="fwd"):
-    assert mode in ["fwd", "bwd", "fwd_bwd"]
-    # f = 4 * batch * seqlen**2 * nheads * headdim // (2 if causal else 1)
-    f = 2 * batch * seqlen * seqlen_k * nheads * (headdim + headdimv) // (2 if causal else 1)
-    return f if mode == "fwd" else (2.5 * f if mode == "bwd" else 3.5 * f)
-def bytegb(batch, seqlen, nheads, seqlen_k, nheads_kv, headdim, headdimv, causal):
-   
-    b =  ((batch *seqlen* nheads * headdim + batch *seqlen_k* nheads_kv * headdim + batch *seqlen_k* nheads_kv * headdimv) * (torch.finfo(torch.float8_e4m3fn).bits // 8) + (batch * seqlen * nheads * headdimv) * (torch.finfo(torch.float16).bits // 8))// (2 if causal else 1)
-    return b 
+    fwd_flops = 4 * batch * nheads * headdim * pairs
+    return fwd_flops * {"fwd": 1, "bwd": 2.5, "fwd_bwd": 3.5}[mode]
 
 def efficiency(flop, time):
     return (flop / time / 10**12) if not math.isnan(time) else 0.0
 
-def efficiency_bytes(byte, time):
-    return (byte / time / 10**9) if not math.isnan(time) else 0.0
-
 def time_forward(func, *args, **kwargs):
     time_f, time_b = benchmark_forward(func, *args, **kwargs)
     return time_b.mean
-
-def time_fwd_bwd(func, *args, **kwargs):
-    time_f, time_b = benchmark_fwd_bwd(func, *args, **kwargs)
-    return time_f[1].mean, time_b[1].mean
 
 def padding_bmhk(t):   # BMHK 
     # print(f"padding..")
@@ -55,133 +43,115 @@ def padding_bmhk(t):   # BMHK
     # print(f"{t_tmp.shape=}, {t_tmp.stride()=}")
     return t_tmp
 
-repeats = 30
+repeats = 10
 device = 'cuda'
 dtype = torch.float8_e4m3fn
+# dtype = torch.float16
+# bs_seqlen_vals = [(1,128), (1, 1024), (1, 2048), (1, 4096), (1, 6144), (1, 8192), (1, 10*1024), (1, 12*1024), (1, 16*1024), (1, 32*1024), (1, 64*1024)]
+# bs_seqlen_vals = [(1, 1024), (1, 2048), (1, 4096), (1, 8192), (1, 16*1024), (1, 32*1024)]
+# bs_seqlen_vals = [(1, 37760),(2, 59808)]
+# bs_seqlen_vals = [(4, 2048),(4, 4096),(2, 8192)]
+# bs_seqlen_vals = [(1, 32768, 32768)]
+bs_seqlen_vals = [(1, 8192, 8192),(1, 8192, 32768),(1, 32768, 32768)]
+# bs_seqlen_vals += [(8, 1024), (8, 2048), (8, 4096), (8, 8192), (8, 16*1024), (8, 32*1024)]
+# bs_seqlen_vals += [(16, 2049), (32, 1024), (64, 512), (128, 256), (256, 128)]
+causal_vals = [False,True]
+# causal_vals = [True]
+headdim_vals = [128,256]
+# causal_vals = [False]
+# headdim_vals = [128]
+# nheads_vals = [(32, 2), (16, 1), (8, 1), (32, 8),
+#     (32, 32), (16, 16), (8, 8), (4, 4), (40, 40),
+#     (20, 20), (10, 10), (5, 5), (32, 4), (16, 2), (16, 16), 
+#     (14, 2), (7, 1), (20, 4), (10, 2), (5, 1)]
+nheads_vals=[(8,1)]
+# nheads_vals=[(16,2),(14,14)]
+# nheads_vals=[(8,1)]
 dropout_p =0.0
 pad=0
 methods = (["Flash2"])
 results = []
+csv_fieldnames = [
+    'causal', 'headdim', 'batch_size', 'nheads_q', 'nheads_k',
+    'seqlen_q', 'seqlen_kv', 'dtype', 'fwd_TFLOPS', 'fwd_time_ms',
+]
 time_f = {}
 time_b = {}
 time_f_b = {}
 speed_f = {}
 speed_b = {}
 speed_f_b = {}
-gb_s = {}
 
-fwdOnly = True
+# ws.append(['batch_size', 'total_q', 'total_kv', 'nheads_q', 'num_heads_kv', 'causal', 'dim', 'dtype', 'tflops', 'time(ms)'])
 
-# ws.append(['batch_size', 'total_q', 'total_kv', 'nheads_q', 'num_heads_kv', 'causal', 'dim', 'dimv', 'dtype', 'tflops', 'time(ms)'])
-test_size = [
-    (32, 512, 16, 512, 16, 128, 128, False),
-    (16, 1024, 16, 1024, 16, 128, 128, False),
-    (8, 2048, 16, 2048, 16, 128, 128, False),
-    (4, 4096, 16, 4096, 16, 128, 128, False),
-    (2, 8192, 16, 8192, 16, 128, 128, False),
-    (1, 16384, 16, 16384, 16, 128, 128, False),
-    (32, 512, 16, 512, 16, 128, 128, True),
-    (16, 1024, 16, 1024, 16, 128, 128, True),
-    (8, 2048, 16, 2048, 16, 128, 128, True),
-    (4, 4096, 16, 4096, 16, 128, 128, True),
-    (2, 8192, 16, 8192, 16, 128, 128, True),
-    (1, 16384, 16, 16384, 16, 128, 128, True),
+for batch_size, seqlen_q, seqlen_kv in bs_seqlen_vals:
+    for causal in causal_vals:
+        for headdim in headdim_vals:
+            for nheads_q, nheads_k in nheads_vals:
+                config = (causal, headdim, batch_size, seqlen_q, seqlen_kv, nheads_q, nheads_k)
+                q = torch.randn(batch_size,seqlen_q, nheads_q , headdim, device=device, dtype=torch.bfloat16, requires_grad=False).to(dtype)
+                k = torch.randn(batch_size,seqlen_kv, nheads_k, headdim, device=device, dtype=torch.bfloat16, requires_grad=False).to(dtype)
+                v = torch.randn(batch_size,seqlen_kv, nheads_k, headdim, device=device, dtype=torch.bfloat16, requires_grad=False).to(dtype)
+                q = padding_bmhk(q)
+                k = padding_bmhk(k)
+                v = padding_bmhk(v)
+                # # print(q.shape)
+                # print(q.stride())
+                q = q.reshape(batch_size*seqlen_q, nheads_q, headdim)
+                k = k.reshape(batch_size*seqlen_kv, nheads_k, headdim)
+                v = v.reshape(batch_size*seqlen_kv, nheads_k, headdim)
 
-]
+                # print(q.shape)
+                # print(q.stride())
+                # print(k.shape)
+                # print(k.stride())
+                # print(v.shape)
+                # exit(-1)
+                cu_seqlens = torch.arange(0, (batch_size + 1) * seqlen_q, step=seqlen_q, dtype=torch.int32,
+                                    device=device)
 
-if args.prof:
-    repeats = 1
-    test_size = [test_size[-3]]
-for batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal in test_size:
-    config = (batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal)
-    q = torch.randn(batch_size, total_q, nheads_q , headdim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(batch_size, total_kv, nheads_k, headdim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(batch_size, total_kv, nheads_k, headdimv, device=device, dtype=torch.bfloat16, requires_grad=True)
-    # q = padding_bmhk(q)
-    # k = padding_bmhk(k)
-    # v = padding_bmhk(v)
-    # # print(q.shape)
-    # print(q.stride())
-    q = q.reshape(batch_size*total_q, nheads_q, headdim)
-    k = k.reshape(batch_size*total_kv, nheads_k, headdim)
-    v = v.reshape(batch_size*total_kv, nheads_k, headdimv)
+                cu_seqlens_k = torch.arange(0, (batch_size + 1) * seqlen_kv, step=seqlen_kv, dtype=torch.int32,
+                                    device=device)
+                f = time_forward(
+                    flash_attn_varlen_func, q, k, v, cu_seqlens, cu_seqlens_k, seqlen_q, seqlen_kv, dropout_p,
+                    causal=causal, repeats=repeats, verbose=False
+                )
 
-    q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+                time_f[config, "Flash2"] = f
+                print(f"### causal={causal}, headdim={headdim}, batch_size={batch_size}, nheads_q={nheads_q}, nheads_k={nheads_k}, seqlen_q={seqlen_q} , seqlen_kv={seqlen_kv} ###")
+                for method in methods:
+                    # time_f_b[config, method] = time_f[config, method] + time_b[config, method]
+                    speed_f[config, method] = efficiency(
+                        flops(batch_size, seqlen_q, seqlen_kv, headdim, nheads_q, causal, mode="fwd"),
+                        time_f[config, method]
+                    )
 
-    # FP8 descale contract: only None or a one-element 1.0 placeholder.
-    q_descale, k_descale, v_descale = None, None, None
+                    print(
+                        f"{method} fwd: {speed_f[config, method]:.2f} TFLOPs/s,  {time_f[config, method]*1000:.2f} ms"
+                        # f"bwd: {speed_b[config, method]:.2f} TFLOPs/s, "
+                        # f"fwd + bwd: {speed_f_b[config, method]:.2f} TFLOPs/s"
+                    )
 
-    # print(q.shape)
-    # print(q.stride())
-    # print(k.shape)
-    # print(k.stride())
-    # print(v.shape)
-    # exit(-1)
-    cu_seqlens = torch.arange(0, (batch_size + 1) * total_q, step=total_q, dtype=torch.int32,
-                        device=device)
+                    results.append({
+                        'causal': causal,
+                        'headdim': headdim,
+                        'batch_size': batch_size,
+                        'nheads_q': nheads_q,
+                        'nheads_k': nheads_k,
+                        'seqlen_q': seqlen_q,
+                        'seqlen_kv': seqlen_kv,
+                        'dtype': str(dtype).replace('torch.', ''),
+                        'fwd_TFLOPS': speed_f[config, method],
+                        'fwd_time_ms': time_f[config, method] * 1000,
+                    })
 
-    if fwdOnly:
-        f = time_forward(
-            flash_attn_varlen_func, q, k, v, cu_seqlens, cu_seqlens, total_q, total_kv, dropout_p,
-            causal=causal,q_descale=q_descale,k_descale=k_descale,v_descale=v_descale, repeats=repeats, verbose=False
-        )
-        time_f[config, "Flash2"] = f
-    else:
-        f, b = time_fwd_bwd(flash_attn_varlen_func, q, k, v, cu_seqlens, cu_seqlens, total_q, total_kv, dropout_p,
-            causal=causal, repeats=repeats, verbose=False)
-        time_f[config, "Flash2"] = f
-        time_b[config, "Flash2"] = b
-    print(f"### causal={causal}, headdim={headdim}, headdimv={headdimv}, batch_size={batch_size}, nheads_q={nheads_q}, nheads_k={nheads_k}, total_q={total_q}, total_kv={total_kv} ###")
-    for method in methods:
-        # time_f_b[config, method] = time_f[config, method] + time_b[config, method]
-        speed_f[config, method] = efficiency(
-            flops(batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal, mode="fwd"),
-            time_f[config, method]
-        )
-        gb_s[config, method] = efficiency_bytes(
-            bytegb(batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal),
-            time_f[config, method]
-        )
-        if fwdOnly:
-            print(
-                f"{method} fwd: {speed_f[config, method]:.2f} TFLOPs/s, {gb_s[config, method]:.2f} GB/s, {time_f[config, method] * 1000:.2f} ms. "
-            )
-        else:
-            time_f_b[config, method] = time_f[config, method] + time_b[config, method]
-            speed_b[config, method] = efficiency(
-                flops(batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal, mode="bwd"),
-                time_b[config, method]
-            )
-            speed_f_b[config, method] = efficiency(
-                flops(batch_size, total_q, nheads_q, total_kv, nheads_k, headdim, headdimv, causal, mode="fwd_bwd"),
-                time_f_b[config, method]
-            )
-            print(
-                f"{method} fwd: {speed_f[config, method]:.2f} TFLOPs/s, {time_f[config, method] * 1000:.2f} ms. "
-                f"bwd: {speed_b[config, method]:.2f} TFLOPs/s, {time_b[config, method] * 1000:.2f} ms. "
-                f"fwd + bwd: {speed_f_b[config, method]:.2f} TFLOPs/s, {time_f_b[config, method] * 1000:.2f} ms. "
-            )
-
-        results.append({
-            'causal': causal,
-            'headdim': headdim,
-            'headdimv': headdimv,
-            'batch_size': batch_size,
-            'nheads_q': nheads_q,
-            'nheads_k': nheads_k,
-            'total_q': total_q,
-            'total_kv': total_kv,
-            'fwd_TFLOPS': speed_f[config, method],
-            'fwd_GBps': gb_s[config, method],
-            'fwd_time_ms': time_f[config, method] * 1000,
-        })
-
-        # ws.append([batch_size, seqlen, seqlen, nheads_q, nheads_k, causal, headdim, "float16", round(speed_f[config, method], 2), round(time_f[config, method]*1000, 2)])
-        # exit(0)
+                    # ws.append([batch_size, seqlen, seqlen, nheads_q, nheads_k, causal, headdim, "float16", round(speed_f[config, method], 2), round(time_f[config, method]*1000, 2)])
+                    # exit(0)
 
 # wb.save("varlen_64_32_4_018a7dd_waq.xlsx")
 
 with open('benchmark_fa_varlen_test_fp8.csv', 'w', newline='') as csvfile:
-    writer = csv.DictWriter(csvfile, fieldnames=list(results[0]))
+    writer = csv.DictWriter(csvfile, fieldnames=csv_fieldnames)
     writer.writeheader()
     writer.writerows(results)
+print(f"Results saved to benchmark_fa_varlen_test_fp8.csv ({len(results)} rows)")

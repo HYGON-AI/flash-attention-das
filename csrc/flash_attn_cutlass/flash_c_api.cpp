@@ -110,9 +110,17 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split
             }
             });      
         }
+        else if (params.d == 256)
+        {
+            TORCH_CHECK(params.num_splits <= 1 && !force_split_kernel,
+                        "CUTLASS FP8 head dim 256 does not support split KV");
+            BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+                run_mha_fwd_<elem_type, 256, Is_causal>(params, stream);
+            });
+        }
         else
         {
-            TORCH_CHECK(false, "fa fp8 only support dim=128");
+            TORCH_CHECK(false, "CUTLASS FP8 supports head dim 128 or 256");
         }
     }
     else

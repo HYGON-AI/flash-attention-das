@@ -971,7 +971,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
     static constexpr bool Has_cp_async = Base::Has_cp_async;
     using SmemCopyAtom = typename Base::SmemCopyAtom;
     using SmemCopyAtomTransposed = typename Base::SmemCopyAtomTransposed;
-
     static constexpr bool kLongContext = kLongContext_;
     static constexpr bool Share_Q_K_smem = true;
 
@@ -1114,8 +1113,12 @@ struct Flash_fwd_kernel_16x64_prefetch_traits_fp8 : public Base {
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
 };
 
-
-
+template<typename T, typename TOut>
+struct Flash_fwd_kernel_128x128_traits_fp8
+    : Flash_fwd_kernel_16x64_prefetch_traits_fp8<128, 128, 64, 4, T, TOut, 3> {
+    static constexpr int kBlockN = 128;
+    // The inherited 16 KiB LDS allocation holds two reusable 64-token slices.
+};
 
 
 template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, typename elem_type=hytlass::half_t,
@@ -1178,11 +1181,12 @@ struct Flash_fwd_kernel_16x64_prefetch_traits_dim96 : public Base {
     static constexpr int kSmemVSize = size(SmemLayoutVsplit{}) * sizeof(Element);
     static constexpr int kSmemSize = std::max(kSmemKSize, kSmemVSize);
     
-    using GmemLayoutAtom = Layout<Shape <_32, _8>, Stride< _8, _1>>;
+    using GmemLayoutAtom = Layout<Shape<_64, _4>, Stride<_4, _1>>;
     using GmemTiledCopyO = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, Element>{},
                         GmemLayoutAtom{},
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
+    static_assert(kHeadDimV % decltype(hute::tile_size<1>(GmemTiledCopyO{}))::value == 0);
 };
 
 template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, typename elem_type=hytlass::half_t,
@@ -1660,8 +1664,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits_dim256 : public Base {
     using SmemCopyAtomTransposed = typename Base::SmemCopyAtomTransposed;
 
     static constexpr bool Share_Q_K_smem = true;
-    static constexpr bool kPrefetchNextK = false;
-
     // The number of threads.
     static constexpr int kNWarps = kNWarps_;
     static constexpr int kNThreads = kNWarps * 64;
@@ -1717,12 +1719,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits_dim256 : public Base {
         make_tiled_copy(Copy_Atom<DefaultCopy, Element>{},
                         GmemLayoutAtom{},
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
-};
-
-template<typename T>
-struct Flash_fwd_kernel_gfx936_d256_pipeline_traits
-    : Flash_fwd_kernel_16x64_prefetch_traits_dim256<256, 128, 64, 4, T, 3> {
-    static constexpr bool kPrefetchNextK = true;
 };
 
 template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, typename elem_type=hytlass::half_t,
@@ -1809,6 +1805,8 @@ struct Flash_bwd_kernel_traits : public Base {
 
     static constexpr bool Is_V_in_regs = Is_V_in_regs_;
     static constexpr bool No_double_buffer = No_double_buffer_;
+    static constexpr bool Share_P_dS_smem = false;
+    static constexpr bool Prefetch_Dkv = false;
 
     // The number of threads.
     static constexpr int kNWarps = kNWarps_;

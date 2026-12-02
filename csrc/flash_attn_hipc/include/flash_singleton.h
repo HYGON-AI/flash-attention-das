@@ -17,6 +17,21 @@ __attribute__((weak)) int getArch() {
     return gcn_arch;
 }
 
+// Cache the architecture id to avoid a device query per launch.
+inline int attnmask_arch_id() {
+    static const int arch_id = getArch();
+    return arch_id;
+}
+
+// The native hdim16 fwd/bwd path is shared by gfx936 (BW) and gfx938.
+static inline bool is_hdim16_supported_arch(int arch) {
+    return arch == 936 || arch == 938;
+}
+
+static inline bool is_hdim16_supported_arch() {
+    return is_hdim16_supported_arch(getArch());
+}
+
 
 enum class FAFUNC {
     FORWARD,
@@ -31,6 +46,8 @@ public:
     int gcn_arch;
     int cu_count;
     size_t lds_size;
+    // Legacy kernels need separate Q/K/V LDS buffers.
+    size_t lds_size_legacy = 0;
     // 获取单实例对象
     static DeviceProperties& GetInstance() {
         static DeviceProperties instance; // 内部静态变量实现单例
@@ -60,6 +77,22 @@ private:
             else if (gcn_arch == 930) {
                 this->lds_size = 32 * 1024;
             }
+            if (gcn_arch == 936 || (gcn_arch == 938 && !MLS_Enabled)) {
+                // Shared Q/K/V LDS needs only the largest staging footprint.
+                constexpr int kNewStages = (Kernel_traits::STAGES >= 2) ? 2 : 1;
+                constexpr size_t q_new =
+                    2 * (Kernel_traits::kBlockM / 32) * 32 * 32 * sizeof(typename Kernel_traits::Element);
+                constexpr size_t k_new =
+                    kNewStages * 32 * Kernel_traits::kHeadDim * sizeof(typename Kernel_traits::Element);
+                constexpr size_t v_new =
+                    kNewStages * 32 * Kernel_traits::kHeadDimV * sizeof(typename Kernel_traits::Element);
+                this->lds_size = std::max(q_new, std::max(k_new, v_new));
+            }
+            // Retain the separate-buffer LDS size for legacy kernels.
+            this->lds_size_legacy =
+                (gcn_arch == 930) ? (32 * 1024)
+                                  : std::max(Kernel_traits::q_smem_size,
+                                             Kernel_traits::v_smem_size * 2 + Kernel_traits::k_smem_size * 2);
             if (do_fa_debug and std::strcmp(fa_debug, "2")) {
                 printf("gcn_arch: %d\nq_smem_size: %ld\nk_smem_size: %ld\nv_smem_size: %ld\nshared memory size: %ld\ncu count: %d\n", this->gcn_arch, q_smem_size, k_smem_size, v_smem_size, this->lds_size, this->cu_count);
             }
@@ -79,6 +112,11 @@ private:
             /*尚未实现, 因为 kvcache 存在 reuse, lds 大小取决于 reuse 大小*/
         }
 
+        // Other stages use a single LDS footprint.
+        if constexpr (Func != FAFUNC::FORWARD) {
+            this->lds_size_legacy = this->lds_size;
+        }
+
         // 指定 CU 数目, 会影响负载均衡的效果
         const char* fa_enforce_cu_count = std::getenv("FA_ENFORCE_CU");
         if (fa_enforce_cu_count not_eq nullptr) {
@@ -94,6 +132,7 @@ private:
            int tmp = std::atoi(fa_enforce_lds_size);
            if (tmp > 0) {
                this->lds_size = tmp * 1024;
+               this->lds_size_legacy = tmp * 1024;
                if (do_fa_debug) printf("lds size is enfored to be %ld KB!\n", this->lds_size);
            }
         }

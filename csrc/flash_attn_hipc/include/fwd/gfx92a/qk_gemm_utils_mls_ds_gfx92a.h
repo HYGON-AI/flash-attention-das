@@ -85,12 +85,15 @@ __forceinline__ __device__ void prefetch_k_to_lds_mls_ds_gfx92a(
     #pragma unroll
     for (int n_loop = 0; n_loop < kBlockN / WARP_N; ++n_loop) {
         vec4_uint k_srsrc;
-        *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(*(uint64_t*)&k_ptr + (n_loop * WARP_N * seqlen_k_stride + warp_id * 32) * ELEMENT_BYTES);
+        const int k_row = n_loop * WARP_N;
+        const int nm_filter = k_row + 32 - max_seq_k_offset;
+        const bool has_tail = max_seq_k_offset % kBlockN != 0;
+        // gfx92a 只有 5-bit filter, 编不出 32; 全空行回退到第一个 warp 的 row.
+        const int k_load_row = has_tail && nm_filter >= 32 ? 0 : k_row;
+        const int k_filter = inline_min_max<0, 31>(k_load_row + 32 - max_seq_k_offset);
+        *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(*(uint64_t*)&k_ptr + (k_load_row * seqlen_k_stride + warp_id * 32) * ELEMENT_BYTES);
         k_srsrc[2] = seqlen_k_stride;
-        if constexpr (true) {
-            int nm_filter = inline_min_max<0, 32>(n_loop * WARP_N + 32 - max_seq_k_offset);
-            k_srsrc[3] = max_seq_k_offset % kBlockN == 0x0 ? 0: nm_filter << 8;
-        }
+        k_srsrc[3] = has_tail ? k_filter << 8 : 0;
         int lds_offset = (n_loop * WARP_N * kHeadDim + warp_id * 32 * 32) * ELEMENT_BYTES;
         inline_matrix_load_32x32_b16_lds_trans<0, 0>(k_lds, k_srsrc, lds_offset, 0);
     }

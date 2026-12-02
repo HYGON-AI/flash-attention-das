@@ -14,16 +14,23 @@
 #include <block_info.h>
 #include <kernel_traits.h>
 #include <bwd/flash_attention_bwd.h>
+#include <bwd/dot_do_o_hdim16.h>
+#include <bwd/flash_attention_dv_dk_bwd_hdim16.h>
+#include <bwd/flash_attention_dq_bwd_hdim16.h>
 
 template<bool Clear_dQaccum=true, bool Is_even_MN, class Element, class ElementAccumType,  int kBlockM_, int kBlockN_, int WARP_M_, int WARP_N_, int kHeadDim_, int STAGES_, bool USE_BSHD_LAYOUT, typename Params>
 __global__ void  __launch_bounds__(256,1) flash_bwd_dot_do_o_kernel(Params params) {
-    #if defined(__gfx946__)
-    compute_dot_do_o_gfx946<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
-    #elif defined(__gfx938__)
-    compute_dot_do_o_gfx938<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
-    #else
-    compute_dot_do_o<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
-    #endif
+    if constexpr (kHeadDim_ == 16) {
+        compute_dot_do_o_hdim16<true, Is_even_MN, Element, ElementAccumType, kBlockM_, 16, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
+    } else {
+        #if defined(__gfx946__)
+        compute_dot_do_o_gfx946<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
+        #elif defined(__gfx938__)
+        compute_dot_do_o_gfx938<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
+        #else
+        compute_dot_do_o<true, Is_even_MN, Element, ElementAccumType, kBlockM_, kBlockN_, WARP_M_, WARP_N_, kHeadDim_, STAGES_, USE_BSHD_LAYOUT>(params);
+        #endif
+    }
 }
 
 template<class Element, class ElementAccumType, bool Is_dropout, bool Is_causal , bool Is_local, bool Is_even_MN, bool Is_even_store_N, bool Is_even_M, bool Is_even_K, bool Is_first, bool Is_last, bool Seq_parallel, bool Is_n_tail, int kBlockM_, int kBlockN_, int K, int K_v, int kBlockK_, int WARP_M_, int WARP_N_, bool USE_BSHD_LAYOUT, typename Params>
@@ -32,21 +39,25 @@ __global__ void  __launch_bounds__(256,1) flash_attention_dv_dk_bwd_kernel(Param
     const int bidb = bidbh / params.h;
     const int bidh = bidbh % params.h;
     const int n_block = Is_n_tail ? (params.seqlen_k - 1) / kBlockN_ : blockIdx.y;
-    #if defined(__gfx946__)
-    compute_dk_dv_1colblock_gfx946<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
-    #elif defined(__gfx938__)
-    if constexpr (!Is_dropout) {
-        if (params.cu_seqlens_q == nullptr && K == 128 && Is_even_K) {
-            compute_dk_dv_1colblock_gfx938<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+    if constexpr (K == 16) {
+        compute_dk_dv_1colblock_hdim16<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_M, Is_even_K, Is_first, Is_last, Seq_parallel, kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+    } else {
+        #if defined(__gfx946__)
+        compute_dk_dv_1colblock_gfx946<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+        #elif defined(__gfx938__)
+        if constexpr (!Is_dropout) {
+            if (params.cu_seqlens_q == nullptr && K == 128 && Is_even_K) {
+                compute_dk_dv_1colblock_gfx938<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+            } else {
+                compute_dk_dv_1colblock<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+            }
         } else {
             compute_dk_dv_1colblock<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
         }
-    } else {
+        #else
         compute_dk_dv_1colblock<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
+        #endif
     }
-    #else
-    compute_dk_dv_1colblock<Element, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_N, Is_even_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, USE_BSHD_LAYOUT>(params, bidb, bidh, n_block);
-    #endif
 }
 
 template<class ElementType, class ElementAccumType, bool Is_dropout, bool Is_causal , bool Is_local, bool Is_even_MN, bool Is_even_store_M, bool Is_even_K, bool Is_first, bool Is_last, bool Seq_parallel,  int kBlockM_, int kBlockN_, int K, int K_v, int kBlockK_, int WARP_M_, int WARP_N_, int STAGES, int USE_BSHD_LAYOUT, typename Params>
@@ -56,21 +67,25 @@ __global__ void  __launch_bounds__(256,1) flash_attention_dq_bwd_kernel(Params p
     const int bidh = bidbh % params.h;
 
     const int m_block = m_block_start - blockIdx.y;
-    #if defined(__gfx946__)
-    compute_dq_1colblock_gfx946<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
-    #elif defined(__gfx938__)
-    if constexpr (!Is_dropout) {
-        if (params.cu_seqlens_q == nullptr) {
-            compute_dq_1colblock_gfx938<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+    if constexpr (K == 16) {
+        compute_dq_1colblock_hdim16<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel, kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+    } else {
+        #if defined(__gfx946__)
+        compute_dq_1colblock_gfx946<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+        #elif defined(__gfx938__)
+        if constexpr (!Is_dropout) {
+            if (params.cu_seqlens_q == nullptr) {
+                compute_dq_1colblock_gfx938<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+            } else {
+                compute_dq_1colblock<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+            }
         } else {
             compute_dq_1colblock<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
         }
-    } else {
+        #else
         compute_dq_1colblock<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
+        #endif
     }
-    #else
-    compute_dq_1colblock<ElementType, float, Is_dropout, Is_causal, Is_local, Is_even_MN, Is_even_store_M, Is_even_K, Is_first, Is_last, Seq_parallel,  kBlockM_, kBlockN_, K, K_v, kBlockK_, WARP_M_, WARP_N_, STAGES, USE_BSHD_LAYOUT>(params, bidb, bidh, m_block);
-    #endif
 }
 
 template<bool Is_causal , bool Is_local, bool Is_dropout, typename Kernel_traits, bool Is_first, bool Is_last, bool Seq_parallel=false, bool USE_BSHD_LAYOUT, typename Flash_bwd_params>
@@ -97,6 +112,13 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, hipStream_t stream) {
     if constexpr (K <= 128) {
         if (instance.gcn_arch == 938 && params.cu_seqlens_q == nullptr) {
             sharedMemSize = (K == 128 && !Is_dropout) ? 16 * 1024 : 32 * 1024;
+        }
+    }
+    if constexpr (K == 16 && K_v == 16) {
+        // Long gfx936 sequences run faster with more resident CTAs: 11 KB
+        // allows 5 blocks/CU instead of 3 at the 21 KB default.
+        if (instance.gcn_arch == 936 && params.seqlen_q >= 2048) {
+            sharedMemSize = 11 * 1024;
         }
     }
     // std::cout << "sharedMemSize: " << (sharedMemSize/1024) << "KB" << std::endl;
@@ -185,9 +207,9 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, hipStream_t stream) {
     }
 
     {
-        constexpr int dk_dv_kBlockM = 32;
-        constexpr int dk_dv_kBlockN = 128;
-        constexpr int dk_dv_kBlockK = 32;
+        constexpr int dk_dv_kBlockM = (K == 16) ? 64 : 32;
+        constexpr int dk_dv_kBlockN = (K == 16) ? kBlockN_ : 128;
+        constexpr int dk_dv_kBlockK = (K == 16) ? 16 : 32;
         constexpr int dk_dv_WARP_M = 32;
         constexpr int dk_dv_WARP_N = 32;
         dim3 dimBlock;
@@ -246,8 +268,8 @@ void run_flash_bwd_seqk_parallel(Flash_bwd_params &params, hipStream_t stream) {
 
     {
          constexpr int dq_kBlockM = 128;
-         constexpr int dq_kBlockN = 32;
-         constexpr int dq_kBlockK = 32;
+         constexpr int dq_kBlockN = (K == 16) ? 64 : 32;
+         constexpr int dq_kBlockK = (K == 16) ? 16 : 32;
          constexpr int dq_WARP_M = 32;
          constexpr int dq_WARP_N = 32;
         int dq_kMThreads = (dq_kBlockM + dq_WARP_M-1)/dq_WARP_M * 64;
@@ -335,6 +357,16 @@ void run_mha_bwd_hdim32(Flash_bwd_params &params, hipStream_t stream, const bool
         run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 1, true, T>, true>(params, stream, configure);
     } else {
         run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 1, true, T>, false>(params, stream, configure);
+    }
+}
+
+template<typename T>
+void run_mha_bwd_hdim16(Flash_bwd_params &params, hipStream_t stream, const bool configure) {
+    using Kernel_traits = Flash_bwd_hdim16_kernel_traits<128, 128, 2, T>;
+    if (params.p_dropout < 1.f) {
+        run_flash_bwd<Kernel_traits, true>(params, stream, configure);
+    } else {
+        run_flash_bwd<Kernel_traits, false>(params, stream, configure);
     }
 }
 

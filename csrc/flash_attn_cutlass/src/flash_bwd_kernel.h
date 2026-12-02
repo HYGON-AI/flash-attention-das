@@ -113,6 +113,9 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
     constexpr int MMA_N_SdP = kBlockN / decltype(size<1>(SdP_TiledShape_MNK{}))::value;;
     constexpr int AtomLayoutMS = Kernel_traits::AtomLayoutMSdP;
     constexpr bool Double_buffer = !Kernel_traits::No_double_buffer;    // true
+    constexpr bool Prefetch_Dkv = Kernel_traits::Prefetch_Dkv;
+    static_assert(!Prefetch_Dkv || (Kernel_traits::Share_P_dS_smem
+        && Kernel_traits::kSmemdSSize <= Kernel_traits::kSmemKVSize / 2));
 
     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
     if (n_block * kBlockN >= binfo.actual_seqlen_k) return;
@@ -165,12 +168,15 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
     Tensor sKt = make_tensor(sK.data(), typename Kernel_traits::SmemLayoutKtransposed{});
     Tensor sKtNoSwizzle = make_tensor(sK.data(), typename Kernel_traits::SmemLayoutKtransposedNoSwizzle{});
     Tensor sV = make_tensor(sK.data() + size(sK), typename Kernel_traits::SmemLayoutKV{});
-    Tensor sdS = make_tensor(Kernel_traits::Is_V_in_regs ? sV.data() : sV.data() + size(sV),
-                            typename Kernel_traits::SmemLayoutPdS{});
+    auto sdS_ptr = Prefetch_Dkv ? sK.data()
+        : (Kernel_traits::Is_V_in_regs ? sV.data() : sV.data() + size(sV));
+    Tensor sdS = make_tensor(sdS_ptr, typename Kernel_traits::SmemLayoutPdS{});
     Tensor sdSt = make_tensor(sdS.data(), typename Kernel_traits::SmemLayoutPdStransposed{});
     Tensor sdStNoSwizzle = make_tensor(sdS.data(), typename Kernel_traits::SmemLayoutPdStransposedNoSwizzle{});
-    Tensor sP = make_tensor(Kernel_traits::Is_V_in_regs ? (sdS.data() + size(sV)) : (sdS.data() + size(sdS)), typename Kernel_traits::SmemLayoutPdS{});
-    // Tensor sP = make_tensor(sdS.data() + size(sdS), typename Kernel_traits::SmemLayoutPdS{});
+    static_assert(!Kernel_traits::Share_P_dS_smem || (!Kernel_traits::Is_V_in_regs && Kernel_traits::No_double_buffer));
+    auto sP_ptr = Kernel_traits::Share_P_dS_smem ? sdS.data()
+        : (Kernel_traits::Is_V_in_regs ? sdS.data() + size(sV) : sdS.data() + size(sdS));
+    Tensor sP = make_tensor(sP_ptr, typename Kernel_traits::SmemLayoutPdS{});
     Tensor sPt = make_tensor(sP.data(), typename Kernel_traits::SmemLayoutPdStransposed{});
     Tensor sPtNoSwizzle = make_tensor(sP.data(), typename Kernel_traits::SmemLayoutPdStransposedNoSwizzle{});
 
@@ -399,7 +405,26 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
     flash::Alibi<Is_causal> alibi(alibi_slope, binfo.actual_seqlen_k, binfo.actual_seqlen_q);
 
+    // Keep K and V in registers before reusing K's LDS region for P/dS.
+    if constexpr (Prefetch_Dkv) {
+        __syncthreads();
+        hute::copy(smem_tiled_copy_KV, tSsK, smem_thr_copy_KV.retile_D(tSrK));
+        hute::copy(smem_tiled_copy_KV, tdPsV, smem_thr_copy_KV.retile_D(tdPrV));
+    }
+
     for (; m_block >= m_block_min; --m_block) {
+        Tensor next_q = make_tensor<Element>(shape(tQgQ));
+        Tensor next_do = make_tensor<Element>(shape(tdOgdO));
+        if constexpr (Prefetch_Dkv) {
+            // The reverse traversal processes the possibly partial tile in the prologue.
+            if (m_block > m_block_min) {
+                tQgQ.data() = tQgQ.data() + (-int(kBlockM * params.q_row_stride));
+                flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tQgQ, next_q, tQcQ, tQpQ);
+                tdOgdO.data() = tdOgdO.data() + (-int(kBlockM * params.do_row_stride));
+                flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_dO, tdOgdO, next_do, tQcQ, tQpQ);
+            }
+        }
+
         Tensor acc_s = partition_fragment_C(tiled_mma_sdp, Shape<Int<kBlockM>, Int<kBlockN>>{});  // (MMA=4, MMA_N, MMA_K) acc_s= (_4,_1,_2):(_1,_0,_4)
         clear(acc_s);
         __syncthreads();
@@ -410,7 +435,7 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
             dP_sum(mi) = gdPsum(get<0>(taccScS_row(mi)));
         }
 
-        flash::gemm(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp,
+        flash::gemm<false, Prefetch_Dkv>(acc_s, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp,
                     smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV);
 
         if constexpr (Is_softcap) {
@@ -502,7 +527,7 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
 
         clear(acc_dp);
 
-        flash::gemm(acc_dp, tdPrdO, tdPrV, tdPsdO, tdPsV, tiled_mma_sdp,
+        flash::gemm<false, Prefetch_Dkv>(acc_dp, tdPrdO, tdPrV, tdPsdO, tdPsV, tiled_mma_sdp,
                     smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV);  // (_4,_1,_2):(_1,_0,_4)
 
         // Reshape acc_dp from (MMA=4, MMA_N, MMA_K) to (row=(2, MMA_N), col=(2, MMA_N))
@@ -534,22 +559,33 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
         //     }
         // }
 
-        ////////// 将dS结果拷贝到smem，用于计算dq和dk
+        auto compute_dv = [&] {
+            flash::gemm(acc_dv, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv,
+                        smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
+            __syncthreads();
+        };
+        if constexpr (Kernel_traits::Share_P_dS_smem) {
+            // Finish reading P for dV before reusing its LDS region for dS.
+            __syncthreads();
+            compute_dv();
+        }
         Tensor dS_reshaped = make_tensor(dS.data(), acc_dp.layout());
-        // Convert dS from fp32 to fp16
         Tensor tdSrdS = flash::convert_type<Element>(dS_reshaped);
-        Tensor tdSadS = smem_thr_copy_PdS.retile_S(tdSrdS); // ((Atom,AtomNum), MMA_N, MMA_K)
+        Tensor tdSadS = smem_thr_copy_PdS.retile_S(tdSrdS);
         hute::copy(smem_tiled_copy_PdS, tdSadS, tdSsdS);
         __syncthreads();
-
-        flash::gemm(acc_dv, tdVrPt, tdVrdO, tdVsPt, tdVsdOt, tiled_mma_dkv,
-                    smem_tiled_copy_PdSt, smem_tiled_copy_QdOt, smem_thr_copy_PdSt, smem_thr_copy_QdOt);
-        __syncthreads(); // Need syncthreads since we're writing to the same sdO location
+        if constexpr (!Kernel_traits::Share_P_dS_smem) {
+            compute_dv();
+        }
 
         if (m_block > m_block_min) {
             // Advance gdO
-            tdOgdO.data() = tdOgdO.data() + (-int(kBlockM * params.do_row_stride));
-            flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_dO, tdOgdO, tdOsdO, tQcQ, tQpQ);
+            if constexpr (Prefetch_Dkv) {
+                hute::copy(gmem_tiled_copy_dO, next_do, tdOsdO);
+            } else {
+                tdOgdO.data() = tdOgdO.data() + (-int(kBlockM * params.do_row_stride));
+                flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_dO, tdOgdO, tdOsdO, tQcQ, tQpQ);
+            }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             flash::cp_async_fence();
 #endif
@@ -572,8 +608,12 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
             if (m_block > m_block_min) {
                 __syncthreads();
                 // Advance gQ
-                tQgQ.data() = tQgQ.data() + (-int(kBlockM * params.q_row_stride));
-                flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tQgQ, tQsQ, tQcQ, tQpQ);
+                if constexpr (Prefetch_Dkv) {
+                    hute::copy(gmem_tiled_copy_QKV, next_q, tQsQ);
+                } else {
+                    tQgQ.data() = tQgQ.data() + (-int(kBlockM * params.q_row_stride));
+                    flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tQgQ, tQsQ, tQcQ, tQpQ);
+                }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
                 flash::cp_async_fence();
 #endif
@@ -605,6 +645,10 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
     Tensor taccdVrdV = smem_thr_copy_dKV.retile_S(rdV);       // ((Atom,AtomNum), MMA_N, MMA_K)
     Tensor taccdVsdV = smem_thr_copy_dKV.partition_D(sdV);    // ((Atom,AtomNum),PIPE_M,PIPE_N)
 
+    if constexpr (Prefetch_Dkv) {
+        // The final dK GEMM still reads dS from the gradient writeback region.
+        __syncthreads();
+    }
     hute::copy(smem_tiled_copy_dKV, taccdKrdK, taccdKsdK);
     hute::copy(smem_tiled_copy_dKV, taccdVrdV, taccdVsdV);
     __syncthreads();
@@ -1179,7 +1223,7 @@ inline __device__ void compute_dq_1rowblock(const Params &params, const int bidb
 
         __syncthreads();
         if (n_block > n_block_min) {
-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.k_row_stride));
+            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
             flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVsV, tKVcKV, tKVpKV); 
             // Advance gK/gV
             tKgK.data() = tKgK.data() + (-int(kBlockN * params.k_row_stride));
@@ -1536,7 +1580,7 @@ inline __device__ void compute_dq_1rowblock_16x64(const Params &params, const in
             );
         }
         else {
-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.k_row_stride));
+            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
             flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVrV, tKVcKV, tKVpKV); 
         }
         
@@ -1980,7 +2024,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim40(const Params &params, co
             );
         }
         else {
-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.k_row_stride));
+            tVgV.data() = tVgV.data() + (-int(kBlockN * params.v_row_stride));
             flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVrV, tKVcKV, tKVpKV); 
         }
         
@@ -2477,30 +2521,6 @@ inline __device__ void compute_dq_1rowblock_16x64_dim128(const Params &params, c
         // cute::cp_async_wait<0>();
         hute::copy(tKrK, tKsK);
         __syncthreads();
-        
-#if 0
-        auto tVrV = make_fragment_like(tVsV);
-        if (n_block == n_block_max - 1) 
-        {
-            flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/true>(
-                gmem_tiled_copy_QKV, tVgV, tVrV, tKVcKV, tKVpKV, binfo.actual_seqlen_k - n_block * kBlockN
-            );
-        }
-        else 
-        {
-            tVgV.data() = tVgV.data() + (-int(kBlockN * params.k_row_stride));
-            flash::copy</*Is_even_MN=*/true, Is_even_K>(gmem_tiled_copy_QKV, tVgV, tVrV, tKVcKV, tKVpKV); 
-        }
-#else
-
-        // if (n_block == n_block_max - 1) 
-        // {
-            
-        // }
-        // else 
-        // {
-
-        // }
 
         #pragma unroll
         for (int i = 0; i < 4; i++)
@@ -2508,10 +2528,6 @@ inline __device__ void compute_dq_1rowblock_16x64_dim128(const Params &params, c
             lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gV, sV, i, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         }
 
-
-
-#endif
-        
         flash::gemm</*A_in_regs=*/Kernel_traits::Is_Q_in_regs || Kernel_traits::Share_Q_K_smem>(
             acc_s_ori, tSrQ, tSrK, tSsQ, tSsK, tiled_mma_sdp,
             smem_tiled_copy_QdO, smem_tiled_copy_KV, smem_thr_copy_QdO, smem_thr_copy_KV);

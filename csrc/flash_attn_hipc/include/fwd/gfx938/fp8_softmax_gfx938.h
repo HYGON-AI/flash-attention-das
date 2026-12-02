@@ -319,20 +319,52 @@ __forceinline__ __device__ void fp8_rescale_acc_d256(
 }
 
 
-template<bool AssumeValidRows, int kHeadDim, int kBlockN, int WARP_M, int WARP_N,
-         int WARP_K, typename Element, typename ElementAccum,
-         bool UseD128Pipeline = false,
-         typename ScoresSum>
+// Kept separate so the D192 non-causal B128 path can convert S to P before loading V.
+template<int kHeadDim, int kBlockN, int WARP_M, int WARP_N, typename Element, bool UseD128Pipeline>
+__forceinline__ __device__ void fp8_schedule_v(union_vec16_fp8 v_regs[kBlockN / WARP_N][kHeadDim / 32], int8_t* v_lds) {
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n");
+    __builtin_amdgcn_sched_barrier(0);
+
+    #pragma unroll
+    for (int k_loop = 0; k_loop < kBlockN / WARP_N; k_loop += 1) {
+        // 用 ds_read_matrix 从 lds 读取数据到寄存器
+        constexpr int kLdsHeadDimStride = kHeadDim == 192 ? 256 : kHeadDim;
+        int8_t* lds_load_ptr = v_lds + k_loop * WARP_M * kLdsHeadDimStride * sizeof(Element);
+        if constexpr (UseD128Pipeline) {
+            static_assert(kHeadDim == 128 && WARP_M == 32, "causal D128 V pipeline expects D128/WARP_M32");
+            inline_ds_read_matrix_32x32_b8x4_no_wait(lds_load_ptr,
+                v_regs[k_loop][0].i32x4, v_regs[k_loop][1].i32x4, v_regs[k_loop][2].i32x4, v_regs[k_loop][3].i32x4);
+        } else {
+            v_regs[k_loop][0].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr, 0, 2, 2, 0);
+            v_regs[k_loop][1].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 32, 0, 2, 2, 0);
+            v_regs[k_loop][2].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 128 * 16, 0, 2, 2, 0);
+            v_regs[k_loop][3].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 128 * 16 + 32, 0, 2, 2, 0);
+            if constexpr (kHeadDim == 192) {
+                // The second overlapping MLS starts at column 64; its upper half contains columns 128..191.
+                v_regs[k_loop][4].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 6144, 0, 2, 2, 0);
+                v_regs[k_loop][5].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 6144 + 32, 0, 2, 2, 0);
+            } else if constexpr (kHeadDim == 256) {
+                v_regs[k_loop][4].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096, 0, 2, 2, 0);
+                v_regs[k_loop][5].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 32, 0, 2, 2, 0);
+                v_regs[k_loop][6].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 128 * 16, 0, 2, 2, 0);
+                v_regs[k_loop][7].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 128 * 16 + 32, 0, 2, 2, 0);
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+template<bool AssumeValidRows, int kHeadDim, int kBlockN, int WARP_M, int WARP_N, int WARP_K,
+         typename Element, typename ElementAccum, bool UseD128Pipeline = false, bool FuseCvt = false, typename ScoresSum>
 __forceinline__ __device__ void fp8_softmax_and_schedule_v(
     /*softmax module related args*/
-    vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16],
-    ElementAccum scores_max[WARP_M / 16],
-    ScoresSum scores_sum[WARP_M / 16],
-    vec4_Accum<ElementAccum> acc_o[kHeadDim / 32][WARP_M / 16][WARP_N / 16],
+    vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16], ElementAccum scores_max[WARP_M / 16],
+    ScoresSum scores_sum[WARP_M / 16], vec4_Accum<ElementAccum> acc_o[kHeadDim / 32][WARP_M / 16][WARP_N / 16],
     ElementAccum softmax_scale_log2,
     /*scheduled modules related args*/
-    union_vec16_fp8 v_regs[kBlockN / WARP_N][kHeadDim / 32],
-    int8_t* v_lds
+    union_vec16_fp8 v_regs[kBlockN / WARP_N][kHeadDim / 32], int8_t* v_lds,
+    union_vec32_fp8 p_reg[WARP_M / 16] = nullptr
 ) {
     // ======================================================== Max ======================================================================
     ElementAccum scores_max_cur[WARP_M / 16];
@@ -397,42 +429,9 @@ __forceinline__ __device__ void fp8_softmax_and_schedule_v(
     fp8_rowsum_f32_dual_chain<kBlockN, WARP_M, WARP_N, ElementAccum>(
         s_reg, scores_sum_cur);
 
-    // ========================================== schedule V ===============================================
-    __builtin_amdgcn_sched_barrier(0);
-    asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n");
-    __builtin_amdgcn_sched_barrier(0);
-
-    #pragma unroll
-    for (int k_loop = 0; k_loop < kBlockN / WARP_N; k_loop += 1) {
-        // 用 ds_read_matrix 从 lds 读取数据到寄存器
-        constexpr int kLdsHeadDimStride = kHeadDim == 192 ? 256 : kHeadDim;
-        int8_t* lds_load_ptr = v_lds + k_loop * WARP_M * kLdsHeadDimStride * sizeof(Element);
-        if constexpr (UseD128Pipeline) {
-            static_assert(kHeadDim == 128 && WARP_M == 32,
-                          "causal D128 V pipeline expects D128/WARP_M32");
-            inline_ds_read_matrix_32x32_b8x4_no_wait(
-                lds_load_ptr,
-                v_regs[k_loop][0].i32x4, v_regs[k_loop][1].i32x4,
-                v_regs[k_loop][2].i32x4, v_regs[k_loop][3].i32x4);
-        } else {
-            v_regs[k_loop][0].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr, 0, 2, 2, 0);
-            v_regs[k_loop][1].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 32, 0, 2, 2, 0);
-            v_regs[k_loop][2].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 128 * 16, 0, 2, 2, 0);
-            v_regs[k_loop][3].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 128 * 16 + 32, 0, 2, 2, 0);
-            if constexpr (kHeadDim == 192) {
-                // The second overlapping MLS request starts at column 64;
-                // its upper half contains the logical columns 128..191.
-                v_regs[k_loop][4].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 6144, 0, 2, 2, 0);
-                v_regs[k_loop][5].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 6144 + 32, 0, 2, 2, 0);
-            } else if constexpr (kHeadDim == 256) {
-                v_regs[k_loop][4].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096, 0, 2, 2, 0);
-                v_regs[k_loop][5].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 32, 0, 2, 2, 0);
-                v_regs[k_loop][6].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 128 * 16, 0, 2, 2, 0);
-                v_regs[k_loop][7].i32x4 = __builtin_hcu_ds_read_matrix_format_u8(lds_load_ptr + 4096 + 128 * 16 + 32, 0, 2, 2, 0);
-            }
-        }
+    if constexpr (!FuseCvt) {
+        fp8_schedule_v<kHeadDim, kBlockN, WARP_M, WARP_N, Element, UseD128Pipeline>(v_regs, v_lds);
     }
-    __builtin_amdgcn_sched_barrier(0); // hint: 这里考虑只发一部分的 ds_read_matrix 指令出去, 一面堵住
 
     // ========================================== rescale ===============================================
     #pragma unroll
@@ -478,5 +477,11 @@ __forceinline__ __device__ void fp8_softmax_and_schedule_v(
         } else if constexpr (DeferLaneRowSum) {
             scores_sum[m_idx].value += scores_sum_cur[m_idx];
         }
+    }
+
+    // Convert S to P after the row-sum update so S and V register arrays do not overlap.
+    if constexpr (FuseCvt) {
+        fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element, ElementAccum>(s_reg, p_reg);
+        fp8_schedule_v<kHeadDim, kBlockN, WARP_M, WARP_N, Element, UseD128Pipeline>(v_regs, v_lds);
     }
 }

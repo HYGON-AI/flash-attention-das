@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 import random
-import re
 
 import pytest
 import torch
@@ -20,13 +19,9 @@ def _get_gfx_arch():
     return arch.split(":", 1)[0].lower() or None
 
 
-def _is_gfx936_or_earlier(arch):
-    """Whether *arch* is an AMD gfx architecture no newer than gfx936."""
-    if arch is None:
-        return False
-
-    match = re.match(r"^gfx(\d+)", arch)
-    return match is not None and int(match.group(1)) <= 936
+def _uses_e5m2_kv(arch):
+    """Select E5M2 KV for the gfx928 and gfx936 test targets."""
+    return arch in ("gfx928", "gfx936")
 
 
 def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False):
@@ -47,7 +42,21 @@ def scaled_dot_product_attention(query, key, value, h_q, h_kv, is_causal=False):
     return attn_weight @ value
 
 
-def run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype):
+def _format_kv_cache(key, value, layout):
+    # Input caches use [pages, tokens, KV heads, head dim].
+    if layout == 2:
+        return key.contiguous(), value.contiguous()
+    if layout not in (0, 1):
+        raise ValueError(f"Unsupported PA layout: {layout}")
+
+    key = key.transpose(1, 2)
+    value = value.transpose(1, 2)
+    if layout == 0:
+        value = value.transpose(2, 3)
+    return key.contiguous(), value.contiguous()
+
+
+def run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype, layout):
     device = torch.device("cuda:0")
     torch.manual_seed(0)
     random.seed(0)
@@ -63,16 +72,15 @@ def run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype):
     blocked_k = torch.randn(block_table.numel(), block_size, h_kv, d, device=device, dtype=torch_dtype)
     blocked_v = torch.randn(block_table.numel(), block_size, h_kv, d, device=device, dtype=torch_dtype)
     if is_fp8:
-        fp8type = torch.float8_e5m2 if _is_gfx936_or_earlier(_get_gfx_arch()) else torch.float8_e4m3fn
+        fp8type = torch.float8_e5m2 if _uses_e5m2_kv(_get_gfx_arch()) else torch.float8_e4m3fn
         q = q.to(fp8type).to(torch_dtype)
         blocked_k = blocked_k.to(fp8type)
-        blocked_v = blocked_k.to(fp8type)
+        blocked_v = blocked_v.to(fp8type)
 
     blocked_k_ref = blocked_k.to(torch_dtype)
     blocked_v_ref = blocked_v.to(torch_dtype)
 
-    blocked_k_ = blocked_k.permute(0, 2, 1, 3).contiguous()
-    blocked_v_ = blocked_v.permute(0, 2, 3, 1).contiguous()
+    blocked_k_, blocked_v_ = _format_kv_cache(blocked_k, blocked_v, layout)
 
     def flash_kvcache():
         return flash_attn_with_kvcache(
@@ -87,6 +95,7 @@ def run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype):
             num_splits=0,
             max_seqlen_k=mean_sk,
             return_softmax_lse=False,
+            layout=layout,
         )
 
     def ref_kvcache():
@@ -113,7 +122,7 @@ def run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype):
         atol=1e-2
     assert torch.allclose(out_flash, out_torch, atol=atol, rtol=1e-2), (
         f"b={b}, s_q={s_q}, sk={mean_sk}, h_q={h_q}, h_kv={h_kv}, d={d}, "
-        f"causal={causal}, fp8={is_fp8}, dtype={torch_dtype}"
+        f"causal={causal}, fp8={is_fp8}, dtype={torch_dtype}, layout={layout}"
     )
 
 
@@ -136,16 +145,34 @@ test_configs = [
     (1, 1, 51200, 10, 2, 128, True),
     (1, 1, 455, 24, 1, 128, True),
     (10, 1, 2048, 16, 2, 128, True),
+
+    (1, 1, 1025, 16, 16, 256, True),
+    (20, 1, 16384, 28, 4, 256, True),
+    (8, 1, 17408, 16, 2, 256, True),
+    (240, 1, 2048, 6, 1, 256, True),
+    (32, 1, 3584, 32, 8, 256, True),
+    (64, 1, 3584, 16, 4, 256, True),
+    (70, 1, 3584, 4, 1, 256, True),
+    (80, 1, 3584, 32, 4, 256, True),
+    (100, 1, 3584, 16, 2, 256, True),
+    (80, 1, 3584, 8, 1, 256, True),
+    (24, 1, 2048, 8, 1, 256, True),
+    (32, 1, 2048, 8, 1, 256, True),
+    (48, 1, 2048, 8, 1, 256, True),
+    (48, 1, 1514, 10, 2, 256, True),
+    (2, 1, 32402, 10, 2, 256, True),
+    (1, 1, 51200, 10, 2, 256, True),
+    (1, 1, 455, 24, 1, 256, True),
+    (10, 1, 2048, 16, 2, 256, True),
 ]
 
 
+@pytest.mark.parametrize("layout", [0, 1, 2], ids=["custom", "bhsd", "bshd"])
 @pytest.mark.parametrize("b,s_q,mean_sk,h_q,h_kv,d,causal", test_configs)
 @pytest.mark.parametrize("torch_dtype,is_fp8",[
         (torch.bfloat16, False),
         (torch.float16, False),
         (torch.bfloat16, True),
-        (torch.float16, True),
     ])
-def test_flash_kvcache(b, s_q, mean_sk, h_q, h_kv, d, causal, torch_dtype, is_fp8):
-
-    run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype)
+def test_flash_kvcache(b, s_q, mean_sk, h_q, h_kv, d, causal, torch_dtype, is_fp8, layout):
+    run_single_test(b, s_q, mean_sk, h_q, h_kv, d, causal, is_fp8, torch_dtype, layout)

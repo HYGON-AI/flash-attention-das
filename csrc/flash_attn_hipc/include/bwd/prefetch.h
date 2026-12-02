@@ -8,6 +8,7 @@
 #include "static_switch.h"
 #include "numeric_types.h"
 #include "intrinsic_mls_ds.h"
+#include "wait.h"
 template<int K, int BLOCK_M, int BLOCK_K, int WARP_M,  typename Element, typename ElementAccum, bool Is_even_MN>
 inline __device__ void  prefetch_to_vgpr(
         vec4_uint k_ptr,
@@ -79,6 +80,110 @@ inline __device__ void  prefetch_to_vgpr(
             ds_read_tile_pad(WARP_M, BLOCK_K, WARP_NUM, Element, k_lds_v2fp16, k_lds_stage_offset, k_reg, k_loop, warp_id, lane_id);
         }
     }
+}
+
+template<int K, int BLOCK_M, int BLOCK_K, int WARP_M, typename Element, typename ElementAccum, bool Is_even_MN>
+inline __device__ void prefetch_to_vgpr_hdim16(
+        vec4_uint k_ptr,
+        Element *k_lds,
+        union_vec2_f16x2<Element> k_reg[(WARP_M * K) / (64 * 4)],
+        const int warp_id,
+        int max_seq_k_offset,
+        int row_stride) {
+    static_assert(K == 16 && BLOCK_K == 16);
+    static_assert(WARP_M == 32);
+    static_assert(BLOCK_M % WARP_M == 0);
+    static_assert((WARP_M * K) % (64 * 4) == 0);
+
+    constexpr int kRowsPerLoad = 16;
+    constexpr int kLoads = WARP_M / kRowsPerLoad;
+    constexpr int kTileElements = kRowsPerLoad * K;
+    static_assert(kLoads == 2);
+
+    const int lane_id = threadIdx.x & 63;
+    const int lane_row = lane_id & 15;
+    const int lane_head_offset = (lane_id >> 4) * 4;
+    const int warp_lds_base = warp_id * WARP_M * K;
+
+    int seqlen_pos0 = warp_id * WARP_M + lane_row;
+    int seqlen_pos1 = warp_id * WARP_M + kRowsPerLoad + lane_row;
+    if constexpr (!Is_even_MN) {
+        seqlen_pos0 = min(seqlen_pos0, max_seq_k_offset - 1);
+        seqlen_pos1 = min(seqlen_pos1, max_seq_k_offset - 1);
+    }
+
+    const int lds_offset0 = warp_lds_base;
+    const int lds_offset1 = warp_lds_base + kTileElements;
+    const int offset_v0 = seqlen_pos0 * row_stride + lane_head_offset;
+    const int offset_v1 = seqlen_pos1 * row_stride + lane_head_offset;
+
+    __builtin_amdgcn_sched_barrier(0);
+    inline_buffer_load_dwordx2_lds<Element, 1>(k_lds, k_ptr, lds_offset0, 0, offset_v0);
+    inline_buffer_load_dwordx2_lds<Element, 1>(k_lds, k_ptr, lds_offset1, 0, offset_v1);
+
+    flash::wait_buffer_data_arrived<false>(1);
+
+    const int lane_byte_offset = lane_id * 8;
+    __builtin_amdgcn_sched_barrier(0);
+    int lds_addr0 = reinterpret_cast<size_t>(k_lds) + lds_offset0 * 2 + lane_byte_offset;
+    asm volatile("ds_read_b64 %0, %1\n"
+                 : "=v"(k_reg[0].f16x4)
+                 : "v"(lds_addr0)
+                 :);
+    __builtin_amdgcn_sched_barrier(0);
+
+    flash::wait_buffer_data_arrived<false>(0);
+
+    __builtin_amdgcn_sched_barrier(0);
+    int lds_addr1 = reinterpret_cast<size_t>(k_lds) + lds_offset1 * 2 + lane_byte_offset;
+    asm volatile("ds_read_b64 %0, %1\n"
+                 : "=v"(k_reg[1].f16x4)
+                 : "v"(lds_addr1)
+                 :);
+    __builtin_amdgcn_sched_barrier(0);
+    flash::wait_lds_data_arrived<false>();
+}
+
+template<int kHeadDim, int kBlockRows, int WARP_NUM, int WARP_N, typename Element, bool Is_even_MN>
+__forceinline__ __device__ void prefetch_to_lds_hdim16(
+        vec4_uint ptr,
+        Element *lds,
+        const int warp_id,
+        int row_stride,
+        int max_seq_offset=-1) {
+    static_assert(kHeadDim == 16);
+    static_assert(WARP_N == 32);
+    static_assert(kBlockRows % WARP_N == 0);
+
+    // Use the fwd head-dim 16 K layout for the right matrix. Sequential
+    // ds_read_b64 then produces the MMAC B fragment for Q^T/dO^T.
+    constexpr int kLdsRowStride = kHeadDim;
+    constexpr int kNTiles = kBlockRows / WARP_N;
+    constexpr int kRowsPerLoad = 16;
+    constexpr int kLoadsPerNTile = WARP_N * kHeadDim / (64 * 4);
+    static_assert(WARP_N * kHeadDim % (64 * 4) == 0);
+    static_assert(kLoadsPerNTile * kRowsPerLoad == WARP_N);
+    constexpr int kTotalLoads = kNTiles * kLoadsPerNTile;
+
+    const int lane_id = threadIdx.x & 63;
+    const int lane_id_and_15 = lane_id & 15;
+    const int lane_seq_offset = (((lane_id_and_15 >> 2) - (lane_id >> 4)) & 3) + ((lane_id_and_15 & 3) << 2);
+    const int lane_head_offset = (lane_id >> 4) * 4;
+
+    for (int load_idx = warp_id; load_idx < kTotalLoads; load_idx += WARP_NUM) {
+        const int n_tile = load_idx / kLoadsPerNTile;
+        const int load_id = load_idx - n_tile * kLoadsPerNTile;
+        const int row_offset = load_id * kRowsPerLoad;
+        int seqlen_pos = n_tile * WARP_N + row_offset + lane_seq_offset;
+        if constexpr (!Is_even_MN) {
+            seqlen_pos = min(seqlen_pos, max_seq_offset - 1);
+        }
+
+        const int offset_v = seqlen_pos * row_stride + lane_head_offset;
+        const int lds_offset = n_tile * WARP_N * kLdsRowStride + row_offset * kLdsRowStride;
+        inline_buffer_load_dwordx2_lds<Element, 1>(lds, ptr, lds_offset, 0, offset_v);
+    }
+    __builtin_amdgcn_sched_barrier(0);
 }
 
 //matrix_load单位：32 * 32

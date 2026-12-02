@@ -193,6 +193,8 @@ def test_flash_kvcache_fp8(s_q, mean_sk, b, d, mha_type, causal, varlen, torch_d
         pytest.skip("prefix kvcache fp8 tests are not validated on gfx928/gfx936")
     if d == 64:
         pytest.skip("prefix kvcache fp8 dim 64 tests are not validated on gfx938")
+    if arch.split(":", 1)[0] == "gfx92a" and d == 256 and torch_dtype == torch.float8_e4m3fn:
+        pytest.skip("prefix kvcache FP8 E4M3 head_dim=256 is not supported on gfx92a")
     if mha_type == "mha":
         h_q, h_kv = 16, 16
     elif mha_type == "mqa":

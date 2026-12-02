@@ -43,26 +43,50 @@ __forceinline__ __device__ void fp8_prefetch_q_to_lds(
         const int q_lds_mls_offset = warp_id * 1024;
         const int q_row = warp_id * WARP_M;
         if constexpr (Is_even_MN) {
-            q_srsrc[0] = q_root[0] + q_row * q_row_stride * sizeof(Element);
+            const auto q_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(q_ptr + int64_t(q_row) * q_row_stride));
+            q_srsrc[0] = static_cast<uint32_t>(q_address);
+            q_srsrc[1] = static_cast<uint32_t>(q_address >> 32);
             q_srsrc[3] = 0;
             __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset, 0, true, false, false, false, false);
             __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset+8192, 16, true, false, false, false, false);
         } else {
             const bool has_tail = max_seq_q_offset % 128 != 0;
+            // When a whole 16-row group is filtered, the group falls back to
+            // tensor row 0.  Keep at least one physical row in the descriptor
+            // (same contract as the V loader) so the fallback tile is never a
+            // fully-masked request.
+            const int first_group_filter = inline_min_max<0, 16>(16 - max_seq_q_offset);
 
             int nm_filter = q_row + 16 - max_seq_q_offset;
             int q_filter = inline_min_max<0, 16>(nm_filter);
             int q_load_row = has_tail && q_filter == 16 ? 0 : q_row;
-            q_srsrc[0] = q_root[0] + q_load_row * q_row_stride * sizeof(Element);
+            if (has_tail && q_filter == 16) q_filter = min(first_group_filter, 15);
+            auto q_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(q_ptr + int64_t(q_load_row) * q_row_stride));
+            q_srsrc[0] = static_cast<uint32_t>(q_address);
+            q_srsrc[1] = static_cast<uint32_t>(q_address >> 32);
             q_srsrc[3] = has_tail ? q_filter << 8 : 0;
             __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset, 0, true, false, false, false, false);
 
             nm_filter = q_row + 32 - max_seq_q_offset;
             q_filter = inline_min_max<0, 16>(nm_filter);
-            q_load_row = has_tail && q_filter == 16 ? 0 : q_row;
-            q_srsrc[0] = q_root[0] + q_load_row * q_row_stride * sizeof(Element);
+            const bool q_second_fallback = has_tail && q_filter == 16;
+            q_load_row = q_second_fallback ? 0 : q_row;
+            if (q_second_fallback) q_filter = min(first_group_filter, 15);
+            q_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(q_ptr + int64_t(q_load_row) * q_row_stride));
+            q_srsrc[0] = static_cast<uint32_t>(q_address);
+            q_srsrc[1] = static_cast<uint32_t>(q_address >> 32);
             q_srsrc[3] = has_tail ? q_filter << 8 : 0;
-            __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset+8192, 16, true, false, false, false, false);
+            if (q_second_fallback) {
+                // The source row was rewritten to 0.  matrix_offset 16 would
+                // select rows 16..31 of that fallback and can cross the
+                // logical Q tail; load the safe row-0 block again instead.
+                __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset+8192, 0, true, false, false, false, false);
+            } else {
+                __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset+8192, 16, true, false, false, false, false);
+            }
         }
     #else
         int nm_filter = inline_min_max<0, 16>(32 * warp_id + 16 - max_seq_q_offset);
@@ -78,6 +102,67 @@ __forceinline__ __device__ void fp8_prefetch_q_to_lds(
         q_srsrc[0] = q_srsrc[0] + 64 * sizeof(Element);
         inline_matrix_load_64x32_b8_lds_rearrange<0, 1>(q_lds, q_srsrc, q_lds_write_bytes + 2048/*lds bytes*/, 0/*matrix_offset, 0 or 16*/); // Q 部分可以考虑 128x16 或者非 4-interleave 形式
     #endif
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+
+// D256 Q is loaded as two 128-column halves through the same LDS stage.
+// Keep this loader separate so the already-fixed D128 path is unchanged.
+template<bool Is_even_MN, int WARP_M, typename Element>
+__forceinline__ __device__ void fp8_prefetch_q_to_lds_d256(
+    Element* q_ptr,
+    int8_t* q_lds,
+    int warp_id,
+    int q_row_stride,
+    int max_seq_q_offset
+) {
+    vec4_uint q_root = prepare_for_matrix_load<128, Element>(q_ptr);
+    const uint64_t q_root_addr = *(uint64_t*)&q_root;
+    vec4_uint q_srsrc;
+    q_srsrc[0] = q_root[0];
+    q_srsrc[1] = q_root[1];
+    q_srsrc[2] = q_row_stride;
+    q_srsrc[3] = 0x40000;
+
+    const int q_lds_mls_offset = warp_id * 1024;
+    const int q_row = warp_id * WARP_M;
+    if constexpr (Is_even_MN) {
+        *(uint64_t*)&q_srsrc = VA_LIMIT_BITS(
+            q_root_addr + int64_t(q_row) * int64_t(q_row_stride) * int64_t(sizeof(Element)));
+        q_srsrc[3] = 0;
+        __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset, 0, true, false, false, false, false);
+        __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset+8192, 16, true, false, false, false, false);
+    } else {
+        const bool has_tail = max_seq_q_offset % 128 != 0;
+        const int first_group_filter = inline_min_max<0, 16>(16 - max_seq_q_offset);
+
+        int nm_filter = q_row + 16 - max_seq_q_offset;
+        int q_filter = inline_min_max<0, 16>(nm_filter);
+        int q_load_row = has_tail && q_filter == 16 ? 0 : q_row;
+        if (has_tail && q_filter == 16) q_filter = min(first_group_filter, 15);
+        *(uint64_t*)&q_srsrc = VA_LIMIT_BITS(
+            q_root_addr + int64_t(q_load_row) * int64_t(q_row_stride) * int64_t(sizeof(Element)));
+        q_srsrc[3] = has_tail ? q_filter << 8 : 0;
+        __builtin_hcu_matrix_load_128x16_b8(q_srsrc, q_lds+q_lds_mls_offset, 0, true, false, false, false, false);
+
+        nm_filter = q_row + 32 - max_seq_q_offset;
+        q_filter = inline_min_max<0, 16>(nm_filter);
+        const bool q_second_fallback = has_tail && q_filter == 16;
+        q_load_row = q_second_fallback ? 0 : q_row;
+        if (q_second_fallback) q_filter = min(first_group_filter, 15);
+        *(uint64_t*)&q_srsrc = VA_LIMIT_BITS(
+            q_root_addr + int64_t(q_load_row) * int64_t(q_row_stride) * int64_t(sizeof(Element)));
+        q_srsrc[3] = has_tail ? q_filter << 8 : 0;
+        if (q_second_fallback) {
+            __builtin_hcu_matrix_load_128x16_b8(
+                q_srsrc, q_lds+q_lds_mls_offset+8192, 0,
+                true, false, false, false, false);
+        } else {
+            __builtin_hcu_matrix_load_128x16_b8(
+                q_srsrc, q_lds+q_lds_mls_offset+8192, 16,
+                true, false, false, false, false);
+        }
+    }
     __builtin_amdgcn_sched_barrier(0);
 }
 
@@ -159,9 +244,15 @@ __forceinline__ __device__ void fp8_prefetch_k_to_lds(
         const int k_lds_mls_offset = warp_id * 1024;
         if constexpr (Is_even_MN) {
             k_srsrc[3] = 0;
-            k_srsrc[0] = k_root[0] + warp_id * 16 * k_row_stride * sizeof(Element);
+            auto k_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(k_ptr + int64_t(warp_id) * 16 * k_row_stride));
+            k_srsrc[0] = static_cast<uint32_t>(k_address);
+            k_srsrc[1] = static_cast<uint32_t>(k_address >> 32);
             __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds+k_lds_mls_offset, 0, true, false, false, false, false);
-            k_srsrc[0] = k_root[0] + (warp_id + WARP_NUM) * 16 * k_row_stride * sizeof(Element);
+            k_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(k_ptr + int64_t(warp_id + WARP_NUM) * 16 * k_row_stride));
+            k_srsrc[0] = static_cast<uint32_t>(k_address);
+            k_srsrc[1] = static_cast<uint32_t>(k_address >> 32);
             __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds+k_lds_mls_offset+8192, 0, true, false, false, false, false);
         } else {
             const bool has_tail = max_seq_kv_offset % 128 != 0;
@@ -170,7 +261,10 @@ __forceinline__ __device__ void fp8_prefetch_k_to_lds(
             int nm_filter = k_row + 16 - max_seq_kv_offset;
             int k_filter = inline_min_max<0, 16>(nm_filter);
             int k_load_row = has_tail && k_filter == 16 ? 0 : k_row;
-            k_srsrc[0] = k_root[0] + k_load_row * k_row_stride * sizeof(Element);
+            auto k_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(k_ptr + int64_t(k_load_row) * k_row_stride));
+            k_srsrc[0] = static_cast<uint32_t>(k_address);
+            k_srsrc[1] = static_cast<uint32_t>(k_address >> 32);
             k_srsrc[3] = has_tail ? k_filter << 8 : 0;
             __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds+k_lds_mls_offset, 0, true, false, false, false, false);
 
@@ -178,7 +272,10 @@ __forceinline__ __device__ void fp8_prefetch_k_to_lds(
             nm_filter = k_row + 16 - max_seq_kv_offset;
             k_filter = inline_min_max<0, 16>(nm_filter);
             k_load_row = has_tail && k_filter == 16 ? 0 : k_row;
-            k_srsrc[0] = k_root[0] + k_load_row * k_row_stride * sizeof(Element);
+            k_address = VA_LIMIT_BITS(
+                reinterpret_cast<uint64_t>(k_ptr + int64_t(k_load_row) * k_row_stride));
+            k_srsrc[0] = static_cast<uint32_t>(k_address);
+            k_srsrc[1] = static_cast<uint32_t>(k_address >> 32);
             k_srsrc[3] = has_tail ? k_filter << 8 : 0;
             __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds+k_lds_mls_offset+8192, 0, true, false, false, false, false);
         }
@@ -195,4 +292,92 @@ __forceinline__ __device__ void fp8_prefetch_k_to_lds(
         k_srsrc[0] = k_srsrc[0] + 64 * sizeof(Element);
         inline_matrix_load_64x32_b8_lds_rearrange<0, 1>(k_lds, k_srsrc, k_lds_write_bytes + 2048/*lds bytes*/, 0/*matrix_offset, 0 or 16*/);
     #endif
+}
+
+// B64 K tile: 每个 wave 只发一条 16 行请求, 4 个 wave 覆盖 0..63 行.
+// 目标偏移是已验证 D128/B128 布局的前半 (DS read 用 warp*1024 + {0, 4096}).
+template<bool Is_even_MN, int kHeadDim, int WARP_N, typename Element>
+__forceinline__ __device__ void fp8_prefetch_k_to_lds_b64(
+    Element* k_ptr,
+    int8_t* k_lds,
+    int warp_id,
+    int k_row_stride,
+    int max_seq_kv_offset
+) {
+    static_assert(kHeadDim == 128, "D256 fp8 streaming uses 128-column K halves");
+    vec4_uint k_root = prepare_for_matrix_load<kHeadDim, Element>(k_ptr);
+    vec4_uint k_srsrc;
+    k_srsrc[0] = k_root[0];
+    k_srsrc[1] = k_root[1];
+    k_srsrc[2] = k_row_stride;
+    k_srsrc[3] = 0x40000;
+
+    const int k_lds_mls_offset = warp_id * 1024;
+    const int k_row = warp_id * 16;
+
+    if constexpr (Is_even_MN) {
+        k_srsrc[3] = 0;
+        k_srsrc[0] = k_root[0] + k_row * k_row_stride * sizeof(Element);
+        __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds + k_lds_mls_offset, 0, true, false, false, false, false);
+    } else {
+        // B64 tile 的边界是 64 行, 不是 128 行.
+        const bool has_tail = max_seq_kv_offset % 64 != 0;
+        int nm_filter = k_row + 16 - max_seq_kv_offset;
+        int k_filter = inline_min_max<0, 16>(nm_filter);
+        int k_load_row = has_tail && k_filter == 16 ? 0 : k_row;
+        k_srsrc[0] = k_root[0] + k_load_row * k_row_stride * sizeof(Element);
+        k_srsrc[3] = has_tail ? k_filter << 8 : 0;
+        __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds + k_lds_mls_offset, 0, true, false, false, false, false);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+// 完整 256 列 K tile: 低 128 列写到 k_lds + 0, 高 128 列写到 k_lds + 8192.
+// 两半共用同一个 row filter 和 MLS descriptor, 一次 prefetch 发两条请求.
+template<bool Is_even_MN, int kHeadDim, int WARP_N, typename Element>
+__forceinline__ __device__ void fp8_prefetch_k_to_lds_d256(
+    Element* k_ptr,
+    int8_t* k_lds,
+    int warp_id,
+    int k_row_stride,
+    int max_seq_kv_offset
+) {
+    static_assert(kHeadDim == 128, "D256 fp8 K tile uses two 128-column halves");
+    vec4_uint k_root = prepare_for_matrix_load<kHeadDim, Element>(k_ptr);
+    vec4_uint k_srsrc;
+    k_srsrc[0] = k_root[0];
+    k_srsrc[1] = k_root[1];
+    k_srsrc[2] = k_row_stride;
+    k_srsrc[3] = 0x40000;
+
+    const int k_lds_mls_offset = warp_id * 1024;
+    const int k_row = warp_id * 16;
+    int k_load_row = k_row;
+
+    if constexpr (Is_even_MN) {
+        k_srsrc[3] = 0;
+    } else {
+        const bool has_tail = max_seq_kv_offset % 64 != 0;
+        // Fully filtered groups fall back to tile row 0.  Keep at least one
+        // physical row in the descriptor (same contract as the V loader) so
+        // the fallback tile is never a fully-masked request.
+        const int first_group_filter = inline_min_max<0, 16>(16 - max_seq_kv_offset);
+        int nm_filter = k_row + 16 - max_seq_kv_offset;
+        int k_filter = inline_min_max<0, 16>(nm_filter);
+        k_load_row = has_tail && k_filter == 16 ? 0 : k_row;
+        if (has_tail && k_filter == 16) k_filter = min(first_group_filter, 15);
+        k_srsrc[3] = has_tail ? k_filter << 8 : 0;
+    }
+
+    const uint64_t k_root_addr = *(uint64_t*)&k_root;
+    const int64_t row_offset =
+        int64_t(k_load_row) * int64_t(k_row_stride) * int64_t(sizeof(Element));
+    *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(k_root_addr + row_offset);
+    __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds + k_lds_mls_offset, 0, true, false, false, false, false);
+
+    *(uint64_t*)&k_srsrc = VA_LIMIT_BITS(
+        k_root_addr + row_offset + int64_t(128) * int64_t(sizeof(Element)));
+    __builtin_hcu_matrix_load_128x16_b8(k_srsrc, k_lds + 8192 + k_lds_mls_offset, 0, true, false, false, false, false);
+
+    __builtin_amdgcn_sched_barrier(0);
 }

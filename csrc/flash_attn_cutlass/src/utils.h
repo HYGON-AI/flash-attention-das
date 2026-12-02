@@ -1054,82 +1054,15 @@ __forceinline__ __device__ auto convert_type(Tensor<Engine, Layout> const &tenso
     constexpr int numel = decltype(size(tensor))::value;
     Tensor tensor_To_type = make_tensor<To_type>(layout(tensor));
     hytlass::Array<To_type, numel> *result_ptr = reinterpret_cast<hytlass::Array<To_type, numel> *>(tensor_To_type.data());
-    if constexpr (std::is_same_v<To_type, hytlass::bfloat16_t>) {
-#ifndef FLASH_ATTENTION_BF16_TYPE
-#define FLASH_ATTENTION_BF16_TYPE 0
-#endif
-#if FLASH_ATTENTION_BF16_TYPE == 1
-        flash::NumericArrayConverter<To_type, From_type, numel, hytlass::FloatRoundStyle::round_toward_zero> convert_op;
-#elif FLASH_ATTENTION_BF16_TYPE == 2
-        flash::NumericArrayConverter<To_type, From_type, numel, hytlass::FloatRoundStyle::round_to_nearest> convert_op;
-#else
-        flash::NumericArrayConverter<To_type, From_type, numel, hytlass::FloatRoundStyle::round_half_ulp_truncate> convert_op;
-#endif
-        *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-    } else {
-        flash::NumericArrayConverter<To_type, From_type, numel> convert_op;
-        *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-    }
+    flash::NumericArrayConverter<To_type, From_type, numel> convert_op;
+    *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
     return tensor_To_type;
-    // cutlass::NumericArrayConverter<To_type, From_type, numel> convert_op;
-    // // HACK: this requires tensor to be "contiguous"
-    // auto frag = convert_op(*reinterpret_cast<const cutlass::Array<From_type, numel> *>(tensor.data()));
-    // return make_tensor(make_rmem_ptr<To_type>(&frag), tensor.layout());
 }
-
-template <typename To_type, typename Engine, typename Layout>
-__forceinline__ __device__ auto convert_type_fp8(Tensor<Engine, Layout> const &tensor) {
-    using From_type = typename Engine::value_type;
-    if constexpr (std::is_same_v<To_type, From_type>)
-    {
-        return tensor;
-    }
-    
-    constexpr int numel = decltype(size(tensor))::value;
-    Tensor tensor_To_type = make_tensor<To_type>(layout(tensor));
-    hytlass::Array<To_type, numel> *result_ptr = reinterpret_cast<hytlass::Array<To_type, numel> *>(tensor_To_type.data());
-    
-    if constexpr (std::is_same_v<To_type, hytlass::bfloat16_t>) {
-        flash::NumericArrayConverter<To_type, From_type, numel, hytlass::FloatRoundStyle::round_to_nearest> convert_op;
-        *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-        } 
-        else if constexpr (std::is_same_v<To_type, hytlass::float_e4m3_t>) {
-        
-            flash::NumericArrayConverter<To_type, From_type, numel,hytlass::FloatRoundStyle::round_to_nearest> convert_op;
-            *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-        }
-        else if constexpr (std::is_same_v<To_type, hytlass::float_e5m2_t>) {
-        
-            flash::NumericArrayConverter<To_type, From_type, numel,hytlass::FloatRoundStyle::round_to_nearest> convert_op;
-            *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-        }
-        else {
-            flash::NumericArrayConverter<To_type, From_type, numel> convert_op;
-            *result_ptr = convert_op(*reinterpret_cast<const hytlass::Array<From_type, numel> *>(tensor.data()));
-        }
-        return tensor_To_type;
-   
-}
-
 
 template <typename To_type, typename From_type>
 __forceinline__ __device__ auto convert_type(From_type const &from) {
-    if constexpr (std::is_same_v<To_type, hytlass::bfloat16_t>) {
-        #ifndef FLASH_ATTENTION_BF16_TYPE
-        #define FLASH_ATTENTION_BF16_TYPE 0
-        #endif
-        #if FLASH_ATTENTION_BF16_TYPE == 1
-        flash::NumericConverter<To_type, From_type, hytlass::FloatRoundStyle::round_toward_zero> convert_;
-        #elif FLASH_ATTENTION_BF16_TYPE == 2
-        flash::NumericConverter<To_type, From_type, hytlass::FloatRoundStyle::round_to_nearest> convert_;
-        #else
-        flash::NumericConverter<To_type, From_type, hytlass::FloatRoundStyle::round_half_ulp_truncate> convert_;
-        #endif
-        return convert_(from);
-    } else {
-        flash::NumericConverter<To_type, From_type> convert_;
-        return convert_(from);
-    }
+    flash::NumericConverter<To_type, From_type> convert_;
+    return convert_(from);
 }
 
 

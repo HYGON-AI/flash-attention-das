@@ -204,6 +204,104 @@ __forceinline__ __device__ void scale_apply_exp2(Tensor<Engine0, Layout0> &tenso
     }
 }
 
+
+template<bool zero_init=true, bool Scale_max=true, typename Engine0, typename Layout0,
+         typename Engine1, typename Layout1, typename Engine2, typename Layout2>
+__forceinline__ __device__ void generic_sm_exp_sum_interleave(
+    Tensor<Engine0, Layout0>& tensor, Tensor<Engine1, Layout1> const& max,
+    Tensor<Engine2, Layout2>& summary, const float scale) {
+    static_assert(decltype(size<0>(tensor))::value == 2 && decltype(size<1>(tensor))::value == 16);
+    using __float2 = __attribute__((ext_vector_type(2))) float;
+    const __float2 scalex2 = {scale, scale};
+    Tensor max_scaled = make_tensor<float>(layout(max));
+    __float2 sum_v[2] = {{zero_init ? 0.0f : summary(0), 0.0f},
+                         {zero_init ? 0.0f : summary(1), 0.0f}};
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        max_scaled(mi) = max(mi) == -INFINITY ? 0.f : max(mi) * (Scale_max ? scale : float(M_LOG2E));
+    }
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const __float2 max_scaledx2 = {-max_scaled(mi), -max_scaled(mi)};
+            const __float2 vx2_0 = {tensor(mi, ni), tensor(mi, ni + 4)};
+            const __float2 vx2_1 = {tensor(mi, ni + 8), tensor(mi, ni + 12)};
+            const __float2 res_0 = __builtin_hcu_pk_fma_f32(vx2_0, scalex2, max_scaledx2);
+            const __float2 res_1 = __builtin_hcu_pk_fma_f32(vx2_1, scalex2, max_scaledx2);
+            const float p0 = __builtin_amdgcn_exp2f(res_0.x);
+            const float p4 = __builtin_amdgcn_exp2f(res_0.y);
+            const float p8 = __builtin_amdgcn_exp2f(res_1.x);
+            const float p12 = __builtin_amdgcn_exp2f(res_1.y);
+            tensor(mi, ni) = p0;
+            tensor(mi, ni + 4) = p4;
+            tensor(mi, ni + 8) = p8;
+            tensor(mi, ni + 12) = p12;
+            const __float2 p04 = {p0, p4};
+            const __float2 p812 = {p8, p12};
+            const __float2 tmp_res = __builtin_hcu_pk_add_f32(p812, p04);
+            sum_v[mi] = __builtin_hcu_pk_add_f32(sum_v[mi], tmp_res);
+        }
+    }
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) summary(mi) = sum_v[mi].x + sum_v[mi].y;
+}
+
+// Standard FP32 probabilities with a balanced tile-local sum. The rescaled
+// running row_sum enters once, after the tile's horizontal sum.
+template<bool Scale_max=true, typename Engine0, typename Layout0,
+         typename Engine1, typename Layout1, typename Engine2, typename Layout2>
+__forceinline__ __device__ void generic_sm_exp_sum_balanced(
+    Tensor<Engine0, Layout0>& tensor, Tensor<Engine1, Layout1> const& max,
+    Tensor<Engine2, Layout2>& summary, const float scale) {
+    static_assert(decltype(size<0>(tensor))::value == 2 && decltype(size<1>(tensor))::value == 16);
+    using __float2 = __attribute__((ext_vector_type(2))) float;
+    const __float2 scalex2 = {scale, scale};
+    Tensor max_scaled = make_tensor<float>(layout(max));
+    // Pair adjacent groups immediately, retaining only the first half-tree.
+    __float2 even[2];
+    __float2 left[2];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        max_scaled(mi) = max(mi) == -INFINITY ? 0.f : max(mi) * (Scale_max ? scale : float(M_LOG2E));
+    }
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const __float2 max_scaledx2 = {-max_scaled(mi), -max_scaled(mi)};
+            const __float2 vx2_0 = {tensor(mi, ni), tensor(mi, ni + 4)};
+            const __float2 vx2_1 = {tensor(mi, ni + 8), tensor(mi, ni + 12)};
+            const __float2 res_0 = __builtin_hcu_pk_fma_f32(vx2_0, scalex2, max_scaledx2);
+            const __float2 res_1 = __builtin_hcu_pk_fma_f32(vx2_1, scalex2, max_scaledx2);
+            const float p0 = __builtin_amdgcn_exp2f(res_0.x);
+            const float p4 = __builtin_amdgcn_exp2f(res_0.y);
+            const float p8 = __builtin_amdgcn_exp2f(res_1.x);
+            const float p12 = __builtin_amdgcn_exp2f(res_1.y);
+            tensor(mi, ni) = p0;
+            tensor(mi, ni + 4) = p4;
+            tensor(mi, ni + 8) = p8;
+            tensor(mi, ni + 12) = p12;
+            const __float2 p04 = {p0, p4};
+            const __float2 p812 = {p8, p12};
+            const __float2 partial = __builtin_hcu_pk_add_f32(p812, p04);
+            if ((ni & 1) == 0) {
+                even[mi] = partial;
+            } else {
+                const __float2 pair = __builtin_hcu_pk_add_f32(even[mi], partial);
+                if (ni == 1) {
+                    left[mi] = pair;
+                } else {
+                    const __float2 tile = __builtin_hcu_pk_add_f32(left[mi], pair);
+                    const float tile_sum = tile.x + tile.y;
+                    summary(mi) += tile_sum;
+                }
+            }
+        }
+    }
+}
+
+
 template<bool zero_init=true, typename Engine0, typename Layout0, typename Engine1, typename Layout1>
 __device__ __forceinline__ void fast_reduce_max(Tensor<Engine0, Layout0> const& tensor, Tensor<Engine1, Layout1> &max){
     // When performing a 4-thread reduce, use 3 shfl + 3 fmaxf instead of
@@ -356,12 +454,7 @@ __forceinline__ __device__ void fast_scale_apply_exp2(Tensor<Engine0, Layout0> &
                 continue;
             }
             float2 a = {tensor(mi, ni), tensor(mi, ni + 4)};
-#if (defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__))
             asm volatile("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(a) : "v"(a), "v"(float2{b, b}), "v"(float2{c, c}));
-#else
-            a.x = a.x * b + c;
-            a.y = a.y * b + c;
-#endif
             tensor(mi, ni) = a.x;
             tensor(mi, ni + 4) = a.y;
         }
@@ -416,18 +509,16 @@ __forceinline__ __device__ void fast_scale_apply_exp2(Tensor<Engine0, Layout0> &
     }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <int kNRows, bool SkipIdentityRescale = false>
+template <int kNRows, bool SkipIdentityRescale = false, bool FixedShiftGuard = false,
+          bool RescaleRowwise = false, bool UseGenericSmSchedule = SkipIdentityRescale>
 struct Softmax {
-
+    
     using TensorT = decltype(make_tensor<float>(Shape<Int<kNRows>>{}));
     TensorT row_max, row_sum;
     float skip_softmax_threshold;
     uint32_t total_blocks;
     uint32_t skipped_blocks;
-
-    __forceinline__ __device__ Softmax() : skip_softmax_threshold(0.f), total_blocks(0), skipped_blocks(0)  {};
 
     template<typename Element, bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ auto fast_softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, float softmax_scale_log2) {
@@ -589,24 +680,59 @@ struct Softmax {
         return lse;
     };
 
+
+    __forceinline__ __device__ Softmax() : skip_softmax_threshold(0.f), total_blocks(0), skipped_blocks(0)  {};
+
     template<bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ void softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, float softmax_scale_log2) {
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         static_assert(decltype(size<0>(scores))::value == kNRows);
+        if constexpr (FixedShiftGuard) {
+            static_assert(kNRows == 2 && decltype(size<1>(scores))::value == 16);
+            // The only data-dependent decision happened before the K/V loop.
+            // This instantiation has no online-max or alpha-rescale path.
+            if constexpr (Is_first) {
+                #pragma unroll
+                for (int mi = 0; mi < kNRows; ++mi) row_max(mi) = 0.f;
+                flash::generic_sm_exp_sum_interleave</*zero_init=*/true>(scores, row_max, row_sum, softmax_scale_log2);
+            } else {
+                flash::generic_sm_exp_sum_balanced(scores, row_max, row_sum, softmax_scale_log2);
+            }
+            return;
+        }
+        constexpr bool kGenericSmSchedule = UseGenericSmSchedule && kNRows == 2
+            && decltype(size<1>(scores))::value == 16;
         if (Is_first) {
             flash::template reduce_max</*zero_init=*/true>(scores, row_max);
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
-            flash::reduce_sum</*zero_init=*/true>(scores, row_sum);
+            if constexpr (kGenericSmSchedule) {
+                flash::generic_sm_exp_sum_interleave</*zero_init=*/true>(scores, row_max, row_sum, softmax_scale_log2);
+            } else {
+                flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
+                flash::reduce_sum</*zero_init=*/true>(scores, row_sum);
+            }
         } else {
             Tensor scores_max_prev = make_fragment_like(row_max);
-            hute::copy(row_max, scores_max_prev);
-            flash::template reduce_max</*zero_init=*/false>(scores, row_max);
+            if constexpr (!RescaleRowwise || Check_inf) {
+                hute::copy(row_max, scores_max_prev);
+                flash::template reduce_max</*zero_init=*/false>(scores, row_max);
+            }
             // Reshape acc_o from (MMA=4, MMA_M, MMA_K) to (nrow=(2, MMA_M), ncol=(2, MMA_K))
             Tensor acc_o_rowcol = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
             static_assert(decltype(size<0>(acc_o_rowcol))::value == kNRows);
             #pragma unroll
             for (int mi = 0; mi < size(row_max); ++mi) {
+                if constexpr (RescaleRowwise && !Check_inf) {
+                    MaxOp<float> max_op;
+                    const float previous = row_max(mi);
+                    float local_max = previous;
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(scores); ++ni) {
+                        local_max = max_op(local_max, scores(mi, ni));
+                    }
+                    scores_max_prev(mi) = previous;
+                    row_max(mi) = Allreduce<64>::run(local_max, max_op);
+                }
                 float scores_max_cur = !Check_inf
                     ? row_max(mi)
                     : (row_max(mi) == -INFINITY ? 0.0f : row_max(mi));
@@ -631,10 +757,14 @@ struct Softmax {
                 }
                 #endif
             }
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
-            // We don't do the reduce across threads here since we don't need to use the row_sum.
-            // We do that reduce at the end when we need to normalize the softmax.
-            flash::reduce_sum</*zero_init=*/false>(scores, row_sum);
+            if constexpr (kGenericSmSchedule) {
+                flash::generic_sm_exp_sum_balanced(scores, row_max, row_sum, softmax_scale_log2);
+            } else {
+                flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
+                // We don't do the reduce across threads here since we don't need to use the row_sum.
+                // We do that reduce at the end when we need to normalize the softmax.
+                flash::reduce_sum</*zero_init=*/false>(scores, row_sum);
+            }
         }
         
     };

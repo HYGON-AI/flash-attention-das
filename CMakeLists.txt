@@ -78,13 +78,10 @@ set(MHA_COMPILE_OPTIONS
   -ffast-math
   -mno-fma
   -DHCU_ASM
-  -DFLASH_ATTENTION_BF16_TYPE=0
   -DFLASHATTENTION_DISABLE_BACKWARD
   -DFLASHATTENTION_DISABLE_DROPOUT
   -DFLASHATTENTION_DISABLE_ALIBI
   -DFLASHATTENTION_DISABLE_SOFTCAP
-  -DFLASHATTENTION_DISABLE_UNEVEN_K
-  -DFLASHATTENTION_DISABLE_LOCAL
   -DBWDSEPARATE
   -DBF162FLOAT_USE_ASM
   -mllvm
@@ -123,12 +120,18 @@ set(MHA_KERNEL_OBJECTS)
 foreach(generated_kernel IN LISTS MHA_KERNEL_SOURCES_TO_COMPILE)
   get_filename_component(kernel_stem "${generated_kernel}" NAME_WE)
   set(kernel_object "${CMAKE_CURRENT_BINARY_DIR}/mha_objects/${kernel_stem}.o")
+  set(kernel_compile_options ${MHA_COMPILE_OPTIONS})
+  if(kernel_stem MATCHES "^flash_fwd_attnmask_")
+    # Explicit masks can leave an entire K tile invisible to a query. Preserve
+    # the softmax -inf/NaN guards even when the other fast-math options are used.
+    list(APPEND kernel_compile_options -fno-finite-math-only)
+  endif()
   add_custom_command(
     OUTPUT "${kernel_object}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory
       "${CMAKE_CURRENT_BINARY_DIR}/mha_objects"
     COMMAND "${MHA_HIP_COMPILER}"
-      ${MHA_COMPILE_OPTIONS}
+      ${kernel_compile_options}
       ${MHA_INCLUDE_OPTIONS}
       -c "${generated_kernel}"
       -o "${kernel_object}"

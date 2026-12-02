@@ -24,11 +24,15 @@
             :); \
     }
 
-template<int kBlockN, int kHeadDim, int WARP_M, int WARP_N, typename Element, typename ElementAccum>
+template<int kBlockN, int kHeadDim, int WARP_M, int WARP_N, typename Element, typename ElementAccum, bool Init = true, bool PrefetchHigh = false, bool Is_even_MN = true>
 __forceinline__ __device__ void fp8_qk_gemm(
     vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16],
     union_vec16_fp8 q_regs[WARP_M / 16][kHeadDim / 64],
-    int8_t* k_lds
+    int8_t* k_lds,
+    Element* k_ptr_high = nullptr,
+    int warp_id = 0,
+    int k_row_stride = 0,
+    int max_seq_kv_offset = 0
 ) {
     int tx = threadIdx.x;
     int lane_id = tx & 63;
@@ -52,13 +56,22 @@ __forceinline__ __device__ void fp8_qk_gemm(
             DS_READ_MATRIX_64x16_B8_GFX92A(k_lds_load_offset + 4096, k_regs[k_tile][1].i32x4, true)
         }
 
-        #pragma unroll
-        for (int k_loop = 0; k_loop < kBlockN / WARP_N; ++k_loop) {
+        if constexpr (PrefetchHigh) {
+            // 低半 K fragment 已进 VGPR; 等所有 wave 的 DS read 完成,
+            // 在高半 MMAC 期间把高 128 列写进同一个 K stage.
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier\n");
+            fp8_prefetch_k_to_lds_b64<Is_even_MN, 128, WARP_N, Element>(k_ptr_high, k_lds, warp_id, k_row_stride, max_seq_kv_offset);
+        }
+
+        if constexpr (Init) {
             #pragma unroll
-            for (int m_idx = 0; m_idx < WARP_M / 16; ++m_idx) {
+            for (int k_loop = 0; k_loop < kBlockN / WARP_N; ++k_loop) {
                 #pragma unroll
-                for (int n_idx = 0; n_idx < WARP_N / 16; ++n_idx) {
-                    inline_vgpr4_init_zero(s_reg[k_loop][m_idx][n_idx]);
+                for (int m_idx = 0; m_idx < WARP_M / 16; ++m_idx) {
+                    #pragma unroll
+                    for (int n_idx = 0; n_idx < WARP_N / 16; ++n_idx) {
+                        inline_vgpr4_init_zero(s_reg[k_loop][m_idx][n_idx]);
+                    }
                 }
             }
         }
@@ -478,4 +491,100 @@ __forceinline__ __device__ void fp8_qk_gemm(
             }
         }
     }
+}
+
+// 32KB K/V 布局下的完整 256 列 QK. 低/高 128 列 K 都在 LDS 中,
+// 两半之间不需要 barrier. K wait 之后发 V full tile prefetch, 与 QK 重叠.
+// 保守版本: 一次只持有一个 128 列的 k_regs fragment.
+template<bool Is_even_MN, int kBlockN, int WARP_M, int WARP_N, typename Element, typename ElementAccum, bool Init>
+__forceinline__ __device__ void fp8_qk_gemm_d256(
+    vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16],
+    union_vec16_fp8 q_regs_lo[WARP_M / 16][2],
+    union_vec16_fp8 q_regs_hi[WARP_M / 16][2],
+    int8_t* k_lds,
+    Element* v_ptr,
+    int8_t* v_lds,
+    int warp_id,
+    int v_row_stride,
+    int max_seq_kv_offset
+) {
+    static_assert(kBlockN == 64 && WARP_N == 32,
+                  "D256 QK expects B64/WARP_N32");
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)\ns_barrier\n");
+    __builtin_amdgcn_sched_barrier(0);
+
+    // V full tile prefetch 与下面的 QK 重叠.
+    fp8_prefetch_v_to_lds_d256<Is_even_MN, kBlockN, 128, WARP_N, Element>(v_ptr, v_lds, warp_id, v_row_stride, max_seq_kv_offset);
+
+    union_vec16_fp8 k_regs[kBlockN / 16][2];
+
+    // 低 128 列: K 低半在 k_lds + 0.
+    #pragma unroll
+    for (int k_tile = 0; k_tile < kBlockN / 16; ++k_tile) {
+        int k_lds_load_offset = reinterpret_cast<size_t>(k_lds) + (k_tile >> 2) * 8192 + (k_tile & 3) * 1024;
+        DS_READ_MATRIX_64x16_B8_GFX92A(k_lds_load_offset, k_regs[k_tile][0].i32x4, true)
+        DS_READ_MATRIX_64x16_B8_GFX92A(k_lds_load_offset + 4096, k_regs[k_tile][1].i32x4, true)
+    }
+
+    if constexpr (Init) {
+        #pragma unroll
+        for (int k_loop = 0; k_loop < kBlockN / WARP_N; ++k_loop) {
+            #pragma unroll
+            for (int m_idx = 0; m_idx < WARP_M / 16; ++m_idx) {
+                #pragma unroll
+                for (int n_idx = 0; n_idx < WARP_N / 16; ++n_idx) {
+                    inline_vgpr4_init_zero(s_reg[k_loop][m_idx][n_idx]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int k_tile = 0; k_tile < kBlockN / 16; ++k_tile) {
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(%0)\n":: "B"((kBlockN / 16 - k_tile - 1) * 2));
+        __builtin_amdgcn_sched_barrier(0);
+        const int k_loop = k_tile / (WARP_N / 16);
+        const int n_idx = k_tile % (WARP_N / 16);
+        #pragma unroll
+        for (int h_idx = 0; h_idx < 2; ++h_idx) {
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                #pragma unroll
+                for (int m_idx = 0; m_idx < WARP_M / 16; ++m_idx) {
+                    s_reg[k_loop][m_idx][n_idx].f32 = mmac_4interleave_fp8_gfx92a<int8_t, ElementAccum>(q_regs_lo[m_idx][h_idx].i8x8[k_idx], k_regs[k_tile][h_idx].i8x8[k_idx], s_reg[k_loop][m_idx][n_idx].f32);
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+
+    // 高 128 列: K 高半在 k_lds + 8192, 复用 k_regs.
+    #pragma unroll
+    for (int k_tile = 0; k_tile < kBlockN / 16; ++k_tile) {
+        int k_lds_load_offset = reinterpret_cast<size_t>(k_lds) + 8192 + (k_tile >> 2) * 8192 + (k_tile & 3) * 1024;
+        DS_READ_MATRIX_64x16_B8_GFX92A(k_lds_load_offset, k_regs[k_tile][0].i32x4, true)
+        DS_READ_MATRIX_64x16_B8_GFX92A(k_lds_load_offset + 4096, k_regs[k_tile][1].i32x4, true)
+    }
+
+    #pragma unroll
+    for (int k_tile = 0; k_tile < kBlockN / 16; ++k_tile) {
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_waitcnt lgkmcnt(%0)\n":: "B"((kBlockN / 16 - k_tile - 1) * 2));
+        __builtin_amdgcn_sched_barrier(0);
+        const int k_loop = k_tile / (WARP_N / 16);
+        const int n_idx = k_tile % (WARP_N / 16);
+        #pragma unroll
+        for (int h_idx = 0; h_idx < 2; ++h_idx) {
+            #pragma unroll
+            for (int k_idx = 0; k_idx < 2; ++k_idx) {
+                #pragma unroll
+                for (int m_idx = 0; m_idx < WARP_M / 16; ++m_idx) {
+                    s_reg[k_loop][m_idx][n_idx].f32 = mmac_4interleave_fp8_gfx92a<int8_t, ElementAccum>(q_regs_hi[m_idx][h_idx].i8x8[k_idx], k_regs[k_tile][h_idx].i8x8[k_idx], s_reg[k_loop][m_idx][n_idx].f32);
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
 }

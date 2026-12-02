@@ -59,6 +59,82 @@ __forceinline__ __device__ void store_s_dmask_gfx936(
     }
 }
 
+template<typename RegType, typename StoreType, int WARP_M, int WARP_N, int kBlockM, int kBlockN, bool Is_even_MN>
+__forceinline__ __device__ void store_s_dmask_hdim16(
+    void *p_ptr,
+    RegType s_reg[(WARP_M / 32) * (WARP_N / 32)][4],
+    int bidb,
+    int bidh,
+    int m_block,
+    int n_block,
+    int warp_id,
+    int lane_id,
+    int num_heads,
+    int seqlen_q_rounded,
+    int seqlen_k_rounded,
+    int actual_seqlen_q,
+    int actual_seqlen_k
+) {
+    if (p_ptr == nullptr) return;
+    StoreType *p = reinterpret_cast<StoreType *>(p_ptr);
+
+    #pragma unroll
+    for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+        #pragma unroll
+        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+            #pragma unroll
+            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                #pragma unroll
+                for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int q_row = m_block * kBlockM + warp_id * WARP_M + mi * 32 + (lane_id & 15) + min_tile_m * 16;
+                        const int k_col = n_block * kBlockN + ni * 32 + (lane_id >> 4) * 4 + min_tile_n * 16 + vec_idx;
+                        const int offset = ((bidb * num_heads + bidh) * seqlen_q_rounded + q_row) * seqlen_k_rounded + k_col;
+                        const float value = s_reg[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+                        if constexpr (Is_even_MN) {
+                            p[offset] = static_cast<StoreType>(value);
+                        } else {
+                            if (q_row < seqlen_q_rounded && k_col < seqlen_k_rounded) {
+                                p[offset] = (q_row < actual_seqlen_q && k_col < actual_seqlen_k) ? static_cast<StoreType>(value) : static_cast<StoreType>(0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename DataType, int WARP_M, int WARP_N>
+inline __device__ void apply_mask_hdim16(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const int max_seqlen_k, const int col_idx_offset_ = 0) {
+    const int lane_id = threadIdx.x & 63;
+    const int col_idx_offset = col_idx_offset_ + (lane_id >> 4) * 4;
+
+    #pragma unroll
+    for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+        #pragma unroll
+        for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+            const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 16;
+            #pragma unroll
+            for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                const int col_idx = col_idx_base + vec_idx;
+                if (col_idx >= max_seqlen_k) {
+                    #pragma unroll
+                    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+                        #pragma unroll
+                        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                            tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 template <typename DataType, int WARP_M, int WARP_N>
 inline __device__ void apply_mask(DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4], const int max_seqlen_k,
                                   const int col_idx_offset_ = 0) {
@@ -167,6 +243,59 @@ inline __device__ void apply_dropout(DataType tensor[(WARP_M / 32) * (WARP_N / 3
     }
 }
 
+template <bool Encode_dropout_in_sign_bit=false, typename DataType, int WARP_M, int WARP_N, int BLOCK_ROW_STRIDE, bool Is_even_MN>
+inline __device__ void apply_dropout_hdim16(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const int max_seqlen_q, const int max_seqlen_k,
+        const int row_idx_offset_, const int col_idx_offset_,
+        const int batch_head_idx, unsigned long long seed,
+        unsigned long long offset, uint32_t p_dropout_in_8bits_value,
+        union_vec2_uint rowcol, uint32_t *dropout_debug_count) {
+    const int lane_id = threadIdx.x & 63;
+    const uint32_t p_dropout_threshold = min(255u, p_dropout_in_8bits_value + 1u);
+    const unsigned long long offset_base = offset - static_cast<unsigned long long>(lane_id);
+    (void)rowcol;
+    (void)BLOCK_ROW_STRIDE;
+
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const int abs_q = row_idx_offset_ + mi * 32 + (lane_id & 15) + min_tile_m * 16;
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int abs_k = col_idx_offset_ + ni * 32 + (lane_id >> 4) * 4 + min_tile_n * 16 + vec_idx;
+                        if constexpr (!Is_even_MN) {
+                            if (abs_q >= max_seqlen_q || abs_k >= max_seqlen_k) {
+                                continue;
+                            }
+                        }
+                        const uint32_t rand_pack = dropout_rand_2x2_u32(seed, offset_base, batch_head_idx, abs_q, abs_k);
+                        const uint32_t cur_rand = dropout_rand_2x2_byte(rand_pack, abs_q, abs_k);
+                        const bool drop = cur_rand > p_dropout_threshold;
+                        float value = tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+                        if constexpr (Encode_dropout_in_sign_bit) {
+                            value = drop ? encode_dropout_sign_bit(value == 0.0f ? 1.0f : value) : clear_dropout_sign_bit(value);
+                        } else {
+                            value *= drop ? 0.0f : 1.0f;
+                        }
+                        tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] = value;
+                        #ifdef FA_DEBUG
+                        if (drop) {
+                            atomicAdd(dropout_debug_count, 1);
+                        }
+                        #endif
+                    }
+                }
+            }
+        }
+    }
+}
+
 
 template <typename DataType, int WARP_M, int WARP_N>
 inline __device__ void apply_mask_causal(DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4], const int col_idx_offset_,
@@ -191,6 +320,40 @@ inline __device__ void apply_mask_causal(DataType tensor[(WARP_M / 32) * (WARP_N
                     for(int vec_idx = 0; vec_idx < 4; ++vec_idx) {
                         const int col_idx = col_idx_base + vec_idx * 8;
                         tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] = (col_idx > col_idx_limit_right) ? -INFINITY: tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename DataType, int WARP_M, int WARP_N>
+inline __device__ void apply_mask_causal_hdim16(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q) {
+    const int lane_id = threadIdx.x & 63;
+    // K^T is column-shuffled by prefetch_k_to_lds_hdim16 to match gfx938.
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_ + (lane_id >> 4) * 4;
+
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            const int col_idx_limit_right = std::min(max_seqlen_k, row_idx + max_seqlen_k - max_seqlen_q);
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 16;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int mmac_id = min_tile_n * 2 + min_tile_m;
+                        tensor[mi + ni * (WARP_M / 32)][mmac_id].f32[vec_idx] = (col_idx > col_idx_limit_right) ? -INFINITY : tensor[mi + ni * (WARP_M / 32)][mmac_id].f32[vec_idx];
                     }
                 }
             }
@@ -233,6 +396,74 @@ inline __device__ void apply_mask_local(DataType tensor[(WARP_M / 32) * (WARP_N 
     }
 }
 
+template <bool HasWSLeft=true, typename DataType, int WARP_M, int WARP_N>
+inline __device__ void apply_mask_local_hdim16(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q,
+        const int window_size_left, const int window_size_right) {
+    const int lane_id = threadIdx.x & 63;
+    // K^T is column-shuffled by prefetch_k_to_lds_hdim16 to match gfx938.
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_ + (lane_id >> 4) * 4;
+
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            const int col_idx_limit_left = std::max(0, row_idx + 1 + max_seqlen_k - max_seqlen_q - window_size_left);
+            const int col_idx_limit_right = std::min(max_seqlen_k - 1, row_idx + max_seqlen_k - max_seqlen_q + window_size_right);
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 16;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int mmac_id = min_tile_n * 2 + min_tile_m;
+                        tensor[mi + ni * (WARP_M / 32)][mmac_id].f32[vec_idx] = (row_idx >= max_seqlen_q || col_idx > col_idx_limit_right || (HasWSLeft && col_idx < (col_idx_limit_left - 1))) ? -INFINITY : tensor[mi + ni * (WARP_M / 32)][mmac_id].f32[vec_idx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+template <typename DataType, int WARP_M, int WARP_N>
+inline __device__ void apply_alibi_hdim16(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q,
+        float gAlibi) {
+    const int lane_id = threadIdx.x & 63;
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_ + (lane_id >> 4) * 4;
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 16;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int relative_pos = row_idx + max_seqlen_k - max_seqlen_q - col_idx;
+                        tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] += -gAlibi * static_cast<float>(relative_pos >= 0 ? relative_pos : -relative_pos);
+                    }
+                }
+            }
+        }
+    }
+}
 
 template <typename DataType, int WARP_M, int WARP_N>
 inline __device__ void apply_alibi(DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4], const int col_idx_offset_,
@@ -258,6 +489,248 @@ inline __device__ void apply_alibi(DataType tensor[(WARP_M / 32) * (WARP_N / 32)
                         const int relative_pos = row_idx + max_seqlen_k - max_seqlen_q - col_idx;
                         tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] +=
                             -gAlibi * static_cast<float>(relative_pos >= 0 ? relative_pos : -relative_pos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// gfx936 softmax helpers for the interleaved QK fragment layout.
+template <typename DataType, int WARP_M, int WARP_N,
+          int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void apply_mask_gfx936(
+        DataType tensor[Mtile * (WARP_N / 32)][4],
+        const int max_seqlen_k, const int col_idx_offset_ = 0) {
+    const int lane_id = threadIdx.x & 63;
+    const int col_idx_offset = col_idx_offset_
+        + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1);
+
+    #pragma unroll
+    for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+        #pragma unroll
+        for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+            const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 4;
+            #pragma unroll
+            for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                const int col_idx = col_idx_base + vec_idx;
+                if (col_idx >= max_seqlen_k) {
+                    #pragma unroll
+                    for (int mi = 0; mi < Mtile; ++mi) {
+                        #pragma unroll
+                        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+                            tensor[mi + ni * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx] = -INFINITY;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename DataType, int WARP_M, int WARP_N,
+          int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void apply_mask_causal_gfx936(
+        DataType tensor[Mtile * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q) {
+    const int lane_id = threadIdx.x & 63;
+    // Match the four-key lane layout of prefetch_k_to_lds_gfx936.
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_
+        + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1);
+
+    #pragma unroll
+    for (int mi = 0; mi < Mtile; ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            const int col_idx_limit_right = std::min(max_seqlen_k, row_idx + max_seqlen_k - max_seqlen_q);
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 4;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int mmac_id = min_tile_n * 2 + min_tile_m;
+                        tensor[mi + ni * Mtile][mmac_id].f32[vec_idx] = (col_idx > col_idx_limit_right) ? -INFINITY : tensor[mi + ni * Mtile][mmac_id].f32[vec_idx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool HasWSLeft=true, typename DataType, int WARP_M, int WARP_N, int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void apply_mask_local_gfx936(
+        DataType tensor[Mtile * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q,
+        const int window_size_left, const int window_size_right) {
+    const int lane_id = threadIdx.x & 63;
+    // Match the four-key lane layout of prefetch_k_to_lds_gfx936.
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_
+        + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1);
+
+    #pragma unroll
+    for (int mi = 0; mi < Mtile; ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            const int col_idx_limit_left = std::max(0, row_idx + 1 + max_seqlen_k - max_seqlen_q - window_size_left);
+            const int col_idx_limit_right = std::min(max_seqlen_k - 1, row_idx + max_seqlen_k - max_seqlen_q + window_size_right);
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 4;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int mmac_id = min_tile_n * 2 + min_tile_m;
+                        tensor[mi + ni * Mtile][mmac_id].f32[vec_idx] = (row_idx >= max_seqlen_q || col_idx > col_idx_limit_right || (HasWSLeft && col_idx < (col_idx_limit_left - 1))) ? -INFINITY : tensor[mi + ni * Mtile][mmac_id].f32[vec_idx];
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <typename DataType, int WARP_M, int WARP_N, int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void apply_alibi_gfx936(
+        DataType tensor[Mtile * (WARP_N / 32)][4],
+        const int col_idx_offset_, const int max_seqlen_k,
+        const int row_idx_offset_, const int max_seqlen_q,
+        float gAlibi) {
+    const int lane_id = threadIdx.x & 63;
+    const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+    const int col_idx_offset = col_idx_offset_
+        + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1);
+    #pragma unroll
+    for (int mi = 0; mi < Mtile; ++mi) {
+        const int row_idx_base = row_idx_offset + mi * 32;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+            const int row_idx = row_idx_base + min_tile_m * 16;
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    const int col_idx_base = col_idx_offset + ni * 32 + min_tile_n * 4;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int col_idx = col_idx_base + vec_idx;
+                        const int relative_pos = row_idx + max_seqlen_k - max_seqlen_q - col_idx;
+                        tensor[mi + ni * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx] += -gAlibi * static_cast<float>(relative_pos >= 0 ? relative_pos : -relative_pos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool Encode_dropout_in_sign_bit=false, typename DataType, int WARP_M, int WARP_N, int BLOCK_ROW_STRIDE, bool Is_even_MN,
+          int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void apply_dropout_gfx936(
+        DataType tensor[Mtile * (WARP_N / 32)][4],
+        const int max_seqlen_q, const int max_seqlen_k,
+        const int row_idx_offset_, const int col_idx_offset_,
+        const int batch_head_idx, unsigned long long seed,
+        unsigned long long offset, uint32_t p_dropout_in_8bits_value,
+        union_vec2_uint rowcol, uint32_t *dropout_debug_count) {
+    const int lane_id = threadIdx.x & 63;
+    const uint32_t p_dropout_threshold = min(255u, p_dropout_in_8bits_value + 1u);
+    const unsigned long long offset_base = offset - static_cast<unsigned long long>(lane_id);
+    (void)rowcol;
+    (void)BLOCK_ROW_STRIDE;
+
+    #pragma unroll
+    for (int mi = 0; mi < Mtile; ++mi) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+            const int abs_q = row_idx_offset_ + mi * 32 + (lane_id & 15) + min_tile_m * 16;
+            #pragma unroll
+            for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int abs_k = col_idx_offset_ + ni * 32 + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1)
+                            + min_tile_n * 4 + vec_idx;
+                        if constexpr (!Is_even_MN) {
+                            if (abs_q >= max_seqlen_q || abs_k >= max_seqlen_k) {
+                                continue;
+                            }
+                        }
+                        const uint32_t rand_pack = dropout_rand_2x2_u32(seed, offset_base, batch_head_idx, abs_q, abs_k);
+                        const uint32_t cur_rand = dropout_rand_2x2_byte(rand_pack, abs_q, abs_k);
+                        const bool drop = cur_rand > p_dropout_threshold;
+                        float value = tensor[mi + ni * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+                        if constexpr (Encode_dropout_in_sign_bit) {
+                            value = drop ? encode_dropout_sign_bit(value == 0.0f ? 1.0f : value) : clear_dropout_sign_bit(value);
+                        } else {
+                            value *= drop ? 0.0f : 1.0f;
+                        }
+                        tensor[mi + ni * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx] = value;
+                        #ifdef FA_DEBUG
+                        if (drop) {
+                            atomicAdd(dropout_debug_count, 1);
+                        }
+                        #endif
+                    }
+                }
+            }
+        }
+    }
+}
+
+template<typename RegType, typename StoreType, int WARP_M, int WARP_N, int kBlockM, int kBlockN, bool Is_even_MN,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+__forceinline__ __device__ void store_s_dmask_gfx936_lit(
+    void *p_ptr,
+    RegType s_reg[Mtile * (WARP_N / 32)][4],
+    int bidb,
+    int bidh,
+    int m_block,
+    int n_block,
+    int warp_id,
+    int lane_id,
+    int num_heads,
+    int seqlen_q_rounded,
+    int seqlen_k_rounded,
+    int actual_seqlen_q,
+    int actual_seqlen_k
+) {
+    if (p_ptr == nullptr) return;
+    StoreType *p = reinterpret_cast<StoreType *>(p_ptr);
+
+    #pragma unroll
+    for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            #pragma unroll
+            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                #pragma unroll
+                for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const int q_row = m_block * kBlockM + warp_id * WARP_M + mi * 32 + (lane_id & 15) + min_tile_m * 16;
+                        const int k_col = n_block * kBlockN + ni * 32 + 16 * ((lane_id >> 5) & 1) + 8 * ((lane_id >> 4) & 1)
+                            + min_tile_n * 4 + vec_idx;
+                        const int offset = ((bidb * num_heads + bidh) * seqlen_q_rounded + q_row) * seqlen_k_rounded + k_col;
+                        const float value = s_reg[mi + ni * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+                        if constexpr (Is_even_MN) {
+                            p[offset] = static_cast<StoreType>(value);
+                        } else {
+                            if (q_row < seqlen_q_rounded && k_col < seqlen_k_rounded) {
+                                p[offset] = (q_row < actual_seqlen_q && k_col < actual_seqlen_k) ? static_cast<StoreType>(value) : static_cast<StoreType>(0);
+                            }
+                        }
                     }
                 }
             }
@@ -480,6 +953,176 @@ inline __device__ void scale_apply_exp2(DataType0 tensor[(WARP_M / 32) * (WARP_N
 
 
 
+template<bool Is_first, bool Check_inf, typename DataType0, typename DataType1, int K/*head_dim*/, int kBlockK, int WARP_M, int WARP_N, bool IsInference=true, int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void softmax_rescale_o_gfx936(DataType0 scores[(WARP_N / 32) * Mtile][4], DataType1 *scores_max, DataType1 *scores_sum,
+                                         DataType0 acc_o[(K / kBlockK) * Mtile * (kBlockK / 32)][4], float softmax_scale_log2) {
+    if constexpr (Is_first) {
+        reduce_max</*zero_init=*/true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max);
+        scale_apply_exp2<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max, softmax_scale_log2);
+        reduce_sum<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_sum);
+    } else {
+        constexpr int Mfrag = WARP_M / 16;
+
+        DataType1 scores_max_cur[Mtile];
+
+        // reduce_max<false>: local max, then four-lane allreduce.
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            scores_max_cur[mi].u64 = scores_max[mi].u64;
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < Mfrag; ++min_tile_m) {
+                float cur = scores_max_cur[mi].f32[min_tile_m];
+                #pragma unroll
+                for (int n_idx = 0; n_idx < (WARP_N / 32); ++n_idx) {
+                    #pragma unroll
+                    for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                        #pragma unroll
+                        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                            cur = max(cur, scores[mi + n_idx * Mtile][min_tile_n * 2 + min_tile_m].f32[vec_idx]);
+                        }
+                    }
+                }
+                scores_max_cur[mi].f32[min_tile_m] = cur;
+            }
+        }
+        MaxOp<float> max_op;
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            scores_max_cur[mi] = Allreduce<64>::run(scores_max_cur[mi], max_op);
+        }
+
+        // Rescale the running denominator and acc_o.
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < Mfrag; ++min_tile_m) {
+                const float cur_max = !Check_inf
+                    ? scores_max_cur[mi].f32[min_tile_m]
+                    : (scores_max_cur[mi].f32[min_tile_m] == -INFINITY ? 0.0f : scores_max_cur[mi].f32[min_tile_m]);
+                if (IsInference or scores_max[mi].f32[min_tile_m] < cur_max) {
+                    const float scores_scale = __llvm_exp2_f32((scores_max[mi].f32[min_tile_m] - cur_max) * softmax_scale_log2);
+                    scores_sum[mi].f32[min_tile_m] *= scores_scale;
+                    __float2 scores_scale_pair = {scores_scale, scores_scale};
+                    #pragma unroll
+                    for (int pv_n_loop = 0; pv_n_loop < (K / kBlockK); ++pv_n_loop) {
+                        #pragma unroll
+                        for (int ni = 0; ni < (kBlockK / 32); ++ni) {
+                            #pragma unroll
+                            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                                const int pv_tile_id = pv_n_loop * Mtile * (kBlockK / 32) + mi + ni * Mtile;
+                                const int mmac_id = min_tile_n * 2 + min_tile_m;
+                            #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+                                #pragma unroll
+                                for (int vec_idx = 0; vec_idx < 2; ++vec_idx) {
+                                    acc_o[pv_tile_id][mmac_id].u64[vec_idx] = __builtin_hcu_pk_mul_f32(
+                                        acc_o[pv_tile_id][mmac_id].u64[vec_idx], scores_scale_pair);
+                                }
+                            #else
+                                #pragma unroll
+                                for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                                    acc_o[pv_tile_id][mmac_id].f32[vec_idx] *= scores_scale;
+                                }
+                            #endif
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // scale_apply_exp2<true>
+        const __float2 scale_pair = {softmax_scale_log2, softmax_scale_log2};
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < Mfrag; ++min_tile_m) {
+                const float max_scaled = (scores_max_cur[mi].f32[min_tile_m] == -INFINITY)
+                    ? 0.f : scores_max_cur[mi].f32[min_tile_m] * softmax_scale_log2;
+                __float2 neg_max_scaled_pair = {-max_scaled, -max_scaled};
+                #pragma unroll
+                for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                    #pragma unroll
+                    for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                        const int qk_tile_id = mi + ni * Mtile;
+                        const int mmac_id = min_tile_n * 2 + min_tile_m;
+                    #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+                        #pragma unroll
+                        for (int vec_idx = 0; vec_idx < 2; ++vec_idx) {
+                            scores[qk_tile_id][mmac_id].u64[vec_idx] = __builtin_hcu_pk_fma_f32(
+                                scores[qk_tile_id][mmac_id].u64[vec_idx], scale_pair, neg_max_scaled_pair);
+                        }
+                        #pragma unroll
+                        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                            scores[qk_tile_id][mmac_id].f32[vec_idx] = __llvm_exp2_f32(scores[qk_tile_id][mmac_id].f32[vec_idx]);
+                        }
+                    #else
+                        #pragma unroll
+                        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                            scores[qk_tile_id][mmac_id].f32[vec_idx] = __llvm_exp2_f32(
+                                scores[qk_tile_id][mmac_id].f32[vec_idx] * softmax_scale_log2 - max_scaled);
+                        }
+                    #endif
+                    }
+                }
+            }
+        }
+
+        // reduce_sum<true>: local sum, then four-lane allreduce.
+        DataType1 scores_sum_cur[Mtile];
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            scores_sum_cur[mi].u64 = 0;
+            #pragma unroll
+            for (int n_idx = 0; n_idx < (WARP_N / 32); ++n_idx) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                    #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+                        if constexpr (Mfrag == 1) {
+                            scores_sum_cur[mi].f32[0] += scores[mi + n_idx * Mtile][min_tile_n * 2].f32[vec_idx];
+                        } else {
+                            __float2 additem_pair = {
+                                scores[mi + n_idx * Mtile][min_tile_n * 2].f32[vec_idx],
+                                scores[mi + n_idx * Mtile][min_tile_n * 2 + 1].f32[vec_idx]};
+                            scores_sum_cur[mi].u64 = __builtin_hcu_pk_add_f32(scores_sum_cur[mi].u64, additem_pair);
+                        }
+                    #else
+                        scores_sum_cur[mi].f32[0] += scores[mi + n_idx * Mtile][min_tile_n * 2].f32[vec_idx];
+                        if constexpr (Mfrag == 2) {
+                            scores_sum_cur[mi].f32[1] += scores[mi + n_idx * Mtile][min_tile_n * 2 + 1].f32[vec_idx];
+                        }
+                    #endif
+                    }
+                }
+            }
+        }
+        SumOp<float> sum_op;
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            scores_sum_cur[mi] = Allreduce<64>::run(scores_sum_cur[mi], sum_op);
+        }
+
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            if constexpr (Mfrag == 1) {
+                scores_sum[mi].f32[0] += scores_sum_cur[mi].f32[0];
+            } else {
+            #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+                scores_sum[mi].u64 = __builtin_hcu_pk_add_f32(scores_sum[mi].u64, scores_sum_cur[mi].u64);
+            #else
+                scores_sum[mi].f32[0] += scores_sum_cur[mi].f32[0];
+                scores_sum[mi].f32[1] += scores_sum_cur[mi].f32[1];
+            #endif
+            }
+            scores_max[mi].f32[0] = scores_max_cur[mi].f32[0];
+            if constexpr (Mfrag == 2) {
+                scores_max[mi].f32[1] = scores_max_cur[mi].f32[1];
+            }
+        }
+    }
+};
+
 template<bool Is_first, bool Check_inf, typename DataType0, typename DataType1, int K/*head_dim*/, int kBlockK, int WARP_M, int WARP_N, bool IsInference=true>
 inline __device__ void softmax_rescale_o(DataType0 scores[(WARP_N / 32) * (WARP_M / 32)][4], DataType1 *scores_max, DataType1 *scores_sum,
                                          DataType0 acc_o[(K / kBlockK) * (WARP_M / 32) * (kBlockK / 32)][4], float softmax_scale_log2) {
@@ -563,44 +1206,123 @@ inline __device__ void softmax_rescale_o(DataType0 scores[(WARP_N / 32) * (WARP_
     }
 };
 
+template<bool Is_first, bool Check_inf, typename DataType0, typename DataType1, int K, int kBlockK, int WARP_M, int WARP_N, bool IsInference=true>
+inline __device__ void softmax_rescale_o_hdim16(
+        DataType0 scores[(WARP_N / 32) * (WARP_M / 32)][4],
+        DataType1 *scores_max, DataType1 *scores_sum,
+        DataType0 acc_o[(K / 16) * (WARP_M / 32)][2],
+        float softmax_scale_log2) {
+    static_assert(K % 16 == 0);
+    static_assert(kBlockK == 16);
+    static_assert(WARP_M == 32);
+    static_assert(WARP_N % 32 == 0);
+
+    if constexpr (Is_first) {
+        reduce_max</*zero_init=*/true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max);
+        scale_apply_exp2<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max, softmax_scale_log2);
+        reduce_sum<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_sum);
+    } else {
+        DataType1 scores_max_cur[WARP_M / 32];
+        reduce_max</*zero_init=*/false, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max, scores_max_cur);
+
+        #pragma unroll
+        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                const float scores_max_cur_reg = !Check_inf
+                    ? scores_max_cur[mi * 2].f32[min_tile_m]
+                    : (scores_max_cur[mi * 2].f32[min_tile_m] == -INFINITY
+                           ? 0.0f
+                           : scores_max_cur[mi * 2].f32[min_tile_m]);
+                const float old_max = scores_max[mi * 2].f32[min_tile_m];
+
+                if (IsInference or old_max < scores_max_cur_reg) {
+                    const float scores_scale = __llvm_exp2_f32((old_max - scores_max_cur_reg) * softmax_scale_log2);
+                    scores_sum[mi * 2].f32[min_tile_m] *= scores_scale;
+                    const __float2 scores_scale_pair = {scores_scale, scores_scale};
+
+                    #pragma unroll
+                    for (int pv_n_loop = 0; pv_n_loop < (K / 16); ++pv_n_loop) {
+                        const int pv_tile_id = pv_n_loop * (WARP_M / 32) + mi;
+                    #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+                        #pragma unroll
+                        for (int vec_id = 0; vec_id < 2; ++vec_id) {
+                            acc_o[pv_tile_id][min_tile_m].u64[vec_id] = __builtin_hcu_pk_mul_f32(acc_o[pv_tile_id][min_tile_m].u64[vec_id], scores_scale_pair);
+                        }
+                    #else
+                        #pragma unroll
+                        for (int vec_id = 0; vec_id < 4; ++vec_id) {
+                            acc_o[pv_tile_id][min_tile_m].f32[vec_id] *= scores_scale;
+                        }
+                    #endif
+                    }
+                }
+            }
+        }
+
+        scale_apply_exp2<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max_cur, softmax_scale_log2);
+
+        DataType1 scores_sum_cur[WARP_M / 32];
+        #pragma unroll
+        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+            scores_sum_cur[mi].u64 = 0x0;
+        }
+        reduce_sum<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_sum_cur);
+
+        #pragma unroll
+        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__)
+            scores_sum[mi].u64 = __builtin_hcu_pk_add_f32(scores_sum[mi].u64, scores_sum_cur[mi].u64);
+        #else
+            scores_sum[mi].f32[0] += scores_sum_cur[mi].f32[0];
+            scores_sum[mi].f32[1] += scores_sum_cur[mi].f32[1];
+        #endif
+            scores_max[mi].f32[0] = scores_max_cur[mi].f32[0];
+            scores_max[mi].f32[1] = scores_max_cur[mi].f32[1];
+        }
+    }
+}
 
 
 
-template <int WARP_M, int WARP_N, typename Element, typename ElementAccum, bool IsInference=false>
-inline __device__ void convert_pk_type(union_vec2_f16x2<Element> p_reg[(WARP_M / 32) * (WARP_N / 32)][4], union_vec4_fp32 s_reg[(WARP_M / 32) * (WARP_N / 32)][4]) {
+
+template <int WARP_M, int WARP_N, typename Element, typename ElementAccum, bool IsInference=false,
+          int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+inline __device__ void convert_pk_type(union_vec2_f16x2<Element> p_reg[Mtile * (WARP_N / 32)][4], union_vec4_fp32 s_reg[Mtile * (WARP_N / 32)][4]) {
+    static_assert(WARP_M % 16 == 0);
     #pragma unroll
     for(int n_idx = 0; n_idx < (WARP_N / 32); ++n_idx) {
         #pragma unroll
-        for(int m_idx = 0; m_idx < (WARP_M / 32); ++m_idx) {
+        for(int m_idx = 0; m_idx < Mtile; ++m_idx) {
             #pragma unroll
-            for(int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
                 #pragma unroll
                 for(int min_tile_k = 0; min_tile_k < 2; ++min_tile_k) {
                     #if defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
-                        p_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPair<float, Element>(
-                        s_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f32x2[min_tile_k]);
-                        p_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPair<float, Element>(
-                        s_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f32x2[min_tile_k]);
+                        p_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPair<float, Element>(
+                        s_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f32x2[min_tile_k]);
+                        p_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPair<float, Element>(
+                        s_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f32x2[min_tile_k]);
                     #else
                         if constexpr (IsInference) {
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPairNoPack<float, Element>(
-                                s_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 0],
-                                s_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]
+                            p_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPairNoPack<float, Element>(
+                                s_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 0],
+                                s_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]
                             );
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPairNoPack<float, Element>(
-                                s_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 0],
-                                s_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]
+                            p_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f16x2[min_tile_k] = DownCastPairNoPack<float, Element>(
+                                s_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 0],
+                                s_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]
                             );
                         } else {
                             // For training, higher precision is needed
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f16[min_tile_k * 2 + 0] = DownCast<float, Element, false>(
-                            s_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 0]);
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f16[min_tile_k * 2 + 0] = DownCast<float, Element, false>(
-                            s_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 0]);
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f16[min_tile_k * 2 + 1] = DownCast<float, Element, false>(
-                            s_reg[n_idx * (WARP_M / 32) + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]);
-                            p_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f16[min_tile_k * 2 + 1] = DownCast<float, Element, false>(
-                            s_reg[n_idx * (WARP_M / 32) + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]);
+                            p_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f16[min_tile_k * 2 + 0] = DownCast<float, Element, false>(
+                            s_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 0]);
+                            p_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f16[min_tile_k * 2 + 0] = DownCast<float, Element, false>(
+                            s_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 0]);
+                            p_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f16[min_tile_k * 2 + 1] = DownCast<float, Element, false>(
+                            s_reg[n_idx * Mtile + m_idx][0 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]);
+                            p_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f16[min_tile_k * 2 + 1] = DownCast<float, Element, false>(
+                            s_reg[n_idx * Mtile + m_idx][1 * 2 + min_tile_m].f32[min_tile_k * 2 + 1]);
                         }
                     #endif
                 }
@@ -766,3 +1488,30 @@ __forceinline__ __device__ void prefix_prefill_hdim512_16x64_convert_p(
 }
 
 } // namespace flash
+
+// Half-ulp BF16 rounding for finite P; LSE/output rounding is unchanged.
+template<int WARP_M, int WARP_N>
+inline __device__ void convert_pk_bf16_half_ulp(
+        union_vec2_f16x2<bhalf_t> p_reg[WARP_N / 32][4],
+        union_vec4_fp32 s_reg[WARP_N / 32][4]) {
+    static_assert(WARP_M == 32);
+    union FloatBits {
+        float f32;
+        uint32_t u32;
+    };
+    #pragma unroll
+    for (int n_loop = 0; n_loop < WARP_N / 32; ++n_loop) {
+        #pragma unroll
+        for (int fragment_idx = 0; fragment_idx < 4; ++fragment_idx) {
+            #pragma unroll
+            for (int pair_idx = 0; pair_idx < 2; ++pair_idx) {
+                FloatBits low_value = {s_reg[n_loop][fragment_idx].f32[2 * pair_idx]};
+                FloatBits high_value = {s_reg[n_loop][fragment_idx].f32[2 * pair_idx + 1]};
+                const uint32_t rounded_low_bits = low_value.u32 + 0x8000u;
+                const uint32_t rounded_high_bits = high_value.u32 + 0x8000u;
+                p_reg[n_loop][fragment_idx].i32[pair_idx] = static_cast<int32_t>(
+                    __builtin_amdgcn_perm(rounded_high_bits, rounded_low_bits, 0x07060302u));
+            }
+        }
+    }
+}

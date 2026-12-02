@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "pv_gemm_prefetch_k_headdim128.h"
+#include "qk_gemm_utils.h"
 
 
 template<bool PREFETCH_K, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
@@ -1568,6 +1569,285 @@ __forceinline__ __device__ void  pv_gemm_prefetch_k(
     }
 }
 
+template<bool PREFETCH_K, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
+         int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, typename InputElement=Element,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+__forceinline__ __device__ void pv_gemm_prefetch_k_gfx936_vperm(
+        vec4_uint gV,
+        vec4_uint gK,
+        Element* v_lds,
+        Element* k_lds,
+        union_vec2_f16x2<Element> p_reg[Mtile * (kBlockK / 32)][4],
+        vec4_Accum<ElementAccum> pv_reg[(kHeadDimV / kBlockN) * Mtile * (kBlockN / 32)][4],
+        int WARP_ID,
+        int seqlen_k_stride,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1) {
+
+    // Here kBlockN is the 32-key PV slice; kBlockK is the full QK key block.
+    static_assert(kBlockN == 32, "gfx936 PV gemm expects 32-key slices");
+    static_assert(kBlockK >= 32 && kBlockK % 32 == 0);
+    static_assert(WARP_M % 16 == 0, "gfx936 PV gemm expects WARP_M % 16 == 0");
+    static_assert(WARP_N == 32, "gfx936 PV gemm expects WARP_N == 32");
+    static_assert(kHeadDimV >= 32 && kHeadDimV % 32 == 0);
+    static_assert(sizeof(Element) == 2);
+
+    constexpr int kSlices = kBlockK / 32;
+    constexpr int kVTiles = kHeadDimV / 32;
+    constexpr int kVTileElements = 32 * 32;
+    constexpr int kVSliceElements = 32 * kHeadDimV;
+    constexpr int kPipelineStages = (STAGES >= 2) ? 2 : 1;
+    static_assert(kVTiles == (kHeadDimV / kBlockN) * Mtile * (kBlockN / 32));
+
+    const int lane_id = threadIdx.x & 63;
+    
+    // Two stages: the caller preloads V slice 0. One stage: PV loads every slice.
+    #pragma unroll
+    for (int slice = 0; slice < kSlices; ++slice) {
+        if constexpr (!Is_even_MN) {
+            // Skip unloaded V slices: P=0 cannot suppress stale LDS NaNs.
+            if (slice * 32 >= max_seq_kv_offset) {
+                break;
+            }
+        }
+        if constexpr (kPipelineStages == 1) {
+            if (slice > 0) {
+                flash::wait_lds_data_arrived<true>();
+            }
+            if (slice == 0) {
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement>(
+                    gV, v_lds, WARP_ID, seqlen_v_stride, max_seq_kv_offset);
+            } else {
+                const int v_remaining = max_seq_kv_offset - slice * 32;
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement>(
+                    gV, v_lds, WARP_ID, seqlen_v_stride, v_remaining);
+            }
+        }
+
+        // Wait for the current V slice before any DS read.
+        flash::wait_buffer_data_arrived<true>(0);
+
+        if constexpr (kPipelineStages == 2) {
+            if (slice + 1 < kSlices) {
+                // The barrier above completes all DS reads before stage reuse.
+                Element* next_v_stage = v_lds + ((slice + 1) % kPipelineStages) * kVSliceElements;
+                const int next_v_remaining = max_seq_kv_offset - (slice + 1) * 32;
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement>(
+                    gV, next_v_stage, WARP_ID, seqlen_v_stride, next_v_remaining);
+            }
+        }
+
+        Element* v_stage = v_lds + (slice % kPipelineStages) * kVSliceElements;
+        
+
+        const int lane_id_and_15 = lane_id & 15;
+        const int lane_id_shfr_4 = lane_id >> 4;
+        const int v_lane_group = lane_id_shfr_4 * 32;
+        const int lane_head_group = (lane_id_and_15 >> 2) + ((lane_id_and_15 & 3) << 2);
+        const int v_lds_lane_base = (int)(reinterpret_cast<size_t>(v_stage) + (v_lane_group + lane_head_group * 2) * sizeof(Element));
+
+        // Double-buffer V tiles to overlap DS reads with packing and MMACs.
+        union_vec2_f16x2<Element> v_reg[2][4];
+
+        // Precompute addresses so the four ds_read2 instructions issue consecutively.
+        int v_lds_addr[4];
+        #pragma unroll
+        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+            v_lds_addr[vec_idx] = v_lds_lane_base + vec_idx * 32 * 8 * (int)sizeof(Element);
+        }
+        #pragma unroll
+        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+            inline_ds_read2_b32_no_wait_bytes(v_lds_addr[vec_idx], v_reg[0][vec_idx].u64, 64);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+
+        #pragma unroll
+        for (int head_tile32 = 0; head_tile32 < kVTiles; ++head_tile32) {
+            const int v_buf = head_tile32 & 1;
+            const int next_tile = head_tile32 + 1;
+
+            // The current tile's four ds_read2 requests are oldest.
+            flash::wait_lds_data_arrived<false>(0);
+
+            if (next_tile < kVTiles) {
+                const int next_buf = v_buf ^ 1;
+
+                #pragma unroll
+                for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                    v_lds_addr[vec_idx] += kVTileElements * (int)sizeof(Element);
+                }
+                #pragma unroll
+                for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                    inline_ds_read2_b32_no_wait_bytes(v_lds_addr[vec_idx], v_reg[next_buf][vec_idx].u64, 64);
+                }
+            }
+            __builtin_amdgcn_sched_barrier(0);
+
+            asm volatile("s_setprio 1");
+            // Zip paired-key dwords into per-head MMAC fragments:
+            //   perm(..., 0x05040100) -> {k,h}, {k+1,h}
+            //   perm(..., 0x07060302) -> {k,h+1}, {k+1,h+1}
+            // Preserve two source dwords until their final perm reads.
+            #pragma unroll
+            for (int panel = 0; panel < 2; ++panel) {
+                union_vec2_f16x2<Element>& frag_h  = v_reg[v_buf][panel * 2 + 0];
+                union_vec2_f16x2<Element>& frag_h1 = v_reg[v_buf][panel * 2 + 1];
+
+                const uint32_t k1_h_h1 = frag_h.i32[1];    // keys k+1, heads h/h+1
+                const uint32_t k3_h_h1 = frag_h1.i32[0];   // next key pair, heads h/h+1
+                frag_h1.i32[0] = __builtin_amdgcn_perm(k1_h_h1, frag_h.i32[0],  0x07060302u);
+                frag_h.i32[1]  = __builtin_amdgcn_perm(frag_h1.i32[1], k3_h_h1, 0x05040100u);
+                frag_h.i32[0]  = __builtin_amdgcn_perm(k1_h_h1, frag_h.i32[0],  0x05040100u);
+                frag_h1.i32[1] = __builtin_amdgcn_perm(frag_h1.i32[1], k3_h_h1, 0x07060302u);
+            }
+            // Issue four independent C MMACs before the next K panel.
+            #pragma unroll
+            for (int min_tile_k = 0; min_tile_k < 2; ++min_tile_k) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    #pragma unroll
+                    for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+                        pv_reg[head_tile32][min_tile_n * 2 + min_tile_m].f32 = flash::mmac<Element, ElementAccum>(
+                            p_reg[slice][min_tile_m + min_tile_k * 2].f16x4,
+                            v_reg[v_buf][min_tile_k * 2 + min_tile_n].f16x4,
+                            pv_reg[head_tile32][min_tile_n * 2 + min_tile_m].f32);
+                    }
+                }
+            }
+            asm volatile("s_setprio 0");
+        }
+    }
+    if constexpr (STAGES >= 2) {
+        flash::wait_all_warp_arrived();
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+// gfx936 PV: stream 32-key V slices through double-buffered LDS.
+template<bool PREFETCH_K, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
+         int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, typename InputElement=Element,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1, int MaskWaitCount = 0>
+__forceinline__ __device__ void pv_gemm_prefetch_k_gfx936(
+        vec4_uint gV,
+        vec4_uint gK,
+        Element* v_lds,
+        Element* k_lds,
+        union_vec2_f16x2<Element> p_reg[Mtile * (kBlockK / 32)][4],
+        vec4_Accum<ElementAccum> pv_reg[(kHeadDimV / kBlockN) * Mtile * (kBlockN / 32)][4],
+        int WARP_ID,
+        int seqlen_k_stride,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1) {
+
+    // Here kBlockN is the 32-key PV slice; kBlockK is the full QK key block.
+    static_assert(kBlockN == 32, "gfx936 PV gemm expects 32-key slices");
+    static_assert(kBlockK >= 32 && kBlockK % 32 == 0);
+    static_assert(WARP_M % 16 == 0, "gfx936 PV gemm expects WARP_M % 16 == 0");
+    static_assert(WARP_N == 32, "gfx936 PV gemm expects WARP_N == 32");
+    static_assert(kHeadDimV >= 32 && kHeadDimV % 32 == 0);
+    static_assert(sizeof(Element) == 2);
+
+    constexpr int kSlices = kBlockK / 32;
+    constexpr int kVTiles = kHeadDimV / 32;
+    constexpr int kVTileElements = 32 * 32;
+    constexpr int kVSliceElements = 32 * kHeadDimV;
+    constexpr int kPipelineStages = (STAGES >= 2) ? 2 : 1;
+    static_assert(kVTiles == (kHeadDimV / kBlockN) * Mtile * (kBlockN / 32));
+
+    const int lane_id = threadIdx.x & 63;
+    // Two stages: the caller preloads V slice 0. One stage: PV loads every slice.
+    #pragma unroll
+    for (int slice = 0; slice < kSlices; ++slice) {
+        if constexpr (!Is_even_MN) {
+            // Skip unloaded V slices: P=0 cannot suppress stale LDS NaNs.
+            if (slice * 32 >= max_seq_kv_offset) {
+                break;
+            }
+        }
+        if constexpr (kPipelineStages == 1) {
+            if (slice > 0) {
+                flash::wait_lds_data_arrived<true>();
+            }
+            if (slice == 0) {
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                    gV, v_lds, WARP_ID, seqlen_v_stride, max_seq_kv_offset);
+            } else {
+                const int v_remaining = max_seq_kv_offset - slice * 32;
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                    gV, v_lds, WARP_ID, seqlen_v_stride, v_remaining);
+            }
+        }
+
+        // Wait for V before DS reads; leave only the next mask tile VMEM pending.
+        if (slice == 0) {
+            flash::wait_buffer_data_arrived<true>(MaskWaitCount);
+        } else {
+            flash::wait_buffer_data_arrived<true>(0);
+        }
+
+        if constexpr (kPipelineStages == 2) {
+            if (slice + 1 < kSlices) {
+                // The barrier above completes all DS reads before stage reuse.
+                Element* next_v_stage = v_lds + ((slice + 1) % kPipelineStages) * kVSliceElements;
+                const int next_v_remaining = max_seq_kv_offset - (slice + 1) * 32;
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                    gV, next_v_stage, WARP_ID, seqlen_v_stride, next_v_remaining);
+            }
+        }
+
+        Element* v_stage = v_lds + (slice % kPipelineStages) * kVSliceElements;
+
+        // Double-buffer V key halves; each four-dword union holds two MMAC fragments.
+        union_vec4_f16x2<Element> v_frag[2][2];
+
+        auto issue_m32x16_group = [&](int head_tile32, int buf) {
+            #pragma unroll
+            for (int key_half = 0; key_half < 2; ++key_half) {
+                const int tile_byte_offset = head_tile32 * kVTileElements * (int)sizeof(Element) + key_half * 16 * 32 * (int)sizeof(Element);
+                const int lds_addr = (int)(reinterpret_cast<size_t>(v_stage) + tile_byte_offset + lane_id * 16);
+                inline_ds_read_m32x16_b16_alt(lds_addr, v_frag[buf][key_half].f16x8);
+            }
+        };
+
+        issue_m32x16_group(0, 0);
+
+        #pragma unroll
+        for (int head_tile32 = 0; head_tile32 < kVTiles; ++head_tile32) {
+            const int cur_buf = head_tile32 & 1;
+            const bool has_next = head_tile32 + 1 < kVTiles;
+
+            if (has_next) {
+                issue_m32x16_group(head_tile32 + 1, cur_buf ^ 1);
+                flash::wait_lds_data_arrived<false>(2);
+            } else {
+                flash::wait_lds_data_arrived<false>(0);
+            }
+
+            asm volatile("s_setprio 1");
+
+            #pragma unroll
+            for (int min_tile_k = 0; min_tile_k < 2; ++min_tile_k) {
+                #pragma unroll
+                for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                    #pragma unroll
+                    for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+                        pv_reg[head_tile32][min_tile_n * 2 + min_tile_m].f32 = flash::mmac<Element, ElementAccum>(
+                            p_reg[slice][min_tile_m + min_tile_k * 2].f16x4,
+                            v_frag[cur_buf][min_tile_k].f16x4[min_tile_n],
+                            pv_reg[head_tile32][min_tile_n * 2 + min_tile_m].f32);
+                    }
+                }
+            }
+            asm volatile("s_setprio 0");
+        }
+    }
+
+    if constexpr (STAGES >= 2) {
+        flash::wait_all_warp_arrived();
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
 namespace flash {
 template<int kBlockN, int kBlockK, int WARP_M, typename Element, bool Is_even_MN>
 __forceinline__ __device__ void prefix_prefill_hdim512_16x64_prefetch_v_to_lds(
@@ -1635,3 +1915,130 @@ __forceinline__ __device__ void prefix_prefill_hdim512_16x64_pv(
 }
 
 } // namespace flash
+
+__forceinline__ __device__ int hdim16_v_head_dim_shuffle(const int index) {
+    // Same 4x4 column permutation used by the Hdim16 K prefetch.
+    return (index & 3) * 4 + (index >> 2);
+}
+
+template<int kHeadDimV, typename Element>
+__forceinline__ __device__ void hdim16_issue_v_reads(
+        Element *v_lds,
+        const int load_idx,
+        const int lane_id,
+        uint32_t (&v_half)[4]) {
+    static_assert(kHeadDimV == 16);
+
+    const int head_dim = hdim16_v_head_dim_shuffle(lane_id & 15);
+    const int tile_base = load_idx * 16 * kHeadDimV;
+
+    #pragma unroll
+    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+        const int lds_offset = (tile_base + vec_idx * 16 * 4 + head_dim + (lane_id & ~0xF)) * sizeof(Element);
+        inline_ds_read_b16_no_wait_bytes(reinterpret_cast<size_t>(v_lds) + lds_offset, v_half[vec_idx]);
+    }
+}
+
+template<typename Element>
+__forceinline__ __device__ union_vec2_f16x2<Element> hdim16_pack_v_fragment(
+        const uint32_t (&v_half)[4]) {
+    union_vec2_f16x2<Element> v_frag;
+#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+    v_frag.i32[0] = __builtin_amdgcn_perm(v_half[1], v_half[0], 0x05040100u);
+    v_frag.i32[1] = __builtin_amdgcn_perm(v_half[3], v_half[2], 0x05040100u);
+#else
+    v_frag.i32[0] = (v_half[0] & 0xffffu) | (v_half[1] << 16);
+    v_frag.i32[1] = (v_half[2] & 0xffffu) | (v_half[3] << 16);
+#endif
+    return v_frag;
+}
+
+// Hdim16 PV GEMM: P[(WARP_M / 32) * (kBlockN / 32)][4] x V[kBlockN][kHeadDimV].
+// V has already been issued by qk_gemm_prefetch_v_hdim16.
+template<bool PREFETCH_K, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK,
+         int WARP_M, int WARP_N, typename Element, typename ElementAccum,
+         bool Is_even_MN>
+__forceinline__ __device__ void pv_gemm_prefetch_k_hdim16(
+        vec4_uint gV,
+        vec4_uint gK,
+        Element* v_lds,
+        Element* k_lds,
+        union_vec2_f16x2<Element> p_reg[(WARP_M / 32) * (kBlockN / 32)][4],
+        vec4_Accum<ElementAccum> pv_reg[(kHeadDimV / 16) * (WARP_M / 32)][2],
+        int WARP_ID,
+        int seqlen_k_stride,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1,
+        bool prefetch_next_k=false) {
+    static_assert(kBlockK == 16, "hdim16 PV GEMM requires kBlockK == 16");
+    static_assert(kBlockN % 32 == 0, "hdim16 PV GEMM requires kBlockN aligned to 32");
+    static_assert(WARP_M % 32 == 0, "hdim16 PV GEMM requires WARP_M aligned to 32");
+    static_assert(WARP_N == 32, "hdim16 PV GEMM uses a 32-wide score tile");
+    static_assert(kHeadDimV == 16, "hdim16 PV GEMM currently supports one V tile");
+
+    constexpr int WARP_NUM = kBlockM / WARP_M;
+    constexpr int kRowsPerLoad = 16;
+    constexpr int kLoadsPerNTile = WARP_N * kHeadDimV / (64 * 4); // 2
+    constexpr int kNTiles = kBlockN / WARP_N;
+    constexpr int kTotalLoads = kNTiles * kLoadsPerNTile;
+    constexpr int kLoadsPerWarp = kTotalLoads / WARP_NUM;
+    static_assert(kBlockM % WARP_M == 0);
+    static_assert(WARP_N * kHeadDimV % (64 * 4) == 0);
+    static_assert(kLoadsPerNTile * kRowsPerLoad == WARP_N);
+    static_assert(kTotalLoads >= WARP_NUM);
+    static_assert(kTotalLoads % WARP_NUM == 0);
+    static_assert(kLoadsPerWarp > 0);
+
+    const int lane_id = threadIdx.x & 63;
+    uint32_t v_half[2][4];
+
+    // Prime the register pipeline with the first V tile.
+    if (WARP_ID == 0) {
+        buffer_load_lds_dwordx1_wait_nosync<kLoadsPerWarp - 1>();
+    }
+    flash::wait_all_warp_arrived();
+    hdim16_issue_v_reads<kHeadDimV, Element>(v_lds, 0, lane_id, v_half[0]);
+
+    // Each load is issued by the wave with the same id. The current tile's
+    // packing hides the next buffer load, while its MMAC hides the next reads.
+    #pragma unroll
+    for (int load_idx = 0; load_idx < kTotalLoads; ++load_idx) {
+        const int cur = load_idx & 1;
+        flash::wait_lds_data_arrived<false>(0);
+
+        const union_vec2_f16x2<Element> v_frag = hdim16_pack_v_fragment<Element>(v_half[cur]);
+
+        if (load_idx + 1 < kTotalLoads) {
+            const int next_idx = load_idx + 1;
+            const int next_batch = next_idx / WARP_NUM;
+            const int next_producer = next_idx - next_batch * WARP_NUM;
+            if (WARP_ID == next_producer) {
+                vmcnt_wait_nosync(kLoadsPerWarp - 1 - next_batch);
+            }
+            flash::wait_all_warp_arrived();
+
+            hdim16_issue_v_reads<kHeadDimV, Element>(v_lds, next_idx, lane_id, v_half[cur ^ 1]);
+        }
+
+        // The last V ds_read is complete, so K can start filling its own LDS
+        // region while the final PV MMAC runs.
+        if constexpr (PREFETCH_K) {
+            if (prefetch_next_k && load_idx + 1 == kTotalLoads) {
+                if constexpr (Is_even_MN) {
+                    prefetch_k_to_lds_hdim16<kBlockK, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN>(gK, k_lds, WARP_ID, seqlen_k_stride);
+                } else {
+                    prefetch_k_to_lds_hdim16<kBlockK, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN>(gK, k_lds, WARP_ID, seqlen_k_stride, max_seq_kv_offset - kBlockN);
+                }
+            }
+        }
+
+        const int n_idx = load_idx / kLoadsPerNTile;
+        const int min_tile_n = load_idx - n_idx * kLoadsPerNTile;
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            pv_reg[0][min_tile_m].f32 = flash::mmac<Element, ElementAccum>(p_reg[n_idx][min_tile_n * 2 + min_tile_m].f16x4, v_frag.f16x4, pv_reg[0][min_tile_m].f32);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    }
+
+}

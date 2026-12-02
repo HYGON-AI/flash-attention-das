@@ -23,6 +23,8 @@ __forceinline__ __device__ void fp8_pv_gemm_and_prefetch_k(
 
     if constexpr (PrefetchK) {
         __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_barrier\n" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
         k_ptr += kBlockN * k_row_stride;
         __builtin_amdgcn_sched_barrier(0);
         fp8_prefetch_k_to_lds<Is_even_MN, kHeadDim, WARP_N, Element>(

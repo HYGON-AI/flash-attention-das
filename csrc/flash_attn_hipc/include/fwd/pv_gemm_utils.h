@@ -229,3 +229,156 @@ __forceinline__ __device__ void  prefetch_v_to_lds(
     #endif
     }
 }
+
+// Stage one 32-key V slice; each 32x32 tile uses two dwordx4 requests.
+// PlainKeyOrder=true: [key16][head32] for matrix loads.
+// PlainKeyOrder=false: rotated four-key groups for ds_read2 + v_perm.
+template<int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int stage_id,
+         typename Element, bool Is_even_MN, int STAGES=2, typename InputElement=Element,
+         bool PlainKeyOrder=false>
+__forceinline__ __device__ void prefetch_v_to_lds_gfx936(
+        vec4_uint gV,
+        Element* v_lds,
+        int WARP_ID,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1) {
+    
+    static_assert(WARP_N == 32, "gfx936 V prefetch expects a 32-key warp tile");
+    static_assert(kBlockM % WARP_M == 0);
+    static_assert(kBlockN >= 32 && kBlockN % 32 == 0);
+    static_assert(kHeadDimV >= 32 && kHeadDimV % 32 == 0);
+    static_assert(sizeof(Element) == 2);
+    static_assert(!FwdInputPipeline<InputElement, Element>::kUseCompactLds);
+
+    constexpr int WARP_NUM = kBlockM / WARP_M;
+    constexpr int kVSliceKeys = 32;
+    constexpr int kVTileElements = kVSliceKeys * 32;
+    constexpr int kVTiles = kHeadDimV / 32;
+    constexpr int kLoadsPerVTile = 2;
+    constexpr int kTotalLoads = kVTiles * kLoadsPerVTile;
+    constexpr bool kEvenWaveLoads = (kTotalLoads % WARP_NUM == 0);
+    constexpr int kLoadsPerWave = (kTotalLoads + WARP_NUM - 1) / WARP_NUM;
+    // One stage holds kVTiles * kVTileElements = 32 * kHeadDimV halves.
+    static_assert(kVTileElements == kVSliceKeys * 32);
+
+    const int lane_id = threadIdx.x & 63;
+    const int lane_token_plain = (lane_id >> 2);
+    // const int lane_token = (lane_token_shuffle & 3) + (lane_token_shuffle >> 2) * 8;
+    int lane_token;
+    // Each dwordx4 request covers 16 keys x 32 head dims.
+    #pragma unroll
+    for (int load_i = 0; load_i < kLoadsPerWave; ++load_i) {
+        const int load_idx = WARP_ID + load_i * WARP_NUM;
+        if constexpr (!kEvenWaveLoads) {
+            if (load_idx >= kTotalLoads) {
+                continue;
+            }
+        }
+        const int head_tile = (load_idx >> 1);
+        const int row_half = (load_idx & 1);
+        // const int row_slot = lane_id >> 2;
+
+
+        int seqlen_pos;
+        if constexpr (PlainKeyOrder) {
+            // Matrix loads require unrotated [key16][head32] order.
+            lane_token = (lane_token_plain & 3) + (lane_token_plain >> 2) * 8;
+        } else {
+            // 4-key group rotation that keeps ds_read2_b32 conflict free.
+            const int lane_token_shuffle = (lane_token_plain >> 2) + ((lane_token_plain & 3) << 2);
+            lane_token = (lane_token_shuffle & 3) + (lane_token_shuffle >> 2) * 8;
+        }
+        seqlen_pos = row_half * 4 + lane_token;
+        int head_offset = head_tile * 32 + (lane_id & 3) * 8;
+        int lds_offset = head_tile * kVTileElements + row_half * (32 * 16);
+
+        if constexpr (not Is_even_MN) {
+            seqlen_pos = min(seqlen_pos, max_seq_kv_offset - 1);
+        }
+
+        const int offset_v = seqlen_pos * seqlen_v_stride + head_offset;
+        inline_buffer_load_dwordx4_lds<Element, 1>(v_lds, gV, lds_offset, 0, offset_v);
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+template<int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
+         int STAGES, int STEP, typename Element, bool Is_even_MN, typename InputElement=Element,
+         bool PlainKeyOrder=false>
+__forceinline__ __device__ void issue_v_slice_gfx936(
+        vec4_uint& gV,
+        Element* v_lds_stage,
+        int WARP_ID,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1) {
+    static_assert(STEP >= 0);
+    constexpr int kVSliceKeys = 32;
+
+    // max_seq_kv_offset is the remaining key count at the destination slice.
+    if constexpr (!Is_even_MN) {
+        if (max_seq_kv_offset <= 0) {
+            return;
+        }
+    }
+    if constexpr (STEP > 0) {
+        *(uint64_t*)&gV += STEP * kVSliceKeys * seqlen_v_stride * sizeof(Element);
+    }
+
+    if constexpr (Is_even_MN) {
+        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder>(
+            gV, v_lds_stage, WARP_ID, seqlen_v_stride);
+    } else {
+        const int limit = max_seq_kv_offset < kVSliceKeys ? max_seq_kv_offset : kVSliceKeys;
+        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder>(
+            gV, v_lds_stage, WARP_ID, seqlen_v_stride, limit);
+    }
+}
+
+template<int kHeadDimV, int kBlockN, int WARP_NUM, int WARP_N, typename Element, bool Is_even_MN>
+__forceinline__ __device__ void prefetch_v_to_lds_hdim16(
+        vec4_uint gV,
+        Element* v_lds,
+        int WARP_ID,
+        int seqlen_v_stride,
+        int max_seq_kv_offset=-1) {
+    static_assert(WARP_N == 32, "hdim16 V prefetch expects a 32-key warp tile");
+    static_assert(kBlockN % WARP_N == 0, "kBlockN must be divisible by WARP_N");
+
+    if constexpr (kHeadDimV == 16) {
+        // buffer_load_lds writes one contiguous 4-half chunk per lane.
+        // Rotate the key by its 4-dim group so PV can use four conflict-free
+        // ds_read_u16 instructions instead of cross-lane permutations.
+        constexpr int kVLdsRowStride = kHeadDimV;
+        constexpr int kNTiles = kBlockN / WARP_N;
+        constexpr int kRowsPerLoad = 16;
+        constexpr int kLoadsPerNTile = WARP_N * kHeadDimV / (64 * 4); // 2
+        static_assert(WARP_N * kHeadDimV % (64 * 4) == 0);
+        static_assert(kLoadsPerNTile * kRowsPerLoad == WARP_N);
+        constexpr int kTotalLoads = kNTiles * kLoadsPerNTile;
+
+        const int lane_id = threadIdx.x & 63;
+        const int lane_id_shfr_2 = (lane_id >> 2);
+        const int lane_seq_offset = ((lane_id_shfr_2 >> 2) + (lane_id_shfr_2 & 3) * 4);
+        const int lane_head_offset = (lane_id & 3) * 4;
+
+        // Distribute individual load requests across warps. When WARP_NUM
+        // exceeds kTotalLoads, the remaining warps intentionally issue no loads.
+        for (int load_idx = WARP_ID; load_idx < kTotalLoads; load_idx += WARP_NUM) {
+            const int n_tile = load_idx / kLoadsPerNTile;
+            const int load_id = load_idx - n_tile * kLoadsPerNTile;
+            const int row_offset = load_id * kRowsPerLoad;
+            int seqlen_pos = n_tile * WARP_N + row_offset + lane_seq_offset;
+            if constexpr (not Is_even_MN) {
+                seqlen_pos = min(seqlen_pos, max_seq_kv_offset - 1);
+            }
+            const int offset_v = seqlen_pos * seqlen_v_stride + lane_head_offset;
+            const int lds_offset = n_tile * WARP_N * kVLdsRowStride + row_offset * kVLdsRowStride;
+            inline_buffer_load_dwordx2_lds<Element, 1>(v_lds, gV, lds_offset, 0, offset_v);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+    } else {
+        // TODO(large-head-dim): keep the warp's N tile fixed and extend the
+        // load requests along the head-dimension direction instead.
+        static_assert(kHeadDimV == 16, "large-head-dim V prefetch is not implemented");
+    }
+}

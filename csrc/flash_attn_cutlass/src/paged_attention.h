@@ -1,6 +1,9 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: BSD-3-Clause
 
+#ifndef PAGED_ATTENTION_H
+#define PAGED_ATTENTION_H
+
 #include <torch/python.h>
 #include <torch/nn/functional.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -446,231 +449,25 @@ __global__ __launch_bounds__(NUM_THREADS, 1) void paged_attention_combine(
 
 int get_reusekv(int qhead,int kv_head);
 
-void paged_attention_fp8_bhsd(
-    torch::Tensor& out,    // [num_seqs,seqlen, num_heads, head_size]
-    torch::Tensor& query,  // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, num_heads, block_size, head_size]
-    torch::Tensor& value_cache,// [num_blocks, num_heads, block_size, head_size]
-    torch::Tensor& block_tables,  // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens,      // [num_seqs]
-    const c10::optional<torch::Tensor>& alibi_slopes,
-    const c10::optional<torch::Tensor>& q_scale,
-    const c10::optional<torch::Tensor>& k_scale,
-    const c10::optional<torch::Tensor>& v_scale,
-    int max_seq_len,
-    const c10::optional<at::Tensor> &s_aux_,
-    float *tmp_out_ptr,
-    int PARTITION_SIZE,
-    /*
-     * [窗口优化-FP8 参数]
-     * FP8 launcher 接收原始 left 和 host 端计算后的 effective right，
-     * 并继续传给具体的 FP8 device kernel。partition_window_size_left
-     * 控制 active partition 的起点，-1 表示使用完整 partition 范围。
-     */
-    int window_size_left = -1,
-    int window_size_right = -1,
-    int partition_window_size_left = -1);  // ★ Attention Sinks ★
+void paged_attention_impl(
+                    torch::Tensor &out,
+                    torch::Tensor &query,
+                    torch::Tensor &key_cache,
+                    torch::Tensor &value_cache,
+                    double scale,
+                    torch::Tensor &block_tables,
+                    torch::Tensor &seq_lens,
+                    const c10::optional<torch::Tensor> &alibi_slopes,
+                    const std::string &kv_cache_dtype,
+                    const c10::optional<torch::Tensor> &q_scale,
+                    const c10::optional<torch::Tensor> &k_scale,
+                    const c10::optional<torch::Tensor> &v_scale,
+                    int max_seq_len,
+                    const c10::optional<at::Tensor> &s_aux_,
+                    int layout,
+                    int window_size_left,
+                    int window_size_right,
+                    bool is_causal,
+                    bool print_param);
 
-void paged_attention_fp8_bshd(
-    torch::Tensor& out,    // [num_seqs,seqlen, num_heads, head_size]
-    torch::Tensor& query,  // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor& value_cache,// [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor& block_tables,  // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens,      // [num_seqs]
-    const c10::optional<torch::Tensor>& alibi_slopes,
-    const c10::optional<torch::Tensor>& q_scale,
-    const c10::optional<torch::Tensor>& k_scale,
-    const c10::optional<torch::Tensor>& v_scale,
-    int max_seq_len,
-    const c10::optional<at::Tensor> &s_aux_,
-    float *tmp_out_ptr,
-    int PARTITION_SIZE,
-    /*
-     * [窗口优化-FP8 参数]
-     * BSHD FP8 launcher 的窗口参数与其他 layout 保持同一接口顺序；
-     * partition_window_size_left 控制 active partition 的起点。
-     */
-    int window_size_left = -1,
-    int window_size_right = -1,
-    int partition_window_size_left = -1);  // ★ Attention Sinks ★
-
-void paged_attention_fp8(
-    torch::Tensor& out,    // [num_seqs,seqlen, num_heads, head_size]
-    torch::Tensor& query,  // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, num_heads, block_size, head_size]
-    torch::Tensor& value_cache,// [num_blocks, num_heads, head_size, block_size]
-    torch::Tensor& block_tables,  // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens,      // [num_seqs]
-    const c10::optional<torch::Tensor>& alibi_slopes,
-    const c10::optional<torch::Tensor>& q_scale,
-    const c10::optional<torch::Tensor>& k_scale,
-    const c10::optional<torch::Tensor>& v_scale,
-    int max_seq_len,
-    const c10::optional<at::Tensor> &s_aux_,
-    float *tmp_out_ptr,
-    int PARTITION_SIZE,
-    /*
-     * [窗口优化-FP8 参数]
-     * layout=0 的 FP8 launcher 也显式接收窗口边界，避免依赖默认参数；
-     * partition_window_size_left 控制 active partition 的起点。
-     */
-    int window_size_left = -1,
-    int window_size_right = -1,
-    int partition_window_size_left = -1);  // ★ Attention Sinks ★
-
-void paged_attention_bhsd(
-    torch::Tensor& out,    // [num_seqs,seqlen, num_heads, head_size]
-    torch::Tensor& query,  // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, num_heads, block_size, head_size]
-    torch::Tensor& value_cache,// [num_blocks, num_heads, block_size, head_size]
-    torch::Tensor& block_tables,  // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens,      // [num_seqs]
-    const c10::optional<torch::Tensor>& alibi_slopes,
-    int max_seq_len,
-    const c10::optional<at::Tensor> &s_aux_,
-    float *tmp_out_ptr,
-    int PARTITION_SIZE,
-    /*
-     * [窗口优化-layout 参数]
-     * BHSD launcher 接收统一的 left/effective right 窗口边界，以及
-     * active partition 重新编号所需的窗口起点。默认值 -1 保持完整 partition。
-     */
-    int window_size_left = -1,
-    int window_size_right = -1,
-    int partition_window_size_left = -1);  // ★ Attention Sinks ★
-
-void paged_attention_bshd(
-    torch::Tensor& out,    // [num_seqs,seqlen, num_heads, head_size]
-    torch::Tensor& query,  // [num_seqs, num_heads, head_size]
-    torch::Tensor& key_cache,  // [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor& value_cache,// [num_blocks, block_size, num_heads, head_size]
-    torch::Tensor& block_tables,  // [num_seqs, max_num_blocks_per_seq]
-    torch::Tensor& seq_lens,      // [num_seqs]
-    const c10::optional<torch::Tensor>& alibi_slopes,
-    int max_seq_len,
-    const c10::optional<at::Tensor> &s_aux_,
-    float *tmp_out_ptr,
-    int PARTITION_SIZE,
-    /*
-     * [窗口优化-layout 参数]
-     * BSHD launcher 接收统一的 left/effective right 窗口边界，以及
-     * active partition 重新编号所需的窗口起点。默认值 -1 保持完整 partition。
-     */
-    int window_size_left = -1,
-    int window_size_right = -1,
-    int partition_window_size_left = -1);  // ★ Attention Sinks ★
-    
-void paged_attention_kernel_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, num_kv_heads, block_size, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, num_kv_heads, head_dim_v, block_size]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
-
-void paged_attention_kernel_fp8_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, num_kv_heads, block_size, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, num_kv_heads, head_dim_v, block_size]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
-
-void paged_attention_kernel_bshd_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, block_size, num_kv_heads, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, block_size, num_kv_heads, head_dim_v]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
-
-void paged_attention_kernel_bshd_fp8_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, num_kv_heads, block_size, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, num_kv_heads, head_dim_v, block_size]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
-                                  
-void paged_attention_kernel_bhsd_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, num_kv_heads, block_size, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, num_kv_heads, block_size, head_dim_v]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
-
-void paged_attention_kernel_bhsd_fp8_opt_launcher(
-                                        torch::Tensor& out,                                 // [num_seqs, seqlen_q, num_q_heads, head_dim_v]
-                                        torch::Tensor& query,                               // [num_seqs, seqlen_q, num_q_heads, head_dim_qk]
-                                        torch::Tensor& key_cache,                           // [num_blocks, num_kv_heads, block_size, head_dim_qk]
-                                        torch::Tensor& value_cache,                         // [num_blocks, num_kv_heads, block_size, head_dim_v]
-                                        double scale,
-                                        torch::Tensor& block_tables,                        // [num_seqs, max_num_blocks_per_seq]
-                                        torch::Tensor& seq_lens,                            // [num_seqs]
-                                        const c10::optional<torch::Tensor>& alibi_slopes,   // [num_q_heads]
-                                        const std::string& kv_cache_dtype,
-                                        const c10::optional<torch::Tensor>& q_scale,
-                                        const c10::optional<torch::Tensor>& k_scale,
-                                        const c10::optional<torch::Tensor>& v_scale,
-                                        int max_seq_len,
-                                        const c10::optional<at::Tensor> &s_aux,             // [seqlen_q * num_q_heads]
-                                        float *out_tmp,
-                                        bool print_param
-                                    );
+#endif //  PAGED_ATTENTION_H

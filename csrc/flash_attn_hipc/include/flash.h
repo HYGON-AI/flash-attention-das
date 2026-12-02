@@ -228,6 +228,28 @@ struct Flash_fwd_params : public Qkv_params {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+struct Flash_fwd_params_attnmask : public Flash_fwd_params {
+
+    void * __restrict__ mask_ptr;
+    int mask_batch_stride;
+    int mask_head_stride;
+    int mask_seq_q_stride;
+
+    // Value written to S where the explicit mask is false.
+    float masked_value;
+
+    // Optional additive mask and attention bias for fixed-length inference.
+    void * __restrict__ additive_mask_ptr;
+    int additive_mask_window_stride;
+    int additive_mask_seq_q_stride;
+    void * __restrict__ attn_bias_ptr;
+    int attn_bias_head_stride;
+    int attn_bias_seq_q_stride;
+    int num_windows;
+};
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 struct Flash_bwd_params : public Flash_fwd_params {
 
     // The dO and dQKV matrices.
@@ -298,6 +320,8 @@ template<typename T, int Headdim, int HeaddimV> void run_mha_fwd_padding_mask_(F
 
 template<typename T, int Headdim, int HeaddimV> void run_mha_fwd_attn_mask_(Flash_fwd_params &params, hipStream_t stream);
 
+template<typename T, int Headdim, int HeaddimV> void run_mha_fwd_attnmask_(Flash_fwd_params_attnmask &params, hipStream_t stream);
+
 template<typename T, int Headdim, int HeaddimV> void run_mha_fwd_prefix_prefill_(Flash_fwd_params &params, hipStream_t stream);
 
 template<typename T, int Headdim, int HeaddimV> void run_fp8_mha_fwd_prefix_prefill_(Flash_fwd_params &params, hipStream_t stream);
@@ -307,3 +331,9 @@ template<typename T, int Headdim, int HeaddimV> void run_fp8_mha_fwd_prefix_pref
 void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_kernel);
 void run_mha_bwd(Flash_bwd_params &params, hipStream_t stream, const bool configure);
 void run_mha_fwd_kvcache(Flash_fwd_params &params, hipStream_t stream, bool force_split_kernel);
+
+void run_mha_fwd_attnmask(Flash_fwd_params_attnmask &params, hipStream_t stream);
+void run_mha_fwd_attnmask_bias(Flash_fwd_params_attnmask &params, hipStream_t stream);
+void run_mha_fwd_attnmask_bias_144(Flash_fwd_params_attnmask &params, hipStream_t stream);
+void run_mha_fwd_attnmask_additive(Flash_fwd_params_attnmask &params, hipStream_t stream);
+void run_mha_fwd_attnmask_additive_144(Flash_fwd_params_attnmask &params, hipStream_t stream);

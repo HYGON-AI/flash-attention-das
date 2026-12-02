@@ -1809,7 +1809,7 @@ inline __device__ void sparse_attn_1rowblock_sla_fp8(const Params &params, const
         softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/false>(acc_s, acc_o, scale_softmax_log2);
 
         // Convert acc_s from fp32 to fp16/bf16
-        Tensor rP = flash::convert_type_fp8<Element>(acc_s);
+        Tensor rP = flash::convert_type<Element>(acc_s);
 
         s_waitcnt<1>();
        
@@ -1864,7 +1864,7 @@ inline __device__ void sparse_attn_1rowblock_sla_fp8(const Params &params, const
 
         softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/false>(acc_s, acc_o, scale_softmax_log2);
       
-        Tensor rP = flash::convert_type_fp8<Element>(acc_s);
+        Tensor rP = flash::convert_type<Element>(acc_s);
 
 
         s_waitcnt<1>();
@@ -1978,7 +1978,7 @@ inline __device__ void compute_sparse_attn(const Params &params) {
     // (within a warp). We use the subsequence to store the location of the 16 x 32 blocks within
     // the attention matrix. This way, as long as we have the batch, head, and the location of
     // the 16 x 32 block within the attention matrix, we can generate the exact same dropout pattern.
-#if (defined(__gfx936__) || defined(__gfx938__) )
+#if (defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__))
     flash::sparse_attn_1rowblock<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax, Use_hcu_optimizations>(params, bidb, bidh, m_block);
 #endif
 }

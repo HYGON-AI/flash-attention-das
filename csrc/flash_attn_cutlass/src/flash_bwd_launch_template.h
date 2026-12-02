@@ -143,12 +143,13 @@ __global__ void flash_bwd_convert_dkv_kernel(const Flash_bwd_params params) {
 }
 
 
-template<typename Kernel_traits, typename Kernel_trans_traits, bool Is_dropout, bool Is_causal>
+template<typename Kernel_traits, bool Is_dropout, bool Is_causal, typename DkvTraits = Kernel_traits>
 void run_flash_bwd_separate_seqk_parallel(Flash_bwd_params &params, cudaStream_t stream) {
 #ifndef FLASHATTENTION_DISABLE_BACKWARD
+    static_assert(Kernel_traits::kHeadDim == DkvTraits::kHeadDim);
     const int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;
     dim3 grid_m(num_m_block, params.b, params.h);
-    const int num_n_block = (params.seqlen_k + Kernel_traits::kBlockN - 1) / Kernel_traits::kBlockN;
+    const int num_n_block = (params.seqlen_k + DkvTraits::kBlockN - 1) / DkvTraits::kBlockN;
     int gridDimx = num_n_block;
     // if (params.deterministic) {
     //     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -168,12 +169,12 @@ void run_flash_bwd_separate_seqk_parallel(Flash_bwd_params &params, cudaStream_t
 
     // We want to specialize to is_even_MN and not just is_even_M, since in the case where N is not
     // a multiple of kBlockN, we'll need to apply mask in the loop.
-    const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_q % Kernel_traits::kBlockM == 0 && params.seqlen_k % Kernel_traits::kBlockN == 0;
+    const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_q % Kernel_traits::kBlockM == 0 && params.seqlen_k % Kernel_traits::kBlockN == 0
+        && params.seqlen_q % DkvTraits::kBlockM == 0 && params.seqlen_k % DkvTraits::kBlockN == 0;
     const bool is_even_K = params.d == Kernel_traits::kHeadDim;
     
-    constexpr int smem_size_dq_dk_dv = Kernel_traits::kSmemSize1colblock;
+    constexpr int smem_size_dk_dv = DkvTraits::kSmemSize1colblock;
     constexpr int smem_size_dq = Kernel_traits::kSmemSize1rowblock;
-    // printf("smem_size_dq_dk_dv = %d smem_size_dq = %d\n", smem_size_dq_dk_dv, smem_size_dq);
     BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
         EVENK_SWITCH(is_even_K, IsEvenKConst, [&] {
             LOCAL_SWITCH((params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal, Is_local, [&] {
@@ -183,7 +184,7 @@ void run_flash_bwd_separate_seqk_parallel(Flash_bwd_params &params, cudaStream_t
                         // If head dim > 128, set IsEvenMNConst to false to reduce number of templates
                         // If Is_local, set Is_causal to false
                         auto kernel = &flash_bwd_dk_dv_loop_seqk_parallel_kernel<
-                            Kernel_traits, 
+                            DkvTraits,
                             Is_dropout && !Is_softcap, Is_causal, 
                             Is_local && !Is_causal, 
                             Has_alibi, 
@@ -191,7 +192,7 @@ void run_flash_bwd_separate_seqk_parallel(Flash_bwd_params &params, cudaStream_t
                             IsEvenKConst, 
                             Is_softcap>;
                         
-                        kernel<<<grid_n, Kernel_traits::kNThreads, smem_size_dq_dk_dv, stream>>>(params);
+                        kernel<<<grid_n, DkvTraits::kNThreads, smem_size_dk_dv, stream>>>(params);
                         C10_CUDA_KERNEL_LAUNCH_CHECK();
                         auto kernel_dq = flash_bwd_dq_loop_seqq_parallel_kernel<
                             Kernel_traits, 
@@ -472,9 +473,25 @@ void run_flash_bwd_separate_mla_prefetch(Flash_bwd_params &params, cudaStream_t 
 template<typename Kernel_dq_traits, typename Kernel_dkdv_traits, bool Is_dropout, bool Is_causal>
 void run_flash_separate_bwd(Flash_bwd_params &params, cudaStream_t stream) {
 #ifndef FLASHATTENTION_DISABLE_BACKWARD
-    run_flash_bwd_separate_seqk_parallel<Kernel_dq_traits, Kernel_dkdv_traits, Is_dropout, Is_causal>(params, stream);
+    run_flash_bwd_separate_seqk_parallel<Kernel_dq_traits, Is_dropout, Is_causal>(params, stream);
 #endif
 }
+
+template<typename T>
+using D32B16DkvBase = Flash_bwd_kernel_dq_traits<32, 32, 64, 2, 2, 2, 2,
+    /*Is_V_in_regs=*/false, /*No_double_buffer=*/true, /*Is_Q_in_regs=*/false,
+    /*Share_Q_K_smem=*/true, T>;
+
+template<typename T, bool Prefetch>
+struct D32B16DkvTraits : D32B16DkvBase<T> {
+    using Base = D32B16DkvBase<T>;
+    static constexpr bool Share_P_dS_smem = true;
+    static constexpr bool Prefetch_Dkv = Prefetch;
+    static constexpr int kSmemSize1colblock = Prefetch
+        ? Base::kSmemQdOSize + Base::kSmemKVSize
+        : Base::kSmemSize1colblock - Base::kSmemPSize;
+    static_assert(kSmemSize1colblock == (Prefetch ? 12 : 16) * 1024);
+};
 
 template<typename T, bool Is_causal>
 void run_mha_bwd_hdim32(Flash_bwd_params &params, cudaStream_t stream) {
@@ -484,11 +501,15 @@ void run_mha_bwd_hdim32(Flash_bwd_params &params, cudaStream_t stream) {
         using kernel_traits = Flash_bwd_kernel_dq_traits<Headdim, /*kBlockM_*/64, /*kBlockN_*/64, /*kNWarps_*/4,
             /*AtomLayoutMSdP_*/4, /*AtomLayoutNdKV*/4, /*AtomLayoutMdQ*/4, /*Is_V_in_regs_*/false, 
             /*No_double_buffer_*/true, /*Is_Q_in_regs_*/false, /*Share_Q_K_smem_*/true,  T>;
-        using kernel_trans_traits = Flash_bwd_kernel_trans_traits<Headdim, /*kBlockM_*/32, /*kBlockN_*/64, /*kNWarps_*/4,
-            /*AtomLayoutMSdP_*/4, /*AtomLayoutNdKV*/4, /*AtomLayoutMdQ*/1,
-            /*Is_V_in_regs_*/true, /*No_double_buffer_*/true, T>;
-        run_flash_separate_bwd<kernel_traits, kernel_trans_traits, Is_dropout, Is_causal>(params, stream);
-        // run_flash_separate_bwd<dq_traits, Is_dropout, Is_causal>(params, stream);
+        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a"){
+            run_flash_bwd_separate_seqk_parallel<kernel_traits, false, Is_causal, D32B16DkvTraits<T, true>>(params, stream);
+        }
+        else{
+            using kernel_trans_traits = Flash_bwd_kernel_trans_traits<Headdim, /*kBlockM_*/32, /*kBlockN_*/64, /*kNWarps_*/4,
+                /*AtomLayoutMSdP_*/4, /*AtomLayoutNdKV*/4, /*AtomLayoutMdQ*/1,
+                /*Is_V_in_regs_*/true, /*No_double_buffer_*/true, T>;
+            run_flash_separate_bwd<kernel_traits, kernel_trans_traits, Is_dropout, Is_causal>(params, stream);
+        }
     });
 }
 

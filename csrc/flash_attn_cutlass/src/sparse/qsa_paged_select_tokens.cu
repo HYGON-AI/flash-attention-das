@@ -1,0 +1,201 @@
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// SPDX-License-Identifier: BSD-3-Clause
+#include "qsa_paged_score_internal.h"
+#include "qsa_paged_topk.h"
+
+#include <algorithm>
+#include <limits>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+namespace {
+
+constexpr int kExpandThreads = 256;
+constexpr int kExpandTile = 2304;
+
+// Use actual address ranges: independent from_blob/DLPack storage wrappers
+// can alias the same device memory. The output is contiguous and writable.
+bool overlaps_output(const at::Tensor& out, const at::Tensor& input) {
+    if (!out.numel() || !input.numel()) return false;
+    const auto out_start = reinterpret_cast<uintptr_t>(out.data_ptr());
+    const auto in_start = reinterpret_cast<uintptr_t>(input.data_ptr());
+    const uintptr_t out_bytes = out.numel() * out.element_size();
+    uint64_t span = 1;
+    for (int d = 0; d < input.dim(); ++d) {
+        span += uint64_t(input.size(d) - 1) * input.stride(d);
+    }
+    const uint64_t in_bytes = span * input.element_size();
+    return out_start >= in_start ? out_start - in_start < in_bytes : in_start - out_start < out_bytes;
+}
+
+// Scores at nonexistent pages and scores past the visible prefix are both -inf.
+// A row with too few finite keys must still choose only *visible* block IDs.
+// This normalization preserves all finite MQA scores, which are nonnegative.
+__global__ void protect_visible_blocks(float* logits, const int32_t* counts, int columns) {
+    const int64_t row = blockIdx.x;
+    const int valid = min(counts[row], columns);
+    for (int64_t col = blockIdx.y * blockDim.x + threadIdx.x; col < valid;
+         col += int64_t(gridDim.y) * blockDim.x) {
+        float& score = logits[row * columns + col];
+        if (score == -INFINITY) score = -FLT_MAX;
+    }
+}
+
+template<int FixedRatio, int FixedBlockTopK>
+__global__ void expand_blocks(
+        const int32_t* blocks, const int32_t* requests, const int64_t* positions,
+        const int32_t* lengths, int32_t* output, int num_requests,
+        int runtime_ratio, int runtime_block_topk, int columns) {
+    const int64_t row = blockIdx.x;
+    const int ratio = FixedRatio ? FixedRatio : runtime_ratio;
+    const int block_topk = FixedBlockTopK ? FixedBlockTopK : runtime_block_topk;
+    const int64_t width = int64_t(block_topk) * ratio + ratio - 1;
+    const int request = requests[row];
+    const int64_t length = request >= 0 && request < num_requests ? max(0, lengths[request]) : 0;
+    const int64_t position = positions[row];
+    const int remainder = position < 0 ? 0 : int(position % ratio);
+    // Sequence lengths are int32. Bound first so INT64_MAX positions remain safe for ratio=1.
+    const int64_t causal_length = position < 0 ? 0 : min(position, length - 1) + 1;
+    const int64_t visible = min(causal_length / ratio, int64_t(columns));
+    const int64_t prefix = min(visible, int64_t(block_topk)) * ratio;
+    const int tail = position < 0 || remainder == ratio - 1 ? 0 : remainder + 1;
+    const int64_t tail_start = position < 0 ? 0 : position - remainder;
+
+    for (int64_t tile = int64_t(blockIdx.y) * kExpandTile; tile < width;
+         tile += int64_t(gridDim.y) * kExpandTile) {
+#pragma unroll
+        for (int i = 0; i < kExpandTile; i += kExpandThreads) {
+            const int64_t column = tile + i + threadIdx.x;
+            if (column >= width) continue;
+            int64_t token = -1;
+            if (column < prefix) {
+                const int rank = int(column / ratio);
+                // Original selector emits ascending block IDs if all blocks fit.
+                const int block = visible <= block_topk ? rank : blocks[row * block_topk + rank];
+                if (block >= 0 && block < visible) token = int64_t(block) * ratio + column % ratio;
+            } else if (column - prefix < tail && tail_start < length) {
+                token = tail_start + column - prefix;
+            }
+            output[row * width + column] = token >= 0 && token < length ? int32_t(token) : -1;
+        }
+    }
+}
+
+}  // namespace
+
+at::Tensor qsa_paged_select_tokens(
+        const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& page_table,
+        const at::Tensor& token_to_req, const at::Tensor& query_positions,
+        const at::Tensor& sequence_lengths, int64_t token_topk, int64_t compress_ratio,
+        c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
+        c10::optional<double> score_scale, int64_t workspace_mib) {
+    using namespace sparse_attention_detail;
+    constexpr int64_t kIntMax = std::numeric_limits<int32_t>::max();
+    constexpr int64_t kMiB = 1024 * 1024;
+    const double divisor = qsa_paged_detail::validate_score_inputs(
+        q, k_cache, page_table, token_to_req, query_positions, sequence_lengths, compress_ratio, score_scale);
+    TORCH_CHECK(token_topk > 0 && compress_ratio > 0 && token_topk % compress_ratio == 0,
+                "token_topk must be a positive multiple of compress_ratio");
+    TORCH_CHECK(compress_ratio <= kIntMax && token_topk <= kIntMax - compress_ratio + 1,
+                "selector output width exceeds int32");
+    TORCH_CHECK(!max_seq_len || *max_seq_len >= 0, "max_seq_len must be nonnegative");
+    TORCH_CHECK(workspace_mib > 0 && workspace_mib <= std::numeric_limits<int64_t>::max() / kMiB,
+                "workspace_mib must be a positive representable MiB budget");
+    const int64_t rows = q.size(0);
+    const int64_t width = token_topk + compress_ratio - 1;
+    const int64_t block_topk = token_topk / compress_ratio;
+    TORCH_CHECK(rows <= kIntMax && page_table.size(0) <= kIntMax, "too many rows or requests");
+    // seq_lens is int32. Columns beyond this mathematical upper bound are never visible.
+    const int64_t max_blocks = std::min(max_seq_len.value_or(kIntMax), kIntMax) / compress_ratio;
+    const int64_t columns = k_cache.size(1) && page_table.size(1) > max_blocks / k_cache.size(1)
+        ? max_blocks : page_table.size(1) * k_cache.size(1);
+
+    if (out) {
+        check_i32(*out, q, "out");
+        TORCH_CHECK(out->dim() == 2 && out->size(0) == rows && out->size(1) == width &&
+                    out->is_contiguous(), "out must be contiguous [rows, token_topk + compress_ratio - 1]");
+        for (const auto* input : {&q, &k_cache, &page_table, &token_to_req, &query_positions, &sequence_lengths}) {
+            TORCH_CHECK(!overlaps_output(*out, *input), "out must not overlap selector input storage");
+        }
+    }
+
+    at::hip::HIPGuardMasqueradingAsCUDA guard{static_cast<char>(q.get_device())};
+    auto result = out ? *out : at::empty({rows, width}, q.options().dtype(at::kInt));
+    if (!rows) return result;
+
+    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    at::Tensor blocks;
+    if (columns > block_topk) {
+        const int64_t chunk = std::max<int64_t>(1, workspace_mib * kMiB / (columns * sizeof(float)));
+        hipDeviceProp_t props{};
+        C10_HIP_CHECK(hipGetDeviceProperties(&props, q.get_device()));
+        const std::string arch(props.gcnArchName);
+        const bool gfx936 = arch.compare(0, 6, "gfx936") == 0;
+        const bool gfx938 = arch.compare(0, 6, "gfx938") == 0;
+        // Each row writes final logical token IDs directly. A large H4/D128
+        // prefill also uses the fine first histogram optimized for default-scale logits.
+        const bool long_prefill = (gfx936 || gfx938) && block_topk == qsa_paged_topk::kTop &&
+            compress_ratio == 4 && rows >= 64 &&
+            q.size(1) == 4 && q.size(2) == 128 && !score_scale.has_value() && columns >= 8192;
+        // Other gfx938 shapes keep the existing ATen selector.
+        const bool radix = (gfx936 && block_topk == qsa_paged_topk::kTop) || long_prefill;
+        const bool select_and_expand = radix && compress_ratio == 4 && (rows <= 64 || long_prefill);
+        const bool long_single = select_and_expand && rows == 1 && q.size(1) == 4 &&
+            q.size(2) == 128 && !score_scale.has_value() &&
+            columns >= qsa_paged_topk::kLongSingleRowMinBlocks;
+        const bool score_live_only = (long_prefill && k_cache.size(1) == 800) ||
+            (radix && compress_ratio == 4 && rows >= 8 && rows < 128) ||
+            (long_single && k_cache.size(1) == 800 && columns >= 32767);
+        if (!select_and_expand) blocks = at::empty({rows, block_topk}, result.options());
+        for (int64_t start = 0; start < rows; ) {
+            const int64_t count = std::min(chunk, rows - start);
+            auto scores = qsa_paged_detail::score_validated(
+                q.narrow(0, start, count), k_cache, page_table, token_to_req.narrow(0, start, count),
+                query_positions.narrow(0, start, count), sequence_lengths, compress_ratio, columns, divisor,
+                !score_scale.has_value(), score_live_only ? int(block_topk) : 0);
+            auto& logits = scores[0];
+            const auto& visible = scores[1];
+            if (select_and_expand) {
+                auto launch_expand = [&](auto mode, auto prefill_mode) {
+                    constexpr bool single_long = decltype(mode)::value;
+                    qsa_paged_topk::select_expand_ratio4<single_long, decltype(prefill_mode)::value><<<count, qsa_paged_topk::kThreads, 0, stream>>>(
+                        logits.data_ptr<float>(), int(columns),
+                        token_to_req.data_ptr<int32_t>() + start, query_positions.data_ptr<int64_t>() + start,
+                        sequence_lengths.data_ptr<int32_t>(), int(page_table.size(0)),
+                        result.data_ptr<int32_t>() + start * width);
+                };
+                if (long_prefill) launch_expand(std::false_type{}, std::true_type{});
+                else if (long_single) launch_expand(std::true_type{}, std::false_type{});
+                else launch_expand(std::false_type{}, std::false_type{});
+            } else if (radix) {
+                qsa_paged_topk::select512<<<count, qsa_paged_topk::kThreads, 0, stream>>>(
+                    logits.data_ptr<float>(), visible.data_ptr<int32_t>(),
+                    blocks.data_ptr<int32_t>() + start * block_topk, int(columns));
+            } else {
+                const dim3 grid(count, std::min<int64_t>((columns + 255) / 256, 65535));
+                protect_visible_blocks<<<grid, 256, 0, stream>>>(
+                    logits.data_ptr<float>(), visible.data_ptr<int32_t>(), int(columns));
+                blocks.narrow(0, start, count).copy_(std::get<1>(at::topk(logits, block_topk, -1, true, false)));
+            }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            start += count;
+        }
+        if (select_and_expand) return result;
+    }
+
+    const dim3 grid(rows, std::min<int64_t>((width + kExpandTile - 1) / kExpandTile, 65535));
+    const auto* selected = blocks.defined() ? blocks.data_ptr<int32_t>() : nullptr;
+    if (compress_ratio == 4 && block_topk == 512) {
+        expand_blocks<4,512><<<grid, kExpandThreads, 0, stream>>>(
+            selected, token_to_req.data_ptr<int32_t>(), query_positions.data_ptr<int64_t>(),
+            sequence_lengths.data_ptr<int32_t>(), result.data_ptr<int32_t>(), int(page_table.size(0)), 4, 512, int(columns));
+    } else {
+        expand_blocks<0,0><<<grid, kExpandThreads, 0, stream>>>(
+            selected, token_to_req.data_ptr<int32_t>(), query_positions.data_ptr<int64_t>(),
+            sequence_lengths.data_ptr<int32_t>(), result.data_ptr<int32_t>(), int(page_table.size(0)),
+            int(compress_ratio), int(block_topk), int(columns));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return result;
+}

@@ -52,9 +52,15 @@ __forceinline__ __device__ void fwd_prologue_compute_offset(
                 // Varlen
                 if constexpr (Layout == 1) { /*bshd layout, lse is num_heads, total_q*/
                     row_offset_q = index_t(binfo.sum_s_q + m_block * kBlockM) * index_t(seqlen_q_stride) + params.q_head_stride * bidh;
-                    row_offset_k = index_t(binfo.sum_s_k + n_block_min * kBlockN) * index_t(seqlen_k_stride) + bidh / params.h_h_k_ratio * params.k_head_stride;
-                    row_offset_v = index_t(binfo.sum_s_k + n_block_min * kBlockN) * index_t(seqlen_v_stride) + bidh / params.h_h_k_ratio * params.v_head_stride;
-                    row_offset_o = index_t(binfo.sum_s_q) * index_t(params.o_head_stride * params.h) + params.o_head_stride * bidh + m_block * kBlockM * seqlen_o_stride;
+                    const index_t k_sequence_offset = binfo.sum_s_k == -1
+                        ? index_t(bidb) * params.k_batch_stride
+                        : index_t(binfo.sum_s_k) * seqlen_k_stride;
+                    const index_t v_sequence_offset = binfo.sum_s_k == -1
+                        ? index_t(bidb) * params.v_batch_stride
+                        : index_t(binfo.sum_s_k) * seqlen_v_stride;
+                    row_offset_k = k_sequence_offset + n_block_min * kBlockN * seqlen_k_stride + bidh / params.h_h_k_ratio * params.k_head_stride;
+                    row_offset_v = v_sequence_offset + n_block_min * kBlockN * seqlen_v_stride + bidh / params.h_h_k_ratio * params.v_head_stride;
+                    row_offset_o = index_t(binfo.sum_s_q) * index_t(seqlen_o_stride) + params.o_head_stride * bidh + m_block * kBlockM * seqlen_o_stride;
                     row_offset_lse = bidh * params.total_q + binfo.sum_s_q + m_block * kBlockM;
                 } else { /*bhsd layout, lse is num_heads, total_q*/
                     row_offset_q = binfo.q_offset1(params.q_batch_stride, params.q_head_stride, bidb) + binfo.q_offset2(params.q_head_stride, bidh) + m_block * kBlockM * seqlen_q_stride;

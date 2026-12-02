@@ -30,7 +30,7 @@ __forceinline__ __device__ void fp8_epilogue_rescale_acc_o(
         // inv_sum_pair[0] = 1.0f / sum;
         // inv_sum_pair[1] = inv_sum_pair[0];
         #pragma unroll
-        for (int k_loop = 0; k_loop < kHeadDim / 16; ++k_loop) {
+        for (int k_loop = 0; k_loop < kHeadDim / 32; ++k_loop) {
             #pragma unroll
             for (int n_idx = 0; n_idx < WARP_N / 16; ++n_idx) {
                 acc_o[k_loop][m_idx][n_idx].u64[0] = __builtin_hcu_pk_mul_f32(acc_o[k_loop][m_idx][n_idx].u64[0], total_scale_pair);
@@ -86,7 +86,7 @@ __forceinline__ __device__ void fp8_epilogue_store_lse(
 
 
 template<bool Is_even_MN, int kBlockM, int kHeadDim, int WARP_M, int WARP_N, typename Element, typename ElementAccum>
-__forceinline__ __device__ void fp8_epilogue_store_output(
+__forceinline__ __device__ void fp8_epilogue_store_output_half(
     Element* acc_o_ptr,
     vec4_Accum<ElementAccum> acc_o[kHeadDim / 32][WARP_M / 16][WARP_N / 16],
     int m_block,
@@ -183,4 +183,28 @@ __forceinline__ __device__ void fp8_epilogue_store_output(
         }
     }
 #endif
+}
+
+// D256 output is written as two 128-column halves.  The direct-store variant is
+// used for both halves: it has no 32 KB LDS staging requirement and keeps the
+// register lifetime identical to the D128 path.
+template<bool Is_even_MN, int kBlockM, int kHeadDim, int WARP_M, int WARP_N, typename Element, typename ElementAccum>
+__forceinline__ __device__ void fp8_epilogue_store_output(
+    Element* acc_o_ptr,
+    vec4_Accum<ElementAccum> acc_o[kHeadDim / 32][WARP_M / 16][WARP_N / 16],
+    int m_block,
+    int warp_id,
+    int lane_id,
+    int o_row_stride,
+    int actual_seqlen_q
+) {
+    if constexpr (kHeadDim == 256) {
+        fp8_epilogue_store_output_half<false, kBlockM, 128, WARP_M, WARP_N, Element, ElementAccum>(
+            acc_o_ptr, acc_o, m_block, warp_id, lane_id, o_row_stride, actual_seqlen_q);
+        fp8_epilogue_store_output_half<false, kBlockM, 128, WARP_M, WARP_N, Element, ElementAccum>(
+            acc_o_ptr + 128, acc_o + 4, m_block, warp_id, lane_id, o_row_stride, actual_seqlen_q);
+        return;
+    }
+    fp8_epilogue_store_output_half<Is_even_MN, kBlockM, kHeadDim, WARP_M, WARP_N, Element, ElementAccum>(
+        acc_o_ptr, acc_o, m_block, warp_id, lane_id, o_row_stride, actual_seqlen_q);
 }

@@ -80,6 +80,9 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx938(
     constexpr int WARP_NUM  = kBlockM / WARP_M;
     constexpr bool Is_d256  = kHeadDim == 256 && kHeadDimV == 256
                               && kBlockN == 64 && WARP_M == 32 && WARP_N == 32;
+    // D192 non-causal B128: ping-pong K fragments instead of holding the full B128 K tile.
+    constexpr bool UseD192NonCausalB128Pipeline = kHeadDim == 192 && kHeadDimV == 192 && !Is_causal
+        && kBlockM == 128 && kBlockN == 128 && WARP_M == 32 && WARP_N == 32;
     constexpr bool UseLaneDeferredRowSum = kHeadDimV == 192 || Is_d256;
     using ScoresSumState = std::conditional_t<UseLaneDeferredRowSum,
         fp8_deferred_lane_sum<ElementAccum>, vec2_Accum<ElementAccum>>;
@@ -291,7 +294,7 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx938(
 
             // ======================================================== QK gemm ======================================================================
             vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16];
-            fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum>(
+            fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum, false, false, UseD192NonCausalB128Pipeline>(
                 s_reg, q_regs, k_lds);
 
             // ========================================== load V ================================================
@@ -330,10 +333,15 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx938(
             } else {
                 union_vec16_fp8 v_regs[kBlockN / WARP_N][kHeadDimV / 32];
                 union_vec32_fp8 p_reg[WARP_M / 16];
-                fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum, false>(
-                    s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2,
-                    v_regs, v_lds);
-                fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, p_reg);
+                if constexpr (UseD192NonCausalB128Pipeline) {
+                    // Convert S to P before loading V so their VGPR live ranges do not overlap.
+                    fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum, false, true>(
+                        s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2, v_regs, v_lds, p_reg);
+                } else {
+                    fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum, false>(
+                        s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2, v_regs, v_lds);
+                    fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, p_reg);
+                }
 
                 // ======================================================== p_reg ======================================================================
                 // fp8_debug_p_reg<1, Is_even_MN, kBlockM, kBlockN, WARP_M, WARP_N, Element_k>(
@@ -364,7 +372,8 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx938(
 
         // ======================================================== QK gemm ======================================================================
         vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16];
-        fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, q_regs, k_lds);
+        fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum, false, false, UseD192NonCausalB128Pipeline>(
+            s_reg, q_regs, k_lds);
 
         // ========================================== load V ================================================
         if constexpr (Is_d256) {
@@ -425,10 +434,14 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx938(
         } else {
             union_vec16_fp8 v_regs[kBlockN / WARP_N][kHeadDimV / 32];
             union_vec32_fp8 p_reg[WARP_M / 16];
-            fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum>(
-                s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2,
-                v_regs, v_lds);
-            fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, p_reg);
+            if constexpr (UseD192NonCausalB128Pipeline) {
+                fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum, false, true>(
+                    s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2, v_regs, v_lds, p_reg);
+            } else {
+                fp8_softmax_and_schedule_v<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, WARP_K, Element_k, ElementAccum>(
+                    s_reg, scores_max, scores_sum_partial, acc_o, softmax_scale_log2, v_regs, v_lds);
+                fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, p_reg);
+            }
 
             // ======================================================== p_reg ======================================================================
             // fp8_debug_p_reg<0, Is_even_MN, kBlockM, kBlockN, WARP_M, WARP_N, Element_k>(
@@ -1167,6 +1180,89 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx92a(const Params &param
     Element_k* p_reg_ptr = reinterpret_cast<Element_k *>(params.p_ptr);
     Element* o_ptr = reinterpret_cast<Element *>(params.o_ptr) + row_offset_o;
 
+    // ======================================================== D256 full K/V ======================================================================
+    // 32KB LDS: K full tile (64 x 256) 在 0..16KB, V full tile 在 16..32KB.
+    // 低/高 128 列分别在 +0 / +8192, 两半都复用已验证的 D128 布局.
+    // 流水按 938 D256: QK 等 K_n 后发 V_n; V wait 后发 K_{n+1}; PV 与 K_{n+1} prefetch 重叠.
+    if constexpr (kHeadDim == 256) {
+        static_assert(kHeadDimV == 256 && kBlockN == 64,
+                      "gfx92a D256 path expects D256/V256 and B64");
+        constexpr bool Assume_valid_rows = !Is_local && (!Is_causal || !Is_Varlen);
+        q_lds = lds + 0;       // 16KB Q stage, 之后复用为 K
+        k_lds = lds + 0;       // K full tile 0..16KB
+        v_lds = lds + 16384;   // V full tile 16..32KB
+        int lane_id = threadIdx.x & 63;
+
+        // Q 低/高 128 列先后过同一个 16KB stage, 各自进入 16 个 VGPR.
+        union_vec16_fp8 q_regs_lo[WARP_M / 16][2];
+        union_vec16_fp8 q_regs_hi[WARP_M / 16][2];
+        fp8_prefetch_q_to_lds_d256<Is_even_MN, WARP_M, Element_k>(q_ptr, q_lds, warp_id, params.q_row_stride, max_seq_q_offset);
+        load_q_from_lds_to_vgpr<128, WARP_M, Element_k>(q_regs_lo, q_lds, warp_id, lane_id);
+        fp8_prefetch_q_to_lds_d256<Is_even_MN, WARP_M, Element_k>(q_ptr + 128, q_lds, warp_id, params.q_row_stride, max_seq_q_offset);
+        load_q_from_lds_to_vgpr<128, WARP_M, Element_k>(q_regs_hi, q_lds, warp_id, lane_id);
+
+        ElementAccum scores_max[WARP_M / 16];
+        ElementAccum scores_sum[WARP_M / 16];
+        vec4_Accum<ElementAccum> acc_o[kHeadDimV / 32][WARP_M / 16][WARP_N / 16];
+        fp8_attention_initialize<kHeadDimV, WARP_M, WARP_N, ElementAccum>(scores_max, scores_sum, acc_o);
+
+        int n_block_max = ceil_div(binfo.actual_seqlen_k, kBlockN);
+        if constexpr (Is_causal) {
+            n_block_max = std::min(n_block_max, ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q, kBlockN));
+        }
+
+        // Q 已全部进入 VGPR (Q high load 末尾有 __syncthreads), K 区域可以给 K0 使用.
+        if (n_block_max > 0) {
+            fp8_prefetch_k_to_lds_d256<Is_even_MN, 128, WARP_N, Element_k>(k_ptr, k_lds, warp_id, params.k_row_stride, binfo.actual_seqlen_k);
+        }
+
+        for (int n_block_loop = 0; n_block_loop < n_block_max; ++n_block_loop) {
+            int max_seq_kv_offset = binfo.actual_seqlen_k - n_block_loop * kBlockN;
+            vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16];
+
+            // QK entry 等 K_n, 然后发 V_n; V_n 与 QK/softmax 重叠. K 两半都在 LDS, 中间没有 barrier.
+            fp8_qk_gemm_d256<Is_even_MN, kBlockN, WARP_M, WARP_N, Element_k, ElementAccum, true>(s_reg, q_regs_lo, q_regs_hi, k_lds, v_ptr, v_lds, warp_id, params.v_row_stride, max_seq_kv_offset);
+
+            if constexpr (Is_causal) {
+                fp8_apply_causal_mask<kBlockN, WARP_M, WARP_N, ElementAccum>(s_reg, binfo.actual_seqlen_q, binfo.actual_seqlen_k, m_block * kBlockM + warp_id * WARP_M, n_block_loop * kBlockN, lane_id);
+            }
+            if constexpr (!Is_causal && !Is_local && !Is_even_MN) {
+                fp8_apply_mask<kBlockN, WARP_M, WARP_N, ElementAccum>(s_reg, max_seq_kv_offset, 0, lane_id);
+            }
+
+            fp8_softmax_update_d256<Assume_valid_rows, kHeadDimV, kBlockN, WARP_M, WARP_N, ElementAccum>(s_reg, scores_max, scores_sum, acc_o, softmax_scale_log2);
+
+            union_vec32_fp8 p_reg[WARP_M / 16];
+            fp8_cvt_f32_to_fp8<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, p_reg);
+
+            // 此时只有 V_n 在飞, 等 V_n 后 K 区域可以给 K_{n+1} 使用.
+            asm volatile("s_waitcnt vmcnt(0)\n\ts_barrier\n");
+
+            if (n_block_loop + 1 < n_block_max) {
+                fp8_prefetch_k_to_lds_d256<Is_even_MN, 128, WARP_N, Element_k>(k_ptr + kBlockN * params.k_row_stride, k_lds, warp_id, params.k_row_stride, max_seq_kv_offset - kBlockN);
+            }
+
+            // PV 与 K_{n+1} prefetch 重叠.
+            #pragma unroll
+            for (int k_loop = 0; k_loop < kBlockN / WARP_N; ++k_loop) {
+                union_vec16_fp8 v_regs[8];
+                fp8_load_v_8chunks_kloop<kBlockN, WARP_N, Element_k>(v_regs, v_lds, k_loop);
+                fp8_pv_gemm_d256_kloop<kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(acc_o, p_reg, v_regs, k_loop);
+            }
+
+            k_ptr += kBlockN * params.k_row_stride;
+            v_ptr += kBlockN * params.v_row_stride;
+        }
+
+        ElementAccum lse[WARP_M / 16];
+        fp8_epilogue_rescale_acc_o<Assume_valid_rows, kHeadDimV, WARP_M, WARP_N, ElementAccum>(acc_o, scores_max, scores_sum, lse, softmax_scale, v_descale);
+        if constexpr (Return_softmax) {
+            fp8_epilogue_store_lse<Is_even_MN, WARP_M, ElementAccum>(softmax_lse_ptr, scores_max, scores_sum, lse, row_offset_lse_base, binfo.actual_seqlen_q, m_block * kBlockM + warp_id * WARP_M, lane_id);
+        }
+        fp8_epilogue_store_output<Is_even_MN, kBlockM, kHeadDim, WARP_M, WARP_N, Element, ElementAccum>(o_ptr, acc_o, m_block, warp_id, lane_id, params.o_row_stride, binfo.actual_seqlen_q);
+        return;
+    }
+
     // ======================================================== 读取 Q ======================================================================
     fp8_prefetch_q_to_lds<Is_even_MN, kHeadDim, WARP_M, Element_k>(q_ptr, q_lds, warp_id, params.q_row_stride, max_seq_q_offset);
 
@@ -1207,6 +1303,10 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx92a(const Params &param
         // ======================================================== QK gemm ======================================================================
         vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16];
         fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, q_regs, k_lds);
+
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_barrier\n" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
 
         // ========================================== load V ================================================
         fp8_prefetch_v_to_lds<Is_even_MN, kBlockN, kHeadDim, WARP_N, Element_k>(v_ptr, v_lds, warp_id, params.v_row_stride, max_seq_kv_offset);
@@ -1249,6 +1349,11 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx92a(const Params &param
         vec4_Accum<ElementAccum> s_reg[kBlockN / WARP_N][WARP_M / 16][WARP_N / 16];
         fp8_qk_gemm<kBlockN, kHeadDim, WARP_M, WARP_N, Element_k, ElementAccum>(s_reg, q_regs, k_lds);
 
+        // Wait for every wave to finish reading K before V overwrites the shared LDS.
+        __builtin_amdgcn_sched_barrier(0);
+        asm volatile("s_barrier\n" ::: "memory");
+        __builtin_amdgcn_sched_barrier(0);
+
         // ========================================== load V ================================================
         fp8_prefetch_v_to_lds<Is_even_MN, kBlockN, kHeadDim, WARP_N, Element_k>(v_ptr, v_lds, warp_id, params.v_row_stride, max_seq_kv_offset);
 
@@ -1279,10 +1384,19 @@ inline __device__ void compute_fp8_attn_mha_1rowblock_gfx92a(const Params &param
         //     p_reg_ptr, p_reg, bidb, bidh, params.h, binfo.actual_seqlen_q, binfo.actual_seqlen_k, max_seq_q_offset, max_seq_kv_offset, m_block, n_block_loop, warp_id, lane_id);
 
         // ========================================== PV mmac ================================================
-        constexpr bool PrefetchK = n_masking_steps > 1;
-        fp8_pv_gemm_and_prefetch_k<PrefetchK, Is_even_MN, kHeadDim, kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(acc_o, p_reg, v_regs, v_lds, k_ptr, k_lds, warp_id, params.k_row_stride, max_seq_kv_offset - kBlockN);
+        // 最后一块 K 不能预取到 n_block_max 之后; 对齐 gfx938 加运行时保护.
+        if constexpr (n_masking_steps > 1) {
+            if (n_block_loop + 1 < n_block_max) {
+                fp8_pv_gemm_and_prefetch_k<true, Is_even_MN, kHeadDim, kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(acc_o, p_reg, v_regs, v_lds, k_ptr, k_lds, warp_id, params.k_row_stride, max_seq_kv_offset - kBlockN);
+            } else {
+                fp8_pv_gemm_and_prefetch_k<false, Is_even_MN, kHeadDim, kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(acc_o, p_reg, v_regs, v_lds, k_ptr, k_lds, warp_id, params.k_row_stride, max_seq_kv_offset - kBlockN);
+            }
+        } else {
+            fp8_pv_gemm_and_prefetch_k<false, Is_even_MN, kHeadDim, kBlockN, WARP_M, WARP_N, Element_k, ElementAccum>(acc_o, p_reg, v_regs, v_lds, k_ptr, k_lds, warp_id, params.k_row_stride, max_seq_kv_offset - kBlockN);
+        }
 
         // 计算 k, v 的偏移
+        constexpr bool PrefetchK = n_masking_steps > 1;
         if (not PrefetchK) {
             k_ptr += kBlockN * params.k_row_stride;
         }

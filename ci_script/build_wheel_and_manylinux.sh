@@ -71,7 +71,51 @@ print("torch:", torch.__version__)
 print("hip:", torch.version.hip)
 PY
 
-git submodule update --init
+git submodule update --init --remote csrc/cutlass
+hytlass_sha="$(git -C csrc/cutlass rev-parse HEAD)"
+hytlass_subject="$(git -C csrc/cutlass log -1 --format=%s)"
+echo "hytlass submodule : ${hytlass_sha:0:8}  ${hytlass_subject}"
+
+# DTK 26.04 cannot compile gfx92a, so its wheel drops that arch. Detect the
+# installed DTK (same sources setup.py/get_version.py use) and leave every
+# other DTK version untouched.
+rocm_home="${ROCM_HOME:-${ROCM_PATH:-}}"
+if [[ -z "${rocm_home}" ]]; then
+  hipcc_path="$(command -v hipcc || true)"
+  if [[ -n "${hipcc_path}" ]]; then
+    rocm_home="$(dirname "$(dirname "$(readlink -f "${hipcc_path}" || true)")")"
+    if [[ "$(basename "${rocm_home}")" == "hip" ]]; then
+      rocm_home="$(dirname "${rocm_home}")"
+    fi
+  fi
+fi
+dtk_version=""
+for version_file in \
+  "${rocm_home}/.info/rocm_version" \
+  "${rocm_home}/.dtk_version" \
+  "${rocm_home}/.info/version"; do
+  if [[ -r "${version_file}" ]]; then
+    dtk_version="$(tr -d '[:space:]' < "${version_file}")"
+    break
+  fi
+done
+if [[ "${dtk_version}" =~ ^[^0-9]*([0-9]{2})[._]([0-9]{2}) ]]; then
+  dtk_version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+fi
+echo "Detected DTK version: ${dtk_version:-unknown}"
+if [[ "${dtk_version//./}" == "2604" ]]; then
+  echo "DTK ${dtk_version}: dropping gfx92a from the setup.py arch list"
+  sed -i \
+    -e 's/^FLASH_ATTN_MAIN_EXT_ARCHS = .*$/FLASH_ATTN_MAIN_EXT_ARCHS = "gfx938,gfx936,gfx928"/' \
+    -e 's/^FLASH_ATTN_HG_GFX_VERSION = .*$/FLASH_ATTN_HG_GFX_VERSION = "938;936"/' \
+    setup.py
+  if ! grep -qx 'FLASH_ATTN_MAIN_EXT_ARCHS = "gfx938,gfx936,gfx928"' setup.py \
+    || ! grep -qx 'FLASH_ATTN_HG_GFX_VERSION = "938;936"' setup.py; then
+    echo "ERROR: failed to patch setup.py arch list for DTK ${dtk_version}" >&2
+    exit 1
+  fi
+fi
+
 "${PYTHON}" setup.py bdist_wheel
 
 wheel_count="$(find dist -maxdepth 1 -type f -name '*.whl' | wc -l)"

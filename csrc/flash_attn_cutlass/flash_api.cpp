@@ -304,6 +304,106 @@ static inline bool is_hg_regular_head_dim(const int head_size_qk, const int head
         || (head_size_qk == 192 && head_size_v == 128);
 }
 
+// Phase-1 hdim16 Python dispatch. Keep this separate from the generic
+// can_use_hg_* predicates so existing head dims are not affected.
+static inline bool is_hg_hdim16_arch() {
+    return is_gfx936() || is_gfx938();
+}
+
+static inline bool can_use_hg_hdim16_fwd(
+        const at::ScalarType dtype,
+        const int head_size_qk,
+        const int head_size_v,
+        const float p_dropout,
+        const c10::optional<at::Tensor> &alibi_slopes_,
+        const c10::optional<at::Tensor> &s_aux_,
+        const float softcap,
+        const bool return_softmax,
+        const int window_size_left,
+        const int window_size_right,
+        const float skip_softmax_threshold_scale_factor) {
+    return is_hg_hdim16_arch()
+        && is_hg_f16bf16(dtype)
+        && head_size_qk == 16
+        && head_size_v == 16
+        && !alibi_slopes_.has_value()
+        && softcap == 0.f
+        && skip_softmax_threshold_scale_factor <= 0.f;
+}
+
+static inline bool can_use_hg_hdim16_bwd(
+        const at::ScalarType dtype,
+        const int head_size_qk,
+        const int head_size_v,
+        const float p_dropout,
+        const c10::optional<at::Tensor> &alibi_slopes_,
+        const float softcap,
+        const int window_size_left,
+        const int window_size_right) {
+    return is_hg_hdim16_arch()
+        && is_hg_f16bf16(dtype)
+        && head_size_qk == 16
+        && head_size_v == 16
+        && !alibi_slopes_.has_value()
+        && softcap == 0.f;
+}
+
+static inline bool can_use_hg_hdim16_varlen_fwd(
+        const at::ScalarType dtype,
+        const int head_size_qk,
+        const int head_size_v,
+        const float p_dropout,
+        const c10::optional<at::Tensor> &alibi_slopes_,
+        const c10::optional<at::Tensor> &s_aux_,
+        const float softcap,
+        const bool return_softmax,
+        const int window_size_left,
+        const int window_size_right,
+        const bool paged_kv,
+        const c10::optional<at::Tensor> &seqused_k,
+        const c10::optional<const at::Tensor> &leftpad_k_,
+        const c10::optional<at::Tensor> &q_descale_,
+        const c10::optional<at::Tensor> &k_descale_,
+        const c10::optional<at::Tensor> &v_descale_,
+        const int max_seqlen_k) {
+    return is_hg_hdim16_arch()
+        && is_hg_f16bf16(dtype)
+        && head_size_qk == 16
+        && head_size_v == 16
+        && !alibi_slopes_.has_value()
+        && softcap == 0.f
+        && !paged_kv
+        && !seqused_k.has_value()
+        && !leftpad_k_.has_value()
+        && !q_descale_.has_value()
+        && !k_descale_.has_value()
+        && !v_descale_.has_value()
+        && max_seqlen_k > 0;
+}
+
+static inline bool can_use_hg_hdim16_varlen_bwd(
+        const at::ScalarType dtype,
+        const int head_size_qk,
+        const int head_size_v,
+        const float p_dropout,
+        const c10::optional<at::Tensor> &alibi_slopes_,
+        const float softcap,
+        const int window_size_left,
+        const int window_size_right,
+        const int total_q,
+        const int total_k,
+        const int max_seqlen_k) {
+    return is_hg_hdim16_arch()
+        && is_hg_f16bf16(dtype)
+        && head_size_qk == 16
+        && head_size_v == 16
+        && !alibi_slopes_.has_value()
+        && softcap == 0.f
+        && total_q > 0
+        && total_k > 0
+        && max_seqlen_k > 0;
+}
+
 static inline bool is_hg_regular_varlen_head_dim(const int head_size_qk, const int head_size_v) {
     return is_hg_regular_head_dim(head_size_qk, head_size_v) && head_size_qk <= 256;
 }
@@ -322,137 +422,10 @@ static inline bool is_hg_pa_head_dim(const int head_size_qk, const int head_size
 
 static inline std::vector<at::Tensor> make_hg_varlen_fwd_result(std::vector<at::Tensor> hg_result) {
     std::vector<at::Tensor> result(8);
-    if (!hg_result.empty()) {
-        result[0] = hg_result[0];
-    }
-    if (hg_result.size() > 1) {
-        result[5] = hg_result[1];
+    for (size_t i = 0; i < hg_result.size() && i < result.size(); ++i) {
+        result[i] = std::move(hg_result[i]);
     }
     return result;
-}
-
-static inline bool can_use_hg_92a_dense_fwd(
-        const at::ScalarType q_dtype,
-        const int head_size_qk,
-        const int head_size_v,
-        const float p_dropout,
-        const c10::optional<at::Tensor> &alibi_slopes_,
-        const c10::optional<at::Tensor> &s_aux_,
-        const float softcap,
-        const float skip_softmax_threshold_scale_factor,
-        const bool is_causal,
-        const int seqlen_q,
-        const int seqlen_k,
-        const int window_size_left,
-        const int window_size_right) {
-    return is_gfx92a()
-        && q_dtype == torch::kFloat8_e4m3fn
-        && p_dropout == 0.f
-        && !alibi_slopes_.has_value()
-        && !s_aux_.has_value()
-        && softcap == 0.f
-        && window_size_left < 0
-        && window_size_right <= 0
-        && skip_softmax_threshold_scale_factor <= 0.f
-        && (!is_causal || seqlen_q == seqlen_k)
-        && is_hg_92a_dtype_enabled(q_dtype)
-        && is_hg_regular_head_dim(head_size_qk, head_size_v)
-        && seqlen_k > 0;
-}
-
-static inline bool can_use_hg_938_dense_fwd(
-        const at::ScalarType q_dtype,
-        const int head_size_qk,
-        const int head_size_v,
-        const float p_dropout,
-        const c10::optional<at::Tensor> &alibi_slopes_,
-        const float softcap,
-        const float skip_softmax_threshold_scale_factor,
-        const bool is_causal,
-        const int seqlen_q,
-        const int seqlen_k,
-        const int window_size_left,
-        const int window_size_right,
-        const bool is_mha) {
-    // The hipc HG kernels do NOT implement softcap
-    return (is_gfx938()||(is_gfx936()&&is_mha&&is_causal))
-        && p_dropout == 0.f
-        && !alibi_slopes_.has_value()
-        && softcap == 0.f
-        && skip_softmax_threshold_scale_factor <= 0.f
-        && (seqlen_q == seqlen_k)
-        && window_size_left < 0 && window_size_right <= 0
-        && ((is_hg_938_dtype_enabled(q_dtype)
-             && is_hg_legacy_head_dim(head_size_qk, head_size_v))
-            || is_hg_fp8_d192(q_dtype, head_size_qk, head_size_v))
-        && seqlen_k > 0;
-}
-
-static inline bool can_use_hg_92a_varlen_fwd(
-        const at::ScalarType q_dtype,
-        const bool paged_kv,
-        const c10::optional<const at::Tensor> &leftpad_k_,
-        const c10::optional<at::Tensor> &alibi_slopes_,
-        const c10::optional<at::Tensor> &q_descale_,
-        const c10::optional<at::Tensor> &k_descale_,
-        const c10::optional<at::Tensor> &v_descale_,
-        const c10::optional<at::Tensor> &s_aux_,
-        const float softcap,
-        const float p_dropout,
-        const int head_size_qk,
-        const int head_size_v,
-        const int max_seqlen_k,
-        const int window_size_left,
-        const int window_size_right) {
-    return is_gfx92a()
-        && q_dtype == torch::kFloat8_e4m3fn
-        && p_dropout == 0.f
-        && !paged_kv
-        && !leftpad_k_.has_value()
-        && !alibi_slopes_.has_value()
-        && !s_aux_.has_value()
-        && softcap == 0.f
-        && head_size_qk==head_size_v
-        && (head_size_v==128||head_size_v==256)
-        // gfx92a only has the D128 FP8 HG kernel; the D256 FP8 launcher prints
-        // "not supported" and leaves out unwritten, so fall back instead.
-        && (q_dtype != torch::kFloat8_e4m3fn || head_size_v == 128)
-        && max_seqlen_k > 0
-        && window_size_left < 0
-        && window_size_right <= 0;
-}
-
-static inline bool can_use_hg_938_varlen_fwd(
-        const at::ScalarType q_dtype,
-        const bool paged_kv,
-        const c10::optional<const at::Tensor> &leftpad_k_,
-        const c10::optional<at::Tensor> &alibi_slopes_,
-        const c10::optional<at::Tensor> &q_descale_,
-        const c10::optional<at::Tensor> &k_descale_,
-        const c10::optional<at::Tensor> &v_descale_,
-        const c10::optional<at::Tensor> &s_aux_,
-        const float softcap,
-        const float p_dropout,
-        const int head_size_qk,
-        const int head_size_v,
-        const int max_seqlen_k,
-        const int window_size_left,
-        const int window_size_right) {
-    const bool s_aux_hg_supported = q_dtype == at::ScalarType::Half
-        || q_dtype == at::ScalarType::BFloat16
-        || (q_dtype == torch::kFloat8_e4m3fn);
-    return is_gfx938()
-        && p_dropout == 0.f
-        && !paged_kv
-        && !leftpad_k_.has_value()
-        && !alibi_slopes_.has_value()
-        && (!s_aux_.has_value() || s_aux_hg_supported)
-        && softcap == 0.f
-        && head_size_qk==head_size_v
-        && (head_size_v==128||(head_size_v==256&&q_dtype == torch::kFloat8_e4m3fn))
-        && max_seqlen_k > 0
-        && window_size_left < 0
-        && window_size_right <= 0;
 }
 
 static inline bool can_use_hg_b16_d192_varlen_fwd(
@@ -1006,42 +979,25 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
     if (hg_window_size_right >= seqlen_k) { hg_window_size_right = -1; }
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { hg_is_causal = false; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    const bool use_hg_92a_dense = can_use_hg_92a_dense_fwd(
-            q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
-            alibi_slopes_, s_aux_, softcap,
-            skip_softmax_threshold_scale_factor,
-            hg_is_causal, seqlen_q, seqlen_k,
-            hg_window_size_left, hg_window_size_right);
-    const bool use_hg_938_dense = can_use_hg_938_dense_fwd(
-            q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
-            alibi_slopes_, softcap,
-            skip_softmax_threshold_scale_factor,
-            is_causal, seqlen_q, seqlen_k,
-            window_size_left, window_size_right,num_heads == num_heads_k)
-            && (q.scalar_type() != torch::kFloat8_e4m3fn
-                || (!s_aux_.has_value() && !return_softmax));
-    if (!is_bhsd && (use_hg_92a_dense || use_hg_938_dense)) {
-        const bool hg_call_is_causal = use_hg_92a_dense ? hg_is_causal : is_causal;
-        const int hg_call_window_size_left = use_hg_92a_dense ? hg_window_size_left : window_size_left;
-        const int hg_call_window_size_right = use_hg_92a_dense ? hg_window_size_right : window_size_right;
-        const bool hg_bf16_output = !is_hg_fp8_d192(
-                q.scalar_type(), head_size_og, head_size_og_value)
-            || !out_.has_value() || out_->scalar_type() != torch::kFloat16;
-        if (print_param || print_hg_path) {
-            const std::string hg_arch = get_device_name();
-            printf("[flash_attn] HG PATH %s layout=%s q=(%d,%d,%d,%d) k=(%d,%d,%d,%d) v=(%d,%d,%d,%d)\n",
-                hg_arch.c_str(), is_bhsd ? "bhsd" : "bshd",
-                (int)q.size(0), (int)q.size(1), (int)q.size(2), (int)q.size(3),
-                (int)k.size(0), (int)k.size(1), (int)k.size(2), (int)k.size(3),
-                (int)v.size(0), (int)v.size(1), (int)v.size(2), (int)v.size(3));
-        }
-        // HG kernel does not support S_dmask output (ReturnSoftmaxConst=false),
-        // always pass return_softmax=false to avoid returning uninitialized data.
-        auto hg_result=hg_fwd_bshd(q, k, v, out_, alibi_slopes_,
-                p_dropout, softmax_scale, hg_call_is_causal,
-                hg_call_window_size_left, hg_call_window_size_right,
-                softcap, false /*return_softmax*/, gen_,
-                c10::nullopt, c10::nullopt, c10::nullopt, s_aux_, hg_bf16_output);
+    const bool hg_hdim16_fwd_compatible = (!hg_is_causal || seqlen_q == seqlen_k) && q.is_contiguous();
+    if (head_size_og == 16 && head_size_og_value == 16 && is_hg_hdim16_arch() && hg_hdim16_fwd_compatible) {
+        TORCH_CHECK(
+            can_use_hg_hdim16_fwd(
+                q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
+                alibi_slopes_, s_aux_, softcap, return_softmax,
+                hg_window_size_left, hg_window_size_right,
+                skip_softmax_threshold_scale_factor),
+            "hdim16 Python path phase 1 supports only fp16/bf16 dense attention "
+            "without alibi or softcap");
+        auto hg_result = is_bhsd
+            ? hg_fwd_bhsd(q, k, v, out_, alibi_slopes_, p_dropout, softmax_scale,
+                          hg_is_causal, hg_window_size_left, hg_window_size_right,
+                          softcap, return_softmax, gen_, c10::nullopt, c10::nullopt,
+                          c10::nullopt, s_aux_, true)
+            : hg_fwd_bshd(q, k, v, out_, alibi_slopes_, p_dropout, softmax_scale,
+                          hg_is_causal, hg_window_size_left, hg_window_size_right,
+                          softcap, return_softmax, gen_, c10::nullopt, c10::nullopt,
+                          c10::nullopt, s_aux_, true);
         hg_result.push_back(at::Tensor());
         return hg_result;
     }
@@ -1318,6 +1274,25 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     if (hg_window_size_left >= max_seqlen_k) { hg_window_size_left = -1; }
     if (hg_window_size_right >= max_seqlen_k) { hg_window_size_right = -1; }
     if (hg_is_causal) { hg_window_size_right = 0; }
+    if (head_size_og == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+        TORCH_CHECK(
+            can_use_hg_hdim16_varlen_fwd(
+                q.scalar_type(), head_size_og, head_size_value, p_dropout,
+                alibi_slopes_, s_aux_, softcap, return_softmax,
+                hg_window_size_left, hg_window_size_right,
+                paged_KV, seqused_k, leftpad_k_, q_descale_, k_descale_,
+                v_descale_, max_seqlen_k),
+            "hdim16 Python path phase 1 supports only fp16/bf16 bshd varlen "
+            "attention without alibi, softcap, "
+            "seqused_k, leftpad, or paged KV");
+        auto hg_result = hg_varlen_fwd_bshd(
+            q, const_cast<at::Tensor &>(k), const_cast<at::Tensor &>(v), out_,
+            cu_seqlens_q, cu_seqlens_k, seqused_k, alibi_slopes_,
+            max_seqlen_q, max_seqlen_k, p_dropout, softmax_scale, zero_tensors,
+            hg_is_causal, hg_window_size_left, hg_window_size_right, softcap,
+            return_softmax, gen_, q_descale_, k_descale_, v_descale_, true, s_aux_);
+        return make_hg_varlen_fwd_result(std::move(hg_result));
+    }
     if (can_use_hg_prefix_fwd(
             q.scalar_type(), paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
             q_descale_, k_descale_, v_descale_, s_aux_, softcap,
@@ -1355,16 +1330,6 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                 true /*is_bf16_output*/);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
-    const bool use_hg_92a_varlen = can_use_hg_92a_varlen_fwd(
-            q.scalar_type(), paged_KV, leftpad_k_, alibi_slopes_,
-            q_descale_, k_descale_, v_descale_, s_aux_, softcap,
-            p_dropout, head_size_og, head_size_value, max_seqlen_k,
-            hg_window_size_left, hg_window_size_right);
-    const bool use_hg_938_varlen = can_use_hg_938_varlen_fwd(
-            q.scalar_type(), paged_KV, leftpad_k_, alibi_slopes_,
-            q_descale_, k_descale_, v_descale_, s_aux_, softcap,
-            p_dropout, head_size_og, head_size_value, max_seqlen_k,
-            window_size_left, window_size_right);
     const bool use_hg_b16_d192_varlen = can_use_hg_b16_d192_varlen_fwd(
             q.scalar_type(), paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
             q_descale_, k_descale_, v_descale_, p_dropout, softcap,
@@ -1385,11 +1350,11 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
             && p_dropout == 0.f && softcap == 0.f && !return_softmax
             && max_seqlen_k > 0 && is_causal && window_size_left < 0;
     if (!use_varlen_tiny_dim64
-            && (use_hg_92a_varlen || use_hg_938_varlen || use_hg_b16_d192_varlen
+            && (use_hg_b16_d192_varlen
                 || use_hg_fp8_d192_varlen || use_hg_fp8_d192_d128_varlen)) {
-        const bool hg_call_is_causal = use_hg_92a_varlen ? hg_is_causal : is_causal;
-        const int hg_call_window_size_left = use_hg_92a_varlen ? hg_window_size_left : window_size_left;
-        const int hg_call_window_size_right = use_hg_92a_varlen ? hg_window_size_right : window_size_right;
+        const bool hg_call_is_causal =  is_causal;
+        const int hg_call_window_size_left = window_size_left;
+        const int hg_call_window_size_right = window_size_right;
         const bool hg_bf16_output = !(use_hg_fp8_d192_varlen || use_hg_fp8_d192_d128_varlen)
                 || !out_.has_value() || out_->scalar_type() != torch::kFloat16;
         if (use_hg_fp8_d192_d128_varlen) {
@@ -1808,6 +1773,31 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     }
 
 #ifdef HAS_HG_DISPATCH
+    if (head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+        TORCH_CHECK(
+            can_use_hg_hdim16_bwd(
+                q.scalar_type(), head_size, head_size_value, p_dropout,
+                alibi_slopes_, softcap, window_size_left, window_size_right),
+            "hdim16 Python path phase 1 supports only fp16/bf16 dense backward "
+            "without alibi or softcap");
+        if (print_param || print_hg_path) {
+            printf("[flash_attn] HG HDIM16 BWD PATH layout=%s q=(%d,%d,%d,%d) k=(%d,%d,%d,%d) v=(%d,%d,%d,%d) dout=(%d,%d,%d,%d)\n",
+                is_bhsd ? "bhsd" : "bshd",
+                (int)q.size(0), (int)q.size(1), (int)q.size(2), (int)q.size(3),
+                (int)k.size(0), (int)k.size(1), (int)k.size(2), (int)k.size(3),
+                (int)v.size(0), (int)v.size(1), (int)v.size(2), (int)v.size(3),
+                (int)dout.size(0), (int)dout.size(1), (int)dout.size(2), (int)dout.size(3));
+        }
+        return is_bhsd
+            ? hg_bwd_bhsd(dout, q, k, v, out, softmax_lse, dq_, dk_, dv_,
+                alibi_slopes_, p_dropout, softmax_scale, is_causal,
+                window_size_left, window_size_right, softcap,
+                deterministic, gen_, rng_state)
+            : hg_bwd_bshd(dout, q, k, v, out, softmax_lse, dq_, dk_, dv_,
+                alibi_slopes_, p_dropout, softmax_scale, is_causal,
+                window_size_left, window_size_right, softcap,
+                deterministic, gen_, rng_state);
+    }
     if (can_use_hg_dense_bwd(
             q.scalar_type(), alibi_slopes_,
             head_size, head_size_value, is_causal, seqlen_q, seqlen_k,
@@ -2102,6 +2092,29 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
 #ifdef HAS_HG_DISPATCH
+    if (head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+        TORCH_CHECK(
+            can_use_hg_hdim16_varlen_bwd(
+                q.scalar_type(), head_size, head_size_value, p_dropout,
+                alibi_slopes_, softcap, window_size_left, window_size_right,
+                total_q, total_k, max_seqlen_k),
+            "hdim16 Python path phase 1 supports only fp16/bf16 bshd varlen "
+            "backward without alibi or softcap");
+        if (print_param || print_hg_path) {
+            printf("[flash_attn] HG HDIM16 VARLEN BWD PATH q=(%d,%d,%d) k=(%d,%d,%d) v=(%d,%d,%d) dout=(%d,%d,%d) batch_size=%d max_seqlen_q=%d max_seqlen_k=%d\n",
+                (int)q.size(0), (int)q.size(1), (int)q.size(2),
+                (int)k.size(0), (int)k.size(1), (int)k.size(2),
+                (int)v.size(0), (int)v.size(1), (int)v.size(2),
+                (int)dout.size(0), (int)dout.size(1), (int)dout.size(2),
+                batch_size, max_seqlen_q, max_seqlen_k);
+        }
+        return hg_varlen_bwd_bshd(
+            dout, q, k, v, out, softmax_lse, dq_, dk_, dv_,
+            cu_seqlens_q, cu_seqlens_k, alibi_slopes_,
+            max_seqlen_q, max_seqlen_k, p_dropout, softmax_scale,
+            zero_tensors, is_causal, window_size_left, window_size_right,
+            softcap, deterministic, gen_, rng_state);
+    }
     const bool use_hg_nmz_hdim128_varlen_bwd = head_size == 128 && head_size_value == 128;
     if ( use_hg_nmz_hdim128_varlen_bwd
         && can_use_hg_varlen_bwd(
@@ -2966,6 +2979,13 @@ std::vector<at::Tensor> mqa_paged_score(
     const at::Tensor &sequence_lengths, int64_t compress_ratio,
     c10::optional<int64_t> num_columns, c10::optional<double> score_scale);
 
+at::Tensor qsa_paged_select_tokens(
+    const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &page_table,
+    const at::Tensor &token_to_req, const at::Tensor &query_positions,
+    const at::Tensor &sequence_lengths, int64_t token_topk, int64_t compress_ratio,
+    c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
+    c10::optional<double> score_scale, int64_t workspace_mib);
+
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
     const at::Tensor &logical_indices, const at::Tensor &block_table,
@@ -3020,7 +3040,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Sparse GQA forward (packed chunk-prefill)");
     m.def("sparse_gqa_attention_fp8", &sparse_gqa_attention_fp8,
           "Sparse GQA forward with FP8 KV and FP16/BF16 Q/output");
-    m.def("mqa_paged_score", &mqa_paged_score,
+    m.def("qsa_paged_select_tokens", &qsa_paged_select_tokens,
+          "Select request-relative tokens from paged compressed index keys");
+    m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,
           "Sparse GQA forward directly over paged BF16 KV");

@@ -48,38 +48,17 @@ struct NumericConverter<To, float, Round> {
     static constexpr auto round_style = Round;
 
     __forceinline__ __device__ static result_type convert(source_type const &source) {
-        if constexpr (std::is_same_v<To, hytlass::bfloat16_t> &&
-                      (Round == hytlass::FloatRoundStyle::round_half_ulp_truncate ||
-                       Round == hytlass::FloatRoundStyle::round_to_nearest ||
-                       Round == hytlass::FloatRoundStyle::round_toward_zero)) {
-            uint32_t bits;
-            __builtin_memcpy(&bits, &source, sizeof(bits));
-            if constexpr (Round == hytlass::FloatRoundStyle::round_half_ulp_truncate) {
-                bits += 0x8000u;
-            } else if constexpr (Round == hytlass::FloatRoundStyle::round_to_nearest) {
+        if constexpr (std::is_same_v<To, hytlass::bfloat16_t>) {
+            #if defined(__gfx928__) || defined(__gfx936__)
+                uint32_t bits = __float_as_uint(source);
                 bits += 0x7fffu + ((bits >> 16) & 1u);
-            }
-            return hytlass::bfloat16_t::bitcast(uint16_t(bits >> 16));
+                return hytlass::bfloat16_t::bitcast(uint16_t(bits >> 16));
+            #else
+                return hytlass::bfloat16_t::bitcast(__builtin_hcu_cvt_bf16_f32(source,false,false));
+            #endif
 #if defined(HIP_FP8_CVT_ENABLE)
-        } else if constexpr (std::is_same_v<To, hytlass::float_e4m3_t> ||
-                             std::is_same_v<To, hytlass::float_e5m2_t>) {
-            uint32_t bits;
-            __builtin_memcpy(&bits, &source, sizeof(bits));
-            float value = source;
-            if ((bits & 0x7f800000u) != 0x7f800000u) {
-                if constexpr (std::is_same_v<To, hytlass::float_e4m3_t>) {
-                    value = __builtin_amdgcn_fmed3f(value, 448.0f, -448.0f);
-                } else {
-                    // Retain the former scalar converter's saturation bound.
-                    value = __builtin_amdgcn_fmed3f(value, 57344.0f, -57334.0f);
-                }
-            }
-            uint32_t packed;
-            if constexpr (std::is_same_v<To, hytlass::float_e4m3_t>) {
-                packed = __builtin_hcu_cvt_pk_fp8_f32(value, value, 0, false);
-            } else {
-                packed = __builtin_hcu_cvt_pk_bf8_f32(value, value, 0, false);
-            }
+        } else if constexpr (std::is_same_v<To, hytlass::float_e4m3_t>) {
+            uint32_t packed = __builtin_hcu_cvt_pk_fp8_f32(source, source, 0, false);
             return To::bitcast(uint8_t(packed));
 #endif
         } else {
@@ -100,12 +79,8 @@ struct NumericArrayConverter {
     static constexpr auto round_style = Round;
 
     __forceinline__ __device__ static result_type convert(source_type const &source) {
-        if constexpr (std::is_same_v<From, float> && std::is_same_v<To, hytlass::half_t> &&
-                      Round == hytlass::FloatRoundStyle::round_to_nearest) {
+        if constexpr (std::is_same_v<From, float> && std::is_same_v<To, hytlass::half_t>) {
             result_type result;
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(MIX_FP16_EPILOGUE) || \
-    (defined(HCU_ASM) && (defined(__gfx906__) || defined(__gfx928__) || \
-                         defined(__gfx936__) || defined(__gfx938__))))
             #pragma unroll
             for (int i = 0; i < N / 2; ++i) {
                 auto packed = __builtin_amdgcn_cvt_pkrtz(source[2 * i], source[2 * i + 1]);
@@ -115,52 +90,44 @@ struct NumericArrayConverter {
             if constexpr (N % 2 != 0) {
                 result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);
             }
-#else
-            #pragma unroll
-            for (int i = 0; i < N; ++i) {
-                result[i] = NumericConverter<To, From, Round>{}(source[i]);
-            }
-#endif
             return result;
         } else if constexpr (std::is_same_v<From, float> &&
                              std::is_same_v<To, hytlass::bfloat16_t>) {
             result_type result;
-#if defined(__gfx938__) || defined(__gfx92a__)
-            if constexpr (Round == hytlass::FloatRoundStyle::round_to_nearest ||
-                          Round == hytlass::FloatRoundStyle::round_half_ulp_truncate) {
+            #if defined(__gfx928__) || defined(__gfx936__)
                 #pragma unroll
                 for (int i = 0; i < N / 2; ++i) {
-                    auto packed = __builtin_hcu_cvt_pk_bf16_f32(0, source[2 * i], 0, source[2 * i + 1], 0);
+                    uint32_t a = __float_as_uint(source[2 * i]) + 0x8000u;
+                    uint32_t b = __float_as_uint(source[2 * i + 1]) + 0x8000u;
+                    auto packed = __builtin_amdgcn_perm(b, a, 0x07060302u);
                     __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
-                                     &packed, sizeof(packed));
+                                        &packed, sizeof(packed));
                 }
                 if constexpr (N % 2 != 0) {
                     result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);
                 }
                 return result;
-            }
-#endif
-            #pragma unroll
-            for (int i = 0; i < N; ++i) {
-                result[i] = NumericConverter<To, From, Round>{}(source[i]);
-            }
-            return result;
-        } else if constexpr (std::is_same_v<From, float> &&
-                             (std::is_same_v<To, hytlass::float_e4m3_t> ||
-                              std::is_same_v<To, hytlass::float_e5m2_t>)) {
+            #else
+                #pragma unroll
+                for (int i = 0; i < N / 2; ++i) {
+                    auto packed = __builtin_hcu_cvt_pk_bf16_f32(0, source[2 * i], 0, source[2 * i + 1], 0);
+                    __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
+                                        &packed, sizeof(packed));
+                }
+                if constexpr (N % 2 != 0) {
+                    result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);
+                }
+                return result;
+            #endif
+        } else if constexpr (std::is_same_v<From, float> && std::is_same_v<To, hytlass::float_e4m3_t> ) {
             result_type result;
             int tail = 0;
 #if defined(HIP_FP8_CVT_ENABLE)
             #pragma unroll
             for (int i = 0; i < N / 4; ++i) {
                 uint32_t packed;
-                if constexpr (std::is_same_v<To, hytlass::float_e4m3_t>) {
-                    packed = __builtin_hcu_cvt_pk_fp8_f32(source[4 * i], source[4 * i + 1], 0, false);
-                    packed = __builtin_hcu_cvt_pk_fp8_f32(source[4 * i + 2], source[4 * i + 3], packed, true);
-                } else {
-                    packed = __builtin_hcu_cvt_pk_bf8_f32(source[4 * i], source[4 * i + 1], 0, false);
-                    packed = __builtin_hcu_cvt_pk_bf8_f32(source[4 * i + 2], source[4 * i + 3], packed, true);
-                }
+                packed = __builtin_hcu_cvt_pk_fp8_f32(source[4 * i], source[4 * i + 1], 0, false);
+                packed = __builtin_hcu_cvt_pk_fp8_f32(source[4 * i + 2], source[4 * i + 3], packed, true);
                 __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 4 * i, &packed, sizeof(packed));
             }
             tail = (N / 4) * 4;

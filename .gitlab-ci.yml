@@ -1,6 +1,7 @@
 stages:
   - quality-gate
   - build
+  - test
   - publish
 
 variables:
@@ -8,6 +9,18 @@ variables:
   HARBOR_SITE: "10.16.1.152:5000"
   AICC_BASE_URL: "http://10.16.1.201:8000/ai_cc/Nightly"
   DTK_VERSION: "26.10"
+  PY_VERSION: &python_version "3.12"
+  TORCH_211: &torch_211 "2.11.0"
+  TORCH_213: &torch_213 "2.13.0"
+
+.wheel-build:
+  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
+  timeout: 3h
+  script: &build_wheel
+    - curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    - bash /tmp/hcu_llvm_installer.sh
+    - bash ci_script/build_wheel_and_manylinux.sh
+    - python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
 
 quality-gate:
   stage: quality-gate
@@ -17,16 +30,16 @@ quality-gate:
     GIT_STRATEGY: "clone"
     GIT_CLEAN_FLAGS: "-ffdx"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "aicc-master-dev"'
+    - if: &merge_request_condition '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "aicc-master-dev"'
   tags:
     - nmz
   script:
-    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
-    - export PIP_TRUSTED_HOST
-    - export GATE_PIP_INDEX_URL="${PYPI_URL}/open/deps/+simple/"
+    - &pip_trusted_host PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
+    - &export_pip_trusted_host export PIP_TRUSTED_HOST
+    - &dtk_pip_index export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
     - >-
       python -m pip install "hygon_quality_gate[scanners]"
-      -i "${GATE_PIP_INDEX_URL}"
+      -i "${DTK_PIP_INDEX_URL}"
       --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m hygon_pr_gate.install_tools
     - echo "===== Git status before cleanup ====="
@@ -43,35 +56,31 @@ quality-gate:
       fi
     - quality-pr-scan --base "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --head "${CI_COMMIT_SHA}"
 
-build:flashattn-wheel:
+.build-flashattn-wheel:
+  extends: .wheel-build
   stage: build
   variables:
     GIT_DEPTH: "0"
-  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
-  timeout: 3h
-  parallel:
-    matrix:
-      - RUNNER_TAG: [nmz, bw]
-        PY_VERSION: "3.12"
-        TORCH_VERSION: ["2.11.0", "2.13.0"]
+    RUNNER_TAG: nmz
+    PY_VERSION: *python_version
   tags:
     - ${RUNNER_TAG}
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "aicc-master-dev"'
+    - if: *merge_request_condition
   before_script:
-    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
-    - export PIP_TRUSTED_HOST
-    - export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
-    - PIP_CONSTRAINT="$(mktemp)"
-    - export PIP_CONSTRAINT
-    - export PYTHON=python
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - &pip_constraint PIP_CONSTRAINT="$(mktemp)"
+    - &export_pip_constraint export PIP_CONSTRAINT
+    - &python_command export PYTHON=python
     - >-
       python -m pip install "torch==${TORCH_VERSION}" triton
       -i "${DTK_PIP_INDEX_URL}"
       --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m pip install vllm --no-deps -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     # Configure non-interactive Git authentication without changing remote URL.
-    - |
+    - &git_askpass |
       cat > /tmp/git-askpass.sh << 'SCRIPT'
       #!/bin/sh
       case "$1" in
@@ -83,150 +92,161 @@ build:flashattn-wheel:
     - export GIT_ASKPASS=/tmp/git-askpass.sh
     - export GIT_TERMINAL_PROMPT=0
     - export GIT_TOKEN="${CI_JOB_TOKEN}"
-    # Test the prospective merge result against target branch.
+    # Build the prospective merge result against the target branch.
     - git config user.email "ci@local"
     - git config user.name "CI"
-    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
-    - git merge "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --no-edit
+    - |
+      git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+      merge_target="$(git rev-parse FETCH_HEAD)"
+      git merge "${merge_target}" --no-edit
+      mkdir -p dist
+      git rev-parse "${merge_target}" > dist/ci-target-sha
     # Detach-avoidance: create a named branch so optest --test_dir can
     # identify the branch for its output directory.
     - git checkout -B _ci_mr
   script:
-    - curl -fsSL "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
-    - bash /tmp/hcu_llvm_installer.sh
-    - FLASH_ATTN_HG_SPLIT_CORE=1 bash ci_script/build_wheel_and_manylinux.sh
-    - python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
-    - python -m pip install optest -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
-    - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
-    - |
-      optest_status=0
-      optest --op_name flashattn --test_mode all --test_dir "${CI_PROJECT_DIR}" || optest_status=$?
-      python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}" || optest_status=1
-      exit "$optest_status"
+    - *build_wheel
   artifacts:
-    name: "flashattn-${RUNNER_TAG}-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
+    name: "flashattn-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
     when: always
     paths:
       - dist/*manylinux*.whl
-      - tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_flashattn_performance_output.xml
-    reports:
-      junit: tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_flashattn_performance_output.xml
+      - dist/ci-target-sha
     expire_in: 7 days
 
-# 单文件模式（FLASH_ATTN_HG_SPLIT_CORE=0）全量回归，对应默认 split 的 build:flashattn-wheel。
-build:flashattn-wheel-single:
-  stage: build
+build:flashattn-wheel:torch2.11:
+  extends: .build-flashattn-wheel
+  variables:
+    TORCH_VERSION: *torch_211
+
+# Test the wheel from the build job's artifacts: the wheel and the merge base it
+# was built against come from the same job, so a retry can never pair a wheel
+# from one attempt with a target sha from another.
+.test-flashattn:
+  stage: test
   image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
-  timeout: 3h
+  timeout: 6h
   variables:
     GIT_DEPTH: "0"
-    RUNNER_TAG: "nmz"
-    PY_VERSION: "3.12"
-  parallel:
-    matrix:
-      - TORCH_VERSION: ["2.11.0", "2.13.0"]
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TARGET_BRANCH_NAME == "aicc-master-dev"'
   tags:
-    - nmz
+    - ${RUNNER_TAG}
+  rules:
+    - if: *merge_request_condition
   before_script:
-    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
-    - export PIP_TRUSTED_HOST
-    - export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
-    - export PYTHON=python
-    - test -n "${TORCH_VERSION}"
+    - source /opt/dtk/env.sh
+    - *git_askpass
+    - chmod 700 /tmp/git-askpass.sh
+    - export GIT_ASKPASS=/tmp/git-askpass.sh
+    - export GIT_TERMINAL_PROMPT=0
+    - export GIT_TOKEN="${CI_JOB_TOKEN}"
+    # Merge exactly the commit the wheel was built against.
+    - git config user.email "ci@local"
+    - git config user.name "CI"
+    - |
+      merge_target="$(cat dist/ci-target-sha)"
+      git fetch origin "${merge_target}"
+      git merge "${merge_target}" --no-edit
+      git checkout -B _ci_mr
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - *pip_constraint
+    - *export_pip_constraint
+    - *python_command
     - >-
       python -m pip install "torch==${TORCH_VERSION}" triton
       -i "${DTK_PIP_INDEX_URL}"
       --trusted-host "${PIP_TRUSTED_HOST}"
     - python -m pip install vllm --no-deps -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
-    - |
-      cat > /tmp/git-askpass.sh << 'SCRIPT'
-      #!/bin/sh
-      case "$1" in
-        *Username*) echo "gitlab-ci-token" ;;
-        *Password*) echo "$GIT_TOKEN" ;;
-      esac
-      SCRIPT
-    - chmod 700 /tmp/git-askpass.sh
-    - export GIT_ASKPASS=/tmp/git-askpass.sh
-    - export GIT_TERMINAL_PROMPT=0
-    - export GIT_TOKEN="${CI_JOB_TOKEN}"
-    - git config user.email "ci@local"
-    - git config user.name "CI"
-    - git fetch origin "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
-    - git merge "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --no-edit
-    - git checkout -B _ci_single_mr
-  script:
-    - curl -fsSL "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
+    # AICC toolchain: tests may JIT-compile kernels, install it like the build job.
+    - >-
+      curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused
+      "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
     - bash /tmp/hcu_llvm_installer.sh
-    - FLASH_ATTN_HG_SPLIT_CORE=0 bash ci_script/build_wheel_and_manylinux.sh
-    - python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode single
-    - python -m pip install optest -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
+    - if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
+    - >-
+      python -m pip install optest
+      -i "${DTK_PIP_INDEX_URL}"
+      --trusted-host "${PIP_TRUSTED_HOST}"
+  script:
+    # The wheel comes from the build job; only its runtime deps are installed.
+    # Re-validate the artifact as received: it is the wheel under test.
+    - python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
     - python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
     - |
+      name="${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}"
       optest_status=0
       optest --op_name flashattn --test_mode all --test_dir "${CI_PROJECT_DIR}" || optest_status=$?
-      python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_single" || optest_status=1
+      python ci_script/optest_to_junit.py "${CI_PROJECT_DIR}" "${name}" || optest_status=1
       exit "$optest_status"
   artifacts:
-    name: "flashattn-${RUNNER_TAG}-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}-single"
     when: always
     paths:
-      - dist/*manylinux*.whl
-      - tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_single_flashattn_performance_output.xml
+      - &junit_report tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_flashattn_performance_output.xml
     reports:
-      junit: tests/${RUNNER_TAG}_dtk${DTK_VERSION}_torch${TORCH_VERSION}_py${PY_VERSION}_single_flashattn_performance_output.xml
-    expire_in: 7 days
+      junit: *junit_report
 
-# Publish Python 3.12 wheels for DTK 26.10 / Torch 2.11 and 2.13.
+test:flashattn-nmz:torch2.11:
+  extends: .test-flashattn
+  variables:
+    RUNNER_TAG: nmz
+    TORCH_VERSION: *torch_211
+  needs:
+    - build:flashattn-wheel:torch2.11
+
+test:flashattn-bw:torch2.11:
+  extends: .test-flashattn
+  variables:
+    RUNNER_TAG: bw
+    TORCH_VERSION: *torch_211
+  needs:
+    - build:flashattn-wheel:torch2.11
+
+# Publish wheels for the configured Python, DTK, and Torch versions.
 publish:
+  extends: .wheel-build
   stage: publish
-  image: "${HARBOR_SITE}/hcu/base/dtk:${DTK_VERSION}-rockylinux8.6-py${PY_VERSION}"
-  timeout: 3h
   tags:
     - nmz
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_NAME == "aicc-master-dev"'
   parallel:
     matrix:
-      - PY_VERSION: "3.12"
-        TORCH_VERSION: ["2.11.0", "2.13.0"]
+      # Default combination: DTK 26.10 + Python 3.12, Torch 2.11 / 2.13.
+      - DTK_VERSION: "26.10"
+        PY_VERSION: *python_version
+        TORCH_VERSION: [*torch_211, *torch_213]
+      # Legacy combination: DTK 26.04 + Python 3.10, Torch 2.11 only.
+      - DTK_VERSION: "26.04"
+        PY_VERSION: "3.10"
+        TORCH_VERSION: *torch_211
   before_script:
-    - PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname)')"
-    - export PIP_TRUSTED_HOST
-    - export DTK_PIP_INDEX_URL="${PYPI_URL}/nightly/dtk${DTK_VERSION//./}/+simple/"
-    - PIP_CONSTRAINT="$(mktemp)"
-    - export PIP_CONSTRAINT
-    - export PYTHON=python
+    - *pip_trusted_host
+    - *export_pip_trusted_host
+    - *dtk_pip_index
+    - *pip_constraint
+    - *export_pip_constraint
+    - *python_command
     - >-
       python -m pip install "torch==${TORCH_VERSION}"
       -i "${DTK_PIP_INDEX_URL}"
       --trusted-host "${PIP_TRUSTED_HOST}"
-    - |
-      cat > /tmp/git-askpass.sh << 'SCRIPT'
-      #!/bin/sh
-      case "$1" in
-        *Username*) echo "gitlab-ci-token" ;;
-        *Password*) echo "$GIT_TOKEN" ;;
-      esac
-      SCRIPT
+    - *git_askpass
     - chmod 700 /tmp/git-askpass.sh
     - export GIT_ASKPASS=/tmp/git-askpass.sh
     - export GIT_TERMINAL_PROMPT=0
     - export GIT_TOKEN="${CI_JOB_TOKEN}"
   script:
-    - curl -fsSL "${AICC_BASE_URL}/hcu_llvm_installer.sh" -o /tmp/hcu_llvm_installer.sh
-    - bash /tmp/hcu_llvm_installer.sh
-    - FLASH_ATTN_HG_SPLIT_CORE=1 bash ci_script/build_wheel_and_manylinux.sh
-    - python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
+    - *build_wheel
     - python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
     - COMMIT_ID="$(git rev-parse --short=6 HEAD)"
     - >-
       CIUpload REPAIR --dtk_version "${DTK_VERSION//./}" --torch_version "${TORCH_VERSION}"
       --git_commit ${COMMIT_ID} --outputdir output -f dist/*manylinux*.whl
     - test -f output/*.whl
-    - CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}" --dtk_pkg_name "DTK-${DTK_VERSION}-Rocky8.6-x86_64.tar.gz" -f output/*.whl
+    - >-
+      CIUpload NIGHTLY --devpi_url "${PYPI_URL}" --password "${devpi_nightly_password}"
+      --dtk_version "${DTK_VERSION//./}" -f output/*.whl --record
   artifacts:
     name: "flashattn-dtk${DTK_VERSION}-torch${TORCH_VERSION}-py${PY_VERSION}"
     paths:

@@ -1683,7 +1683,7 @@ def test_unified_attn_2d(
         ),
         pytest.param(
             "prefill-sq17-sk65-bs4", 4, 17, 65, 64, 256, 256, False, (511, 0), False, (1.0, 1.0, 1.0),
-            torch.float16, id="prefill-sq17-sk65-bs4",
+            torch.bfloat16, id="prefill-sq17-sk65-bs4",
         ),
         pytest.param(
             "prefill-sq31-sk127-bs8", 8, 31, 127, 128, 128, 128, True, (-1, -1), True, (1.0, 1.0, 1.0),
@@ -1703,7 +1703,7 @@ def test_unified_attn_2d(
         ),
         pytest.param(
             "prefill-sq257-sk1025-bs2", 2, 257, 1025, 128, 192, 128, False, (-1, -1), True, (1.0, 1.0, 1.0),
-            torch.float16, id="prefill-sq257-sk1025-bs2",
+            torch.bfloat16, id="prefill-sq257-sk1025-bs2",
         ),
         pytest.param(
             "prefill-sq513-sk2049-bs4", 4, 513, 2049, 64, 256, 256, True, (511, 0), False, (1.0, 1.0, 1.0),
@@ -1715,7 +1715,7 @@ def test_unified_attn_2d(
         ),
         pytest.param(
             "decode-sq4-sk8193-bs16", 16, 4, 8193, 64, 192, 128, False, (-1, -1), False, (1.0, 1.0, 1.0),
-            torch.float16, id="decode-sq4-sk8193-bs16",
+            torch.bfloat16, id="decode-sq4-sk8193-bs16",
         ),
         pytest.param(
             "decode-sq7-sk513-bs32", 32, 7, 513, 128, 256, 256, False, (511, 0), True, (1.0, 1.0, 1.0),

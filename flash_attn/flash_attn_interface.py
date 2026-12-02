@@ -1216,6 +1216,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         # The torch.compile custom op path only exposes the reduced varlen_fwd schema
         # from flash_attn2_c_op::varlen_fwd. Keep using it for the supported subset,
         # but fall back to the original pybind path when extra features are requested.
+        if(q.shape[0]==cu_seqlens_q.shape[0]-1):
+            max_seqlen_q=1
+        if(k.shape[0]==cu_seqlens_k.shape[0]-1):
+            max_seqlen_k=1
         if any(x is not None for x in (q_descale, k_descale, v_descale, block_table, s_aux)):
             out, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_forward(
                 q,
@@ -2350,18 +2354,13 @@ def flash_attn_varlen_func(
     if use_kv_contiguous:
         kv_dtype = k.dtype
         if k.dtype == torch.float8_e5m2:
-            if out!=None:
-                kv_dtype = out.dtype
-            elif q.dtype==torch.float8_e5m2:
-                kv_dtype = torch.bfloat16
-            else :
-                kv_dtype = q.dtype
+            kv_dtype = torch.bfloat16
         q=q.to(kv_dtype)
         total_k = 0
         if not torch.cuda.is_current_stream_capturing():
             total_k = seqused_k.sum()
-        if total_k < 256*1024 : #total_k不设置最小值，Qwen2.5 7B 会出现core dump，是崩溃在框架侧，而不是fa中，原因不明
-            total_k = 256*1024 
+        if total_k < 16384 : #total_k不设置最小值，Qwen2.5 7B 会出现core dump，是崩溃在框架侧，而不是fa中，原因不明
+            total_k = 16384 
         kt = torch.zeros([total_k,nheads_kv,head_dim_qk],device = q.device,dtype=kv_dtype)
         vt = (torch.zeros_like(kt) if head_dim_qk == head_dim_v else
               torch.zeros([total_k, nheads_kv, head_dim_v], device=q.device, dtype=kv_dtype))
@@ -3014,7 +3013,7 @@ def fa_sparse_attention_decode_fp8(
     return out, lse
 
 
-def mqa_paged_score_func(
+def _mqa_paged_score_func(
     q: torch.Tensor,
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
@@ -3034,11 +3033,56 @@ def mqa_paged_score_func(
     Positions are contiguous int64; request IDs/lengths are contiguous int32.
     Zero columns return zero counts (the source leaves those uninitialized).
     """
-    logits, visible_blocks = flash_attn_cuda.mqa_paged_score(
+    logits, visible_blocks = flash_attn_cuda._mqa_paged_score(
         q, k_cache, page_table, token_to_req, query_positions,
         sequence_lengths, compress_ratio, num_columns, score_scale,
     )
     return logits, visible_blocks
+
+
+def qsa_paged_select_tokens_func(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    token_topk: int = 2048,
+    compress_ratio: int = 4,
+    *,
+    max_seq_len: Optional[int] = None,
+    out: Optional[torch.Tensor] = None,
+    score_scale: Optional[float] = None,
+    workspace_mib: int = 128,
+) -> torch.Tensor:
+    """Select request-relative token positions for sparse paged attention.
+
+    q is BF16 [rows, index_heads, dim]. k_cache holds compressed BF16 index
+    keys [pages, compressed_page_size, 1, dim]. page_table maps requests to
+    these compressed pages. token_to_req and sequence_lengths are int32;
+    query_positions are zero-based int64 positions in the original sequence.
+
+    The selector scores visible, completed compression groups, takes up to
+    token_topk // compress_ratio groups, and appends the visible unfinished
+    group's tokens. token_topk must be a positive multiple of compress_ratio.
+    Selected block order and membership at equal scores are unspecified.
+    Tokens within each block are emitted in ascending order. The int32 result
+    has shape [rows, token_topk + compress_ratio - 1], with -1 in unused slots.
+    Supply a contiguous out of this shape for
+    writeback. Pass the result directly to either sparse paged attention API.
+
+    max_seq_len is an optional host upper bound on the batch sequence length
+    in original tokens. It must cover all requests, including every replay
+    when used with a graph. Omitting it uses the compressed page table capacity.
+    workspace_mib budgets the FP32 logits per row chunk; a single row can
+    exceed this budget. score_scale is the positive divisor of the summed
+    rectified head scores, defaulting to sqrt(dim).
+    """
+    result = flash_attn_cuda.qsa_paged_select_tokens(
+        q, k_cache, page_table, token_to_req, query_positions, sequence_lengths,
+        token_topk, compress_ratio, max_seq_len, out, score_scale, workspace_mib,
+    )
+    return result if out is None else out
 
 
 def sparse_gqa_paged_attn_func(

@@ -710,6 +710,7 @@ void run_mha_fwd_splitkv_dispatch(Flash_fwd_params &params, hipStream_t stream) 
         (Headdim == 128 and HeaddimV == 128) or
         (Headdim == 192 and HeaddimV == 128) or
         (Headdim == 256 and HeaddimV == 256);
+    // gfx936 E5M2 decode uses the baseline mixed-precision split-KV kernel.
     if (arch_id == 936 && params.is_e5m2) {
         if constexpr (use_gfx936_fp8_bf16) {
             if (params.page_block_size == 64) {

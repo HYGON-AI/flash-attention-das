@@ -38,3 +38,9 @@ csrc/*/*hip.cpp
 csrc/flash_attn/src/*.hip
 csrc/flash_attn/src/*hip.h
 csrc/flash_attn/*hip.cpp
+csrc/flash_attn_cutlass/src/*.hip
+csrc/flash_attn_cutlass/src/*hip.h
+csrc/flash_attn_cutlass/src/*/*.hip
+csrc/flash_attn_cutlass/src/*/*hip.h
+csrc/flash_attn_cutlass/src/*/*/*.hip
+csrc/flash_attn_cutlass/src/*/*/*hip.h

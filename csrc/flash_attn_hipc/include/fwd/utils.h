@@ -172,6 +172,41 @@ __device__ __forceinline__ vec4_uint prepare_for_matrix_load(T* ptr) {
 
 
 template<int K_LOOP_COUNT, int M_WARP_COUNT, int K_WARP_COUNT, int M_MMAC_COUNT, typename ElementAccum>
+__forceinline__ __device__ void attention_initialize_hdim16(
+    vec2_Accum<ElementAccum> scores_max[M_WARP_COUNT],
+    vec2_Accum<ElementAccum> scores_sum[M_WARP_COUNT],
+    vec4_Accum<ElementAccum> acc_o[K_LOOP_COUNT * M_WARP_COUNT * K_WARP_COUNT][2]
+) {
+    static_assert(M_MMAC_COUNT == 2, "hdim16 accumulator uses two M fragments");
+    #pragma unroll
+    for (int i = 0; i < M_WARP_COUNT; ++i) {
+        scores_max[i].f32[0] = -INFINITY;
+        scores_max[i].f32[1] = -INFINITY;
+        scores_sum[i].f32[0] = 0;
+        scores_sum[i].f32[1] = 0;
+    }
+    uint64_t pk_zero = 0;
+    #pragma unroll
+    for (int i = 0; i < K_LOOP_COUNT * M_WARP_COUNT * K_WARP_COUNT; ++i) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < M_MMAC_COUNT; ++min_tile_m) {
+            #if defined(__gfx936__)
+            acc_o[i][min_tile_m].u64[0] = __builtin_hcu_mov_b64(pk_zero);
+            acc_o[i][min_tile_m].u64[1] = __builtin_hcu_mov_b64(pk_zero);
+            #elif defined(__gfx938__) || defined(__gfx946__)
+            asm volatile("v_mov_b64 %0, 0x0" : "=v"(acc_o[i][min_tile_m].u64[0]) :);
+            asm volatile("v_mov_b64 %0, 0x0" : "=v"(acc_o[i][min_tile_m].u64[1]) :);
+            #else
+            acc_o[i][min_tile_m].f32[0] = 0;
+            acc_o[i][min_tile_m].f32[1] = 0;
+            acc_o[i][min_tile_m].f32[2] = 0;
+            acc_o[i][min_tile_m].f32[3] = 0;
+            #endif
+        }
+    }
+}
+
+template<int K_LOOP_COUNT, int M_WARP_COUNT, int K_WARP_COUNT, int M_MMAC_COUNT, typename ElementAccum>
 __forceinline__ __device__ void attention_initialize(
     vec2_Accum<ElementAccum> scores_max[M_WARP_COUNT],
     vec2_Accum<ElementAccum> scores_sum[M_WARP_COUNT],

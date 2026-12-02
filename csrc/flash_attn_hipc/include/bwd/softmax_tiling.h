@@ -493,6 +493,67 @@ inline __device__ void convert_pk_type_dropout_dv(union_vec2_f16x2<ElementType> 
     }
 }
 
+// Dropout state for the hdim16 backward. FA2 callers hand the backward the
+// rng_state written by the forward; others (and the pybind path, which fills
+// both) set rand_seed/rand_offset. Prefer rng_state when present so dQ and
+// dK/dV regenerate the forward mask either way.
+template <typename Params>
+__forceinline__ __device__ unsigned long long bwd_dropout_seed_hdim16(const Params &params) {
+    return params.rng_state != nullptr ? params.rng_state[0] : params.rand_seed;
+}
+
+template <typename Params>
+__forceinline__ __device__ unsigned long long bwd_dropout_offset_hdim16(const Params &params) {
+    return params.rng_state != nullptr ? params.rng_state[1] : params.rand_offset;
+}
+
+// Convert P for the hdim16 dK/dV path. Dropout has already been encoded in
+// the sign bit of s_reg by apply_dropout_bwd_hdim16, so this conversion only
+// clears the sign, zeros dropped elements, and applies the dropout rescale.
+template <int BLOCK_M, int WARP_N, typename ElementType, bool Is_even_MN>
+inline __device__ void convert_pk_type_dropout_dv_hdim16(
+        union_vec2_f16x2<ElementType> p_reg[(BLOCK_M / 32) * (WARP_N / 32)][4],
+        union_vec4_fp32 s_reg[(BLOCK_M / 32) * (WARP_N / 32)][4],
+        const int max_seqlen_q, const int max_seqlen_k,
+        const int row_idx_offset_, const int col_idx_offset_,
+        const int batch_head_idx, unsigned long long seed,
+        unsigned long long offset, uint32_t p_dropout_in_8bits_value,
+        float rp_dropout) {
+    (void)max_seqlen_q;
+    (void)max_seqlen_k;
+    (void)row_idx_offset_;
+    (void)col_idx_offset_;
+    (void)batch_head_idx;
+    (void)seed;
+    (void)offset;
+    (void)p_dropout_in_8bits_value;
+
+    #pragma unroll
+    for (int n_idx = 0; n_idx < (WARP_N / 32); ++n_idx) {
+        #pragma unroll
+        for (int m_idx = 0; m_idx < (BLOCK_M / 32); ++m_idx) {
+            const int reg_idx = n_idx + m_idx * (WARP_N / 32);
+            #pragma unroll
+            for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                #pragma unroll
+                for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                    const int value_idx = min_tile_n * 2 + min_tile_m;
+                    #pragma unroll
+                    for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                        const float encoded_p =
+                            s_reg[reg_idx][value_idx].f32[vec_idx];
+                        const float p = clear_dropout_encoded_sign(encoded_p);
+                        const bool drop = is_dropout_encoded(encoded_p);
+                        p_reg[reg_idx][value_idx]
+                            .f16x2[vec_idx >> 1][vec_idx & 1] =
+                            DownCast<float, ElementType, true>(
+                                drop ? 0.0f : p * rp_dropout);
+                    }
+                }
+            }
+        }
+    }
+}
 
 template<bool zero_init=true, typename Operator, int OpType, typename DataType0, typename DataType1, int WARP_M, int WARP_N>
 __device__ inline void thread_reduce_(const DataType0 tensor[(WARP_M/32)*(WARP_N/32)][4], DataType1 *summary, Operator &op, DataType1 *summary_cur=nullptr) {

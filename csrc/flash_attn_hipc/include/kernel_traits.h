@@ -62,6 +62,39 @@ struct Flash_fwd_kernel_traits : public Base {
 
 };
 
+// Native 16-wide head-dim forward traits. Q is materialized for one row block,
+// V uses two row regions without staged buffering, and K follows V in LDS.
+template<int kBlockM_, int kBlockN_, int STAGES_, int kWaveN_=32, typename Element_=Float16>
+struct Flash_fwd_hdim16_kernel_traits
+    : public Flash_kernel_traits<16, kBlockM_, kBlockN_, 16, 32, kWaveN_, Element_> {
+    using Base = Flash_kernel_traits<16, kBlockM_, kBlockN_, 16, 32, kWaveN_, Element_>;
+    using Element = typename Base::Element;
+    using ElementAccum = typename Base::ElementAccum;
+    using Element_k = Element;
+    using index_t = typename Base::index_t;
+    using SplitkvAccumType = Element;
+
+    static constexpr int kBlockM = kBlockM_;
+    static constexpr int kBlockN = kBlockN_;
+    static constexpr int kBlockK = 16;
+    static constexpr int kBlockK_int8 = 64;
+    static constexpr int kWaveM = 32;
+    static constexpr int kWaveN = kWaveN_;
+    static constexpr int STAGES = STAGES_;
+    static constexpr int kNWarps = kBlockM / kWaveM;
+    static constexpr int kNThreads = kNWarps * 64;
+    static constexpr int kHeadDim = 16;
+    static constexpr int kHeadDimV = 16;
+    static constexpr int kHeadDimQKCompute = kHeadDim;
+    static constexpr int kHeadDimPVCompute = kHeadDimV;
+    static constexpr int TailTile16 = 2;
+    static constexpr int SplitD = 1;
+    static constexpr int kHeadDimVSplit = kHeadDimV;
+    static_assert(kBlockM % kWaveM == 0);
+    static_assert(kBlockN % kWaveN == 0);
+    static_assert(sizeof(Element) == 2);
+};
+
 // gfx936 E5M2-storage/BF16-compute traits. The base contract already separates compute type (Element), output/split
 // type (SplitkvAccumType), and input storage type (Element_k), so the mixed path only specializes those existing
 // parameters and the compact LDS sizes.
@@ -121,6 +154,26 @@ struct Flash_bwd_kernel_traits : public Base {
     static constexpr int v_smem_size = (STAGES*kBlockK * kBlockN) * sizeof(elem_type);
 
     static constexpr int kSmemSize1colblock = max((q_smem_size + k_smem_size), v_smem_size);
+};
+
+// gfx936 head-dim 16 backward traits.  The dedicated backward components use
+// a native 16-wide head-dim tile instead of padding to the 32-wide layout.
+template<int kBlockM_, int kBlockN_, int STAGES_, typename elem_type=Float16>
+struct Flash_bwd_hdim16_kernel_traits
+    : public Flash_bwd_kernel_traits<16, 16, kBlockM_, kBlockN_, 16, 32, 32,
+                                     STAGES_, true, elem_type> {
+    using Base = Flash_bwd_kernel_traits<16, 16, kBlockM_, kBlockN_, 16, 32, 32,
+                                         STAGES_, true, elem_type>;
+    using Element = typename Base::Element;
+    using ElementAccum = typename Base::ElementAccum;
+    using index_t = typename Base::index_t;
+
+    static constexpr int kHeadDimPhysical = 16;
+    static constexpr int kHeadDimVPhysical = 16;
+    static constexpr int kHeadDimCompute = 16;
+    static constexpr int kHeadDimVCompute = 16;
+    static constexpr int kPhysicalColumnsWritten = 16;
+    static_assert(sizeof(Element) == 2);
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

@@ -42,6 +42,40 @@ static inline int runtime_gfx_arch_id(const std::string &gcn_arch_name) {
     return is_runtime_gfx92a(gcn_arch_name) ? 930 : std::stoi(gcn_arch_name.substr(3, 3));
 }
 
+// The gfx936/gfx938 D=16 backward kernels consume the physical 16-wide tensors
+// directly, so the Python layer must not stage them through a 32-wide layout.
+static inline int bwd_headdim_staging_granularity(int head_size, int head_size_value) {
+    return head_size == 16 && head_size_value == 16 && is_hdim16_supported_arch() ? 16 : 32;
+}
+
+static inline at::Tensor stage_bwd_head_dim(
+        const at::Tensor &tensor, int head_size, int granularity) {
+    const int padding = (granularity - head_size % granularity) % granularity;
+    return padding == 0 ? tensor : at::pad(tensor, {0, padding});
+}
+
+static inline at::Tensor unstage_bwd_head_dim(
+        const at::Tensor &tensor, int head_size, int granularity) {
+    return head_size % granularity == 0
+        ? tensor
+        : tensor.narrow(-1, 0, head_size);
+}
+
+// When the physical head dim is rounded up, stage_bwd_head_dim() allocates a
+// padded scratch tensor and the kernel writes there instead of into the
+// caller-provided gradient buffer.  Copy the narrowed result back so the
+// in-place dq/dk/dv contract still holds: the Python autograd path declares
+// mutates_args=("dq", "dk", "dv") and only keeps its own buffers.
+static inline at::Tensor unstage_and_store_bwd_head_dim(
+        const at::Tensor &tensor, int head_size, int granularity,
+        c10::optional<at::Tensor> &out) {
+    at::Tensor unstaged = unstage_bwd_head_dim(tensor, head_size, granularity);
+    if (out.has_value() && head_size % granularity != 0) {
+        out.value().copy_(unstaged);
+    }
+    return unstaged;
+}
+
 
 void set_params_fprop(Flash_fwd_params &params,
                       // sizes
@@ -564,6 +598,9 @@ fwd_base(at::Tensor &q,
     const char* headdim_granularity_env = std::getenv("FA_HEADDIM_GRANULARITY");
     int headdim_granularity = headdim_granularity_env == nullptr ? 64: std::atoi(headdim_granularity_env);
     if (head_size_og % 32 == 0 or head_size_og_value % 32 == 0) { headdim_granularity = 32; }
+    if (head_size_og == 16 && head_size_og_value == 16 && is_hdim16_supported_arch()) {
+        headdim_granularity = 16;
+    }
 
     at::Tensor q_padded, k_padded, v_padded;
     if (head_size_og % headdim_granularity != 0) {
@@ -628,6 +665,7 @@ fwd_base(at::Tensor &q,
     if (return_softmax&&p_dropout>0.0f) {
         // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
+        p.zero_();
     }
     else {
         p = torch::empty({ 0 }, opts);
@@ -696,7 +734,8 @@ fwd_base(at::Tensor &q,
     // In any case we don't expect seqlen_q to be larger than 64 for inference.
     const int num_m_blocks = (seqlen_q + 64 - 1) / 64;
     params.num_splits = 1;
-    if (p_dropout == 0.0f) {  // SplitKV is not implemented for dropout
+    // hdim16 has its own single-kernel launcher and does not implement split-KV.
+    if (p_dropout == 0.0f && head_size_og != 16) {  // SplitKV is not implemented for dropout
         params.num_splits = num_splits_heuristic(batch_size * num_heads * num_m_blocks,/*num_SMs*/ 1 /*dprops->multiProcessorCount*/, num_n_blocks, 128);
         if (params.num_splits > 1) {
             at::Tensor softmax_lse_accum = at::empty({params.num_splits, batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
@@ -1095,8 +1134,7 @@ fwd_attn_mask(at::Tensor &q,
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }  // causal=true is the same as causal=false in this case
     if (is_causal) {
         window_size_right = 0;
-        printf("\x1b[31mCausal mask is not supported for attn mask yet!\033[0m\n");
-        return {};
+        // The kernel applies causal masking against the attn_mask[0] prefix.
     }
 
     // Faster to transpose q from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d) in this case
@@ -1310,12 +1348,14 @@ std::vector<at::Tensor> varlen_fwd(
         TORCH_CHECK(v.dim() == 2, "In varlen forward attention, when layout is 'bhsd', q must be 2-dimension tensor");
     }
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(head_size_og == 32 || head_size_og == 40 || head_size_og == 64 || head_size_og == 72 || head_size_og == 80 ||
+    TORCH_CHECK((head_size_og == 16 && is_hdim16_supported_arch()) ||
+                head_size_og == 32 || head_size_og == 40 || head_size_og == 64 || head_size_og == 72 || head_size_og == 80 ||
                 head_size_og == 96 || head_size_og == 128 || head_size_og == 160 || head_size_og == 192 || head_size_og == 224 ||
-                head_size_og == 256, "FlashAttention forward only supports head dimension 32,40,64,72,80,96,128,160,192,224,256");
-    TORCH_CHECK(head_size_value == 32 || head_size_value == 40 || head_size_value == 64 || head_size_value == 72 || head_size_value == 80 ||
+                head_size_og == 256, "FlashAttention forward only supports head dimension 16 on gfx936/gfx938, and 32,40,64,72,80,96,128,160,192,224,256");
+    TORCH_CHECK((head_size_value == 16 && is_hdim16_supported_arch()) ||
+                head_size_value == 32 || head_size_value == 40 || head_size_value == 64 || head_size_value == 72 || head_size_value == 80 ||
                 head_size_value == 96 || head_size_value == 128 || head_size_value == 160 || head_size_value == 192 || head_size_value == 224 ||
-                head_size_value == 256, "FlashAttention forward only supports head dimension value 32,40,64,72,80,96,128,160,192,224,256");
+                head_size_value == 256, "FlashAttention forward only supports head dimension value 16 on gfx936/gfx938, and 32,40,64,72,80,96,128,160,192,224,256");
     TORCH_CHECK(head_size_og == head_size_value || (head_size_og == 192 && head_size_value==128), "FlashAttention forward only supports head dimension be same, or d192 dv128");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
     TORCH_CHECK(int64_t(query_size[0] * head_size_og) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
@@ -1337,6 +1377,9 @@ std::vector<at::Tensor> varlen_fwd(
     const char* headdim_granularity_env = std::getenv("FA_HEADDIM_GRANULARITY");
     int headdim_granularity = headdim_granularity_env == nullptr ? 64: std::atoi(headdim_granularity_env);
     if (head_size_og % 32 == 0 or head_size_value % 32 == 0) { headdim_granularity = 32; }
+    if (head_size_og == 16 && head_size_value == 16 && is_hdim16_supported_arch()) {
+        headdim_granularity = 16;
+    }
 
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size = round_multiple(head_size_og, 8);
@@ -1390,6 +1433,7 @@ std::vector<at::Tensor> varlen_fwd(
     if (return_softmax&&p_dropout>0.0f) {
         // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
+        p.zero_();
     }
     else {
         p = torch::empty({ 0 }, opts);
@@ -2231,6 +2275,7 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
     const int head_size = sizes[3];
     const int num_heads_k = use_bshd_layout ? k.size(2): k.size(1);
     const int seqlen_k = use_bshd_layout ? k.size(1): k.size(2);
+    const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(head_size_value <= 256, "FlashAttention backward only supports head dimension at most 256");
@@ -2240,8 +2285,8 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
     TORCH_CHECK(int64_t(batch_size * num_heads * seqlen_q * head_size) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
     TORCH_CHECK(int64_t(batch_size * num_heads_k * seqlen_k * head_size) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    const int head_size_rounded = round_multiple(head_size, 32);
-    const int head_size_value_rounded = round_multiple(head_size_value, 32);
+    const int head_size_rounded = round_multiple(head_size, bwd_headdim_granularity);
+    const int head_size_value_rounded = round_multiple(head_size_value, bwd_headdim_granularity);
     const int seqlen_q_rounded = round_multiple(seqlen_q, 128);
     const int seqlen_k_rounded = round_multiple(seqlen_k, 128);
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
@@ -2265,27 +2310,11 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
 
     auto opts = q.options();
     at::Tensor q_padded, k_padded, v_padded, out_padded, dq_padded, dk_padded, dv_padded, dout_padded;
-    if (head_size % 32 != 0) {
-        q_padded = at::pad(q, {0, 32 - head_size % 32});
-        k_padded = at::pad(k, {0, 32 - head_size % 32});
-    } else {
-        q_padded = q;
-        k_padded = k;
-    }
-
-    if (head_size_value % 32 != 0) {
-        v_padded = at::pad(v, {0, 32 - head_size_value % 32});
-        out_padded = at::pad(out, {0, 32 - head_size_value % 32});
-    } else {
-        v_padded = v;
-        out_padded = out;
-    }
-
-    if (dout.size(-1) % 32 != 0) {
-        dout_padded = at::pad(dout, {0, 32 - dout.size(-1) % 32});
-    } else {
-        dout_padded = dout;
-    }
+    q_padded = stage_bwd_head_dim(q, head_size, bwd_headdim_granularity);
+    k_padded = stage_bwd_head_dim(k, head_size, bwd_headdim_granularity);
+    v_padded = stage_bwd_head_dim(v, head_size_value, bwd_headdim_granularity);
+    out_padded = stage_bwd_head_dim(out, head_size_value, bwd_headdim_granularity);
+    dout_padded = stage_bwd_head_dim(dout, dout.size(-1), bwd_headdim_granularity);
 
     if(dq_.has_value()){
         if(layout == 0) {
@@ -2293,11 +2322,7 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
         } else {
             CHECK_SHAPE(dq_.value(), batch_size, seqlen_q, num_heads, head_size);
         }
-        if (head_size % 32 != 0) {
-            dq_padded = at::pad(dq_.value(), {0, 32 - head_size % 32});
-        } else {
-            dq_padded = dq_.value();
-        }
+        dq_padded = stage_bwd_head_dim(dq_.value(), head_size, bwd_headdim_granularity);
     } else {
         if (layout == 0) {
             dq_padded = at::empty({batch_size, num_heads, seqlen_q, head_size_rounded}, opts);
@@ -2312,11 +2337,7 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
         } else {
             CHECK_SHAPE(dk_.value(), batch_size, seqlen_k, num_heads_k, head_size);
         }
-        if (head_size % 32 != 0) {
-            dk_padded = at::pad(dk_.value(), {0, 32 - head_size % 32});
-        } else {
-            dk_padded = dk_.value();
-        }
+        dk_padded = stage_bwd_head_dim(dk_.value(), head_size, bwd_headdim_granularity);
     } else {
         if (layout == 0) {
             dk_padded = at::empty({batch_size, num_heads_k, seqlen_k, head_size_rounded}, opts);
@@ -2331,11 +2352,7 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
         } else {
             CHECK_SHAPE(dv_.value(), batch_size, seqlen_k, num_heads_k, head_size_value);
         }
-        if (head_size_value % 32 != 0) {
-            dv_padded = at::pad(dv_.value(), {0, 32 - head_size_value % 32});
-        } else {
-            dv_padded = dv_.value();
-        }
+        dv_padded = stage_bwd_head_dim(dv_.value(), head_size_value, bwd_headdim_granularity);
     } else {
         if (layout == 0) {
             dv_padded = at::empty({batch_size, num_heads_k, seqlen_k, head_size_value_rounded}, opts);
@@ -2488,18 +2505,9 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
 
     }
     at::Tensor dq, dk, dv;
-    if (head_size % 32 != 0) {
-        dq = dq_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-        dk = dk_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-    } else {
-        dq = dq_padded;
-        dk = dk_padded;
-    }
-    if (head_size_value % 32 != 0) {
-        dv = dv_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size_value)});
-    } else {
-        dv = dv_padded;
-    }
+    dq = unstage_and_store_bwd_head_dim(dq_padded, head_size, bwd_headdim_granularity, dq_);
+    dk = unstage_and_store_bwd_head_dim(dk_padded, head_size, bwd_headdim_granularity, dk_);
+    dv = unstage_and_store_bwd_head_dim(dv_padded, head_size_value, bwd_headdim_granularity, dv_);
 
     // std::cout<<"q.sizes() = "<<q.sizes()<<std::endl;
     // std::cout<<"k.sizes() = "<<k.sizes()<<std::endl;
@@ -2649,6 +2657,7 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
     const int head_size = sizes[2];
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
+    const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
@@ -2659,8 +2668,8 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
     TORCH_CHECK(int64_t(total_q * num_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
     TORCH_CHECK(int64_t(total_k * num_heads_k * head_size) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    const int head_size_rounded = round_multiple(head_size, 32);
-    const int head_size_value_rounded = round_multiple(head_size_value, 32);
+    const int head_size_rounded = round_multiple(head_size, bwd_headdim_granularity);
+    const int head_size_value_rounded = round_multiple(head_size_value, bwd_headdim_granularity);
     const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
@@ -2674,57 +2683,29 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
 
     auto opts = q.options();
     at::Tensor q_padded, k_padded, v_padded, out_padded, dq_padded, dk_padded, dv_padded, dout_padded;
-    if (head_size % 32 != 0) {
-        q_padded = at::pad(q, {0, 32 - head_size % 32});
-        k_padded = at::pad(k, {0, 32 - head_size % 32});
-    } else {
-        q_padded = q;
-        k_padded = k;
-    }
-
-    if (head_size_value % 32 != 0) {
-        v_padded = at::pad(v, {0, 32 - head_size_value % 32});
-        out_padded = at::pad(out, {0, 32 - head_size_value % 32});
-    } else {
-        v_padded = v;
-        out_padded = out;
-    }
-
-    if (dout.size(-1) % 32 != 0) {
-        dout_padded = at::pad(dout, {0, 32 - dout.size(-1) % 32});
-    } else {
-        dout_padded = dout;
-    }
+    q_padded = stage_bwd_head_dim(q, head_size, bwd_headdim_granularity);
+    k_padded = stage_bwd_head_dim(k, head_size, bwd_headdim_granularity);
+    v_padded = stage_bwd_head_dim(v, head_size_value, bwd_headdim_granularity);
+    out_padded = stage_bwd_head_dim(out, head_size_value, bwd_headdim_granularity);
+    dout_padded = stage_bwd_head_dim(dout, dout.size(-1), bwd_headdim_granularity);
 
     if(dq_.has_value()){
         CHECK_SHAPE(dq_.value(), total_q, num_heads, head_size);
-        if (head_size % 32 != 0) {
-            dq_padded = at::pad(dq_.value(), {0, 32 - head_size % 32});
-        } else {
-            dq_padded = dq_.value();
-        }
+        dq_padded = stage_bwd_head_dim(dq_.value(), head_size, bwd_headdim_granularity);
     } else {
         dq_padded = at::empty({total_q, num_heads, head_size_rounded}, opts);
     }
 
     if(dk_.has_value()){
         CHECK_SHAPE(dk_.value(), total_k, num_heads_k, head_size);
-        if (head_size % 32 != 0) {
-            dk_padded = at::pad(dk_.value(), {0, 32 - head_size % 32});
-        } else {
-            dk_padded = dk_.value();
-        }
+        dk_padded = stage_bwd_head_dim(dk_.value(), head_size, bwd_headdim_granularity);
     } else {
         dk_padded = at::empty({total_k, num_heads_k, head_size_rounded}, opts);
     }
 
     if(dv_.has_value()){
         CHECK_SHAPE(dv_.value(), total_k, num_heads_k, head_size_value);
-        if (head_size_value % 32 != 0) {
-            dv_padded = at::pad(dv_.value(), {0, 32 - head_size_value % 32});
-        } else {
-            dv_padded = dv_.value();
-        }
+        dv_padded = stage_bwd_head_dim(dv_.value(), head_size_value, bwd_headdim_granularity);
     } else {
         dv_padded = at::empty({total_k, num_heads_k, head_size_value_rounded}, opts);
     }
@@ -2840,18 +2821,9 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
         at::sum_out(dv_padded, at::reshape(dv_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size_value_rounded}), {2});
     }
     at::Tensor dq, dk, dv;
-    if (head_size % 32 != 0) {
-        dq = dq_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-        dk = dk_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-    } else {
-        dq = dq_padded;
-        dk = dk_padded;
-    }
-    if (head_size_value % 32 != 0) {
-        dv = dv_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size_value)});
-    } else {
-        dv = dv_padded;
-    }
+    dq = unstage_and_store_bwd_head_dim(dq_padded, head_size, bwd_headdim_granularity, dq_);
+    dk = unstage_and_store_bwd_head_dim(dk_padded, head_size, bwd_headdim_granularity, dk_);
+    dv = unstage_and_store_bwd_head_dim(dv_padded, head_size_value, bwd_headdim_granularity, dv_);
 
     // std::cout<<"q.sizes() = "<<q.sizes()<<std::endl;
     // std::cout<<"k.sizes() = "<<k.sizes()<<std::endl;
@@ -2955,6 +2927,7 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     const int total_k_heads = k.size(0);
     const int total_k = cu_seqlens_k[-1].item<int>();
     const int num_heads_k = total_k_heads / total_k;
+    const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
@@ -2965,8 +2938,8 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     TORCH_CHECK(int64_t(total_q_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
     TORCH_CHECK(int64_t(total_k_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
-    const int head_size_rounded = round_multiple(head_size, 32);
-    const int head_size_value_rounded = round_multiple(head_size_value, 32);
+    const int head_size_rounded = round_multiple(head_size, bwd_headdim_granularity);
+    const int head_size_value_rounded = round_multiple(head_size_value, bwd_headdim_granularity);
     const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
@@ -2980,57 +2953,29 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
 
     auto opts = q.options();
     at::Tensor q_padded, k_padded, v_padded, out_padded, dq_padded, dk_padded, dv_padded, dout_padded;
-    if (head_size % 32 != 0) {
-        q_padded = at::pad(q, {0, 32 - head_size % 32});
-        k_padded = at::pad(k, {0, 32 - head_size % 32});
-    } else {
-        q_padded = q;
-        k_padded = k;
-    }
-
-    if (head_size_value % 32 != 0) {
-        v_padded = at::pad(v, {0, 32 - head_size_value % 32});
-        out_padded = at::pad(out, {0, 32 - head_size_value % 32});
-    } else {
-        v_padded = v;
-        out_padded = out;
-    }
-
-    if (dout.size(-1) % 32 != 0) {
-        dout_padded = at::pad(dout, {0, 32 - dout.size(-1) % 32});
-    } else {
-        dout_padded = dout;
-    }
+    q_padded = stage_bwd_head_dim(q, head_size, bwd_headdim_granularity);
+    k_padded = stage_bwd_head_dim(k, head_size, bwd_headdim_granularity);
+    v_padded = stage_bwd_head_dim(v, head_size_value, bwd_headdim_granularity);
+    out_padded = stage_bwd_head_dim(out, head_size_value, bwd_headdim_granularity);
+    dout_padded = stage_bwd_head_dim(dout, dout.size(-1), bwd_headdim_granularity);
 
     if(dq_.has_value()){
         CHECK_SHAPE(dq_.value(), total_q_heads, head_size);
-        if (head_size % 32 != 0) {
-            dq_padded = at::pad(dq_.value(), {0, 32 - head_size % 32});
-        } else {
-            dq_padded = dq_.value();
-        }
+        dq_padded = stage_bwd_head_dim(dq_.value(), head_size, bwd_headdim_granularity);
     } else {
         dq_padded = at::empty({total_q_heads, head_size_rounded}, opts);
     }
 
     if(dk_.has_value()){
         CHECK_SHAPE(dk_.value(), total_k_heads, head_size);
-        if (head_size % 32 != 0) {
-            dk_padded = at::pad(dk_.value(), {0, 32 - head_size % 32});
-        } else {
-            dk_padded = dk_.value();
-        }
+        dk_padded = stage_bwd_head_dim(dk_.value(), head_size, bwd_headdim_granularity);
     } else {
         dk_padded = at::empty({total_k_heads, head_size_rounded}, opts);
     }
 
     if(dv_.has_value()){
         CHECK_SHAPE(dv_.value(), total_k_heads, head_size_value);
-        if (head_size_value % 32 != 0) {
-            dv_padded = at::pad(dv_.value(), {0, 32 - head_size_value % 32});
-        } else {
-            dv_padded = dv_.value();
-        }
+        dv_padded = stage_bwd_head_dim(dv_.value(), head_size_value, bwd_headdim_granularity);
     } else {
         dv_padded = at::empty({total_k_heads, head_size_value_rounded}, opts);
     }
@@ -3150,18 +3095,9 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
         }
     }
     at::Tensor dq, dk, dv;
-    if (head_size % 32 != 0) {
-        dq = dq_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-        dk = dk_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size)});
-    } else {
-        dq = dq_padded;
-        dk = dk_padded;
-    }
-    if (head_size_value % 32 != 0) {
-        dv = dv_padded.index({"...", at::indexing::Slice(at::indexing::None, head_size_value)});
-    } else {
-        dv = dv_padded;
-    }
+    dq = unstage_and_store_bwd_head_dim(dq_padded, head_size, bwd_headdim_granularity, dq_);
+    dk = unstage_and_store_bwd_head_dim(dk_padded, head_size, bwd_headdim_granularity, dk_);
+    dv = unstage_and_store_bwd_head_dim(dv_padded, head_size_value, bwd_headdim_granularity, dv_);
 
     // std::cout<<"q.sizes() = "<<q.sizes()<<std::endl;
     // std::cout<<"k.sizes() = "<<k.sizes()<<std::endl;
@@ -4480,5 +4416,25 @@ void flash_hg_run_mha_bwd(Flash_bwd_params& params, hipStream_t stream, const bo
 
 void flash_hg_run_mha_fwd_kvcache(Flash_fwd_params& params, hipStream_t stream, bool force_split_kernel) {
     run_mha_fwd_kvcache(params, stream, force_split_kernel);
+}
+
+void flash_hg_run_mha_fwd_attnmask(Flash_fwd_params_attnmask& params, hipStream_t stream) {
+    run_mha_fwd_attnmask(params, stream);
+}
+
+void flash_hg_run_mha_fwd_attnmask_bias(Flash_fwd_params_attnmask& params, hipStream_t stream) {
+    run_mha_fwd_attnmask_bias(params, stream);
+}
+
+void flash_hg_run_mha_fwd_attnmask_bias_144(Flash_fwd_params_attnmask& params, hipStream_t stream) {
+    run_mha_fwd_attnmask_bias_144(params, stream);
+}
+
+void flash_hg_run_mha_fwd_attnmask_additive(Flash_fwd_params_attnmask& params, hipStream_t stream) {
+    run_mha_fwd_attnmask_additive(params, stream);
+}
+
+void flash_hg_run_mha_fwd_attnmask_additive_144(Flash_fwd_params_attnmask& params, hipStream_t stream) {
+    run_mha_fwd_attnmask_additive_144(params, stream);
 }
 #endif  // BUILD_C_INTERFACE

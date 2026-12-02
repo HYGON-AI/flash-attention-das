@@ -74,6 +74,12 @@ find_package(Python3 COMPONENTS Interpreter Development)
 # 是否只编译 C 接口, 简化编译流程
 # 常用在 migraphx 中, 编译命令: ../build.sh 1 "-DHEADDIM_128_ONLY=ON -DBUILD_C_INTERFACE=ON -DBUILD_ASM=OFF"
 option(BUILD_C_INTERFACE "whether compile c interface only" OFF)
+option(BUILD_FA_HDIM16_C_INTERFACE_ONLY
+       "build only gfx936/gfx938 hdim16 FWD/BWD for the Torch-free C interface" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_C_INTERFACE ON)
+endif()
+MESSAGE(STATUS "BUILD_FA_HDIM16_C_INTERFACE_ONLY: ${BUILD_FA_HDIM16_C_INTERFACE_ONLY}")
 
 # 检查是否找到了 Python
 if (Python3_FOUND)
@@ -130,9 +136,16 @@ if (BUILD_C_INTERFACE)
 else()
     set(BUILD_FA_OPTIONS ${BUILD_FA_OPTIONS} -g)
 endif()
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_FA_OPTIONS ${BUILD_FA_OPTIONS} -DFLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
+endif()
 
 # 是否只编译 headdim 128 的 case
 option(HEADDIM_128_ONLY "whether compile cases of headdim 128 only" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(HEADDIM_128_ONLY OFF)
+    set(HEADDIM_192_128_ONLY OFF)
+endif()
 MESSAGE(STATUS "HEADDIM_128_ONLY: ${HEADDIM_128_ONLY}")
 
 # 是否只编译 FlashAttention fwd/bwd 的 fp16/bf16 target, 用于 merge gate 快速迭代
@@ -152,9 +165,16 @@ endif()
 
 # 是否编译前向的 case
 option(BUILD_FA_FWD "whether compile fwd cases" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_FA_FWD ON)
+endif()
 MESSAGE(STATUS "BUILD_FA_FWD: ${BUILD_FA_FWD}")
 if (BUILD_FA_FWD)
-    if (HEADDIM_128_ONLY)
+    if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+        set(TARGET_CUDA_SOURCES
+            "${PROJECT_CU_DIR}/flash_fwd_hdim16_bf16.cpp"
+            "${PROJECT_CU_DIR}/flash_fwd_hdim16_fp16.cpp")
+    elseif (HEADDIM_128_ONLY)
         file(GLOB TARGET_CUDA_SOURCES ${PROJECT_CU_DIR}/*fwd_hdim128_*.cpp )
     elseif (HEADDIM_192_128_ONLY)
         file(GLOB TARGET_CUDA_SOURCES ${PROJECT_CU_DIR}/*fwd_hdimqk192_hdimv128_*.cpp)
@@ -167,9 +187,16 @@ endif()
 
 # 是否编译反向的 case
 option(BUILD_FA_BWD "whether compile bwd cases" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_FA_BWD ON)
+endif()
 MESSAGE(STATUS "BUILD_FA_BWD: ${BUILD_FA_BWD}")
 if (BUILD_FA_BWD)
-    if (HEADDIM_128_ONLY)
+    if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+        set(TARGET_CUDA_SOURCES
+            "${PROJECT_CU_DIR}/flash_bwd_hdim16_bf16.cpp"
+            "${PROJECT_CU_DIR}/flash_bwd_hdim16_fp16.cpp")
+    elseif (HEADDIM_128_ONLY)
         file(GLOB TARGET_CUDA_SOURCES ${PROJECT_CU_DIR}/*bwd_hdim128_*.cpp)
     elseif (HEADDIM_192_128_ONLY)
         file(GLOB TARGET_CUDA_SOURCES ${PROJECT_CU_DIR}/*bwd_hdimqk192_hdimv128_*.cpp)
@@ -182,6 +209,9 @@ endif()
 
 # 是否编译 KV Cache 的 case
 option(BUILD_FA_KVCACHE "whether compile bwd cases of kvcache" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_FA_KVCACHE OFF)
+endif()
 MESSAGE(STATUS "BUILD_FA_KVCACHE: ${BUILD_FA_KVCACHE}")
 if (BUILD_FA_KVCACHE)
     set(BUILD_FA_OPTIONS ${BUILD_FA_OPTIONS} -DBUILD_FA_KVCACHE)
@@ -197,11 +227,23 @@ endif()
 
 # 是否编译 FA 前向 的 permute
 option(BUILD_FA_PERMUTE "whether compile permute cases of fa fwd varlen" OFF)
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    set(BUILD_FA_PERMUTE OFF)
+endif()
 MESSAGE(STATUS "BUILD_FA_PERMUTE: ${BUILD_FA_PERMUTE}")
 if (BUILD_FA_PERMUTE)
     set(BUILD_FA_OPTIONS ${BUILD_FA_OPTIONS} -DBUILD_FA_PERMUTE)
     file(GLOB TARGET_CUDA_SOURCES ${PROJECT_CU_DIR}/*fwd_permute*.cpp)
     set(CUDA_SOURCES ${CUDA_SOURCES} ${TARGET_CUDA_SOURCES})
+endif()
+
+if (BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    list(LENGTH CUDA_SOURCES HDIM16_ONLY_SOURCE_COUNT)
+    if (NOT HDIM16_ONLY_SOURCE_COUNT EQUAL 4)
+        message(FATAL_ERROR
+            "hdim16-only build must contain exactly 4 kernel targets, "
+            "but selected ${HDIM16_ONLY_SOURCE_COUNT}: ${CUDA_SOURCES}")
+    endif()
 endif()
 
 # 是否做 kernel 的单独机时, 观察框架 API 的影响
@@ -264,14 +306,17 @@ function(filter_merge_gate_fa_sources OUT_VAR)
     set(${OUT_VAR} ${FILTERED_SOURCES} PARENT_SCOPE)
 endfunction()
 
-if (BUILD_FA_F16_BF16_ONLY OR NOT "${FA_BUILD_HEAD_DIMS}" STREQUAL "")
+if ((BUILD_FA_F16_BF16_ONLY OR NOT "${FA_BUILD_HEAD_DIMS}" STREQUAL "")
+        AND NOT BUILD_FA_HDIM16_C_INTERFACE_ONLY)
     list(LENGTH CUDA_SOURCES CUDA_SOURCES_BEFORE_FILTER)
     filter_merge_gate_fa_sources(CUDA_SOURCES ${CUDA_SOURCES})
     list(LENGTH CUDA_SOURCES CUDA_SOURCES_AFTER_FILTER)
     message(STATUS "CUDA_SOURCES filtered for merge gate: ${CUDA_SOURCES_BEFORE_FILTER} -> ${CUDA_SOURCES_AFTER_FILTER}")
 endif()
 
-if (BUILD_FA_F16_BF16_ONLY AND EXISTS "${PROJECT_CU_DIR}/flash_fp8_fwd_hdim128_fp16.cpp")
+if (BUILD_FA_F16_BF16_ONLY
+        AND NOT BUILD_FA_HDIM16_C_INTERFACE_ONLY
+        AND EXISTS "${PROJECT_CU_DIR}/flash_fp8_fwd_hdim128_fp16.cpp")
     set(MERGE_GATE_LINK_STUBS "${CMAKE_CURRENT_BINARY_DIR}/merge_gate_link_stubs.cpp")
     file(WRITE "${MERGE_GATE_LINK_STUBS}" [=[
 #include "numeric_types.h"
@@ -303,8 +348,50 @@ template<>
 void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 128, 128>(Flash_fwd_params &, hipStream_t) {
     throw_merge_gate_disabled_fp8();
 }
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<Float16, 192, 128>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 192, 128>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<Float16, 192, 192>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 192, 192>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<Float16, 256, 256>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
+template<>
+void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 256, 256>(Flash_fwd_params &, hipStream_t) {
+    throw_merge_gate_disabled_fp8();
+}
+
 ]=])
     list(APPEND CUDA_SOURCES "${MERGE_GATE_LINK_STUBS}")
+endif()
+
+# Keep all attnmask head dims for C dispatch, except in hdim16-only builds.
+if (BUILD_FA_FWD AND NOT BUILD_FA_HDIM16_C_INTERFACE_ONLY)
+    list(APPEND CUDA_SOURCES
+        "${PROJECT_CU_DIR}/flash_fwd_hdim32_attnmask_fp16.cpp"
+        "${PROJECT_CU_DIR}/flash_fwd_hdim32_attnmask_bf16.cpp"
+        "${PROJECT_CU_DIR}/flash_fwd_hdim64_attnmask_fp16.cpp"
+        "${PROJECT_CU_DIR}/flash_fwd_hdim64_attnmask_bf16.cpp"
+        "${PROJECT_CU_DIR}/flash_fwd_hdim128_attnmask_fp16.cpp"
+        "${PROJECT_CU_DIR}/flash_fwd_hdim128_attnmask_bf16.cpp")
+    list(REMOVE_DUPLICATES CUDA_SOURCES)
 endif()
 
 message(STATUS "BUILD_FA_OPTIONS: ${BUILD_FA_OPTIONS}")
@@ -312,6 +399,11 @@ message(STATUS "CUDA_SOURCES: ${CUDA_SOURCES}")
 
 # 添加CMAKE_CURRENT_SOURCE_DIR目录下的.cpp文件
 file(GLOB CPP_SOURCES *.cpp)
+# 这个 CMake target 构建的是 core/统一库，run_mha_fwd/bwd/kvcache 由
+# flash_api.cpp 通过 flash_c_api.h 导出；flash_core_bridge.cpp 属于
+# split adapter，由 setup.py 的 adapter 构建单独编译。二者同时 glob 会
+# 重复定义 run_mha_fwd*，因此这里始终排除 adapter 桥接文件。
+list(REMOVE_ITEM CPP_SOURCES "${CMAKE_CURRENT_LIST_DIR}/flash_core_bridge.cpp")
 
 # 设置输出目录为CMAKE_CURRENT_BINARY_DIR
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
@@ -351,6 +443,7 @@ set(ASM_COMPILE_FLAGS -fno-strict-return --cuda-device-only -fomit-frame-pointer
 set(BIND_COMPILE_FLAGS -D__HIP_PLATFORM_AMD__=1 -DUSE_ROCM=1 -DCUDA_HAS_FP16=1 -DTORCH_API_INCLUDE_EXTENSION_H '-DPYBIND11_COMPILER_TYPE="_gcc"' '-DPYBIND11_STDLIB="_libstdcpp"' '-DPYBIND11_BUILD_ABI="_cxxabi1016"' -D_GLIBCXX_USE_CXX11_ABI=1)
 set(BIND_COMPILE_FLAGS ${BIND_COMPILE_FLAGS} -I${THIRD_PARTY_INC} -I${PYTORCH_INC} -I${PYTHON_INC})
 
+# Track transitive headers to avoid stale kernel objects.
 # 编译kernel文件
 foreach(CU_FILE ${CUDA_SOURCES})
     get_filename_component(CU_FILE_WE ${CU_FILE} NAME_WE)
@@ -359,7 +452,8 @@ foreach(CU_FILE ${CUDA_SOURCES})
         set(CU_ASM "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CU_FILE_WE}.asm")
         add_custom_command(
             OUTPUT ${CU_OBJECT}
-            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS}
+            DEPFILE "${CU_OBJECT}.d"
+            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS} -MMD -MF "${CU_OBJECT}.d" -MT "${CU_OBJECT}"
             DEPENDS ${CU_FILE}
             COMMAND ${CMAKE_CXX_COMPILER} -DBUILD_ASM=ON ${ASM_COMPILE_FLAGS} -S ${CU_FILE}  -o ${CU_ASM} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS}
             DEPENDS ${CU_FILE}
@@ -368,7 +462,8 @@ foreach(CU_FILE ${CUDA_SOURCES})
     else()
         add_custom_command(
             OUTPUT ${CU_OBJECT}
-            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS}
+            DEPFILE "${CU_OBJECT}.d"
+            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS} -MMD -MF "${CU_OBJECT}.d" -MT "${CU_OBJECT}"
             DEPENDS ${CU_FILE}
             COMMENT "Building ${CU_OBJECT} from ${CU_FILE}"
         )
@@ -382,7 +477,8 @@ foreach(CPP_FILE ${CPP_SOURCES})
     set(CPP_OBJECT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CPP_FILE_WE}.o")
     add_custom_command(
         OUTPUT ${CPP_OBJECT}
-        COMMAND ${CC_WARPPER} ${HIP_COMPILE_FLAGS} ${BIND_COMPILE_FLAGS} -c ${CPP_FILE} -o ${CPP_OBJECT}
+        DEPFILE "${CPP_OBJECT}.d"
+        COMMAND ${CC_WARPPER} ${HIP_COMPILE_FLAGS} ${BIND_COMPILE_FLAGS} -c ${CPP_FILE} -o ${CPP_OBJECT} -MMD -MF "${CPP_OBJECT}.d" -MT "${CPP_OBJECT}"
         DEPENDS ${CPP_FILE}
         COMMENT "Building ${CPP_OBJECT} from ${CPP_FILE}"
     )

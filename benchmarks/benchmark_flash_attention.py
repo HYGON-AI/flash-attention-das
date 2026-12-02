@@ -74,17 +74,17 @@ def time_fwd(func, *args, **kwargs):
     # print(time_f)
     return time_f[1].mean
 
-repeats = 30
+repeats = 10
 device = 'cuda'
-dtype = torch.float16
+dtype = torch.bfloat16
 
-bs_seqlen_vals = [(32, 512), (16, 1024), (8, 2048), (4, 4096), (2, 8192), (1, 16384)]
-causal_vals = [False, True]
+bs_seqlen_vals = [(4, 4096), (2, 8192), (1, 16384), (1, 32768)]
+causal_vals = [False]
 if len(sys.argv) > 1 and sys.argv[1] == 'prof':
     repeats = 1
     bs_seqlen_vals = [bs_seqlen_vals[-2]]
     causal_vals = [causal_vals[-1]]
-headdim_vals = [128]
+headdim_vals = [128,256]
 # headdim_vals = [32, 64, 96]
 # dim = 2048
 # dim = 128 * 17

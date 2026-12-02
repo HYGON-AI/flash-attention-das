@@ -19,17 +19,18 @@ __forceinline__ __device__ float fwd_attention_sink_load(
     }
 }
 
-template<int WARP_M, int kBlockK, int kHeadDimV, typename ElementAccum>
+template<int WARP_M, int kBlockK, int kHeadDimV, typename ElementAccum,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
 __forceinline__ __device__ void fwd_apply_attention_sink(
-    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * (WARP_M / 32) * (kBlockK / 32)][4],
-    vec2_Accum<ElementAccum> scores_max[WARP_M / 32],
-    vec2_Accum<ElementAccum> scores_sum[WARP_M / 32],
+    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * Mtile * (kBlockK / 32)][4],
+    vec2_Accum<ElementAccum> scores_max[Mtile],
+    vec2_Accum<ElementAccum> scores_sum[Mtile],
     const ElementAccum scale_softmax,
     const float sink_value) {
     #pragma unroll
-    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+    for (int mi = 0; mi < Mtile; ++mi) {
         #pragma unroll
-        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+        for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
             const ElementAccum old_scaled_max = scores_max[mi].f32[min_tile_m] * scale_softmax;
             const ElementAccum new_scaled_max = max(old_scaled_max, ElementAccum(sink_value));
             const ElementAccum old_rescale = __expf(old_scaled_max - new_scaled_max);
@@ -44,7 +45,7 @@ __forceinline__ __device__ void fwd_apply_attention_sink(
                     const int mmac_id = min_tile_n * 2 + min_tile_m;
                     #pragma unroll
                     for (int pv_n_loop = 0; pv_n_loop < (kHeadDimV / kBlockK); ++pv_n_loop) {
-                        const int pv_tile_id = pv_n_loop * (WARP_M / 32) * (kBlockK / 32) + ni * (WARP_M / 32) + mi;
+                        const int pv_tile_id = pv_n_loop * Mtile * (kBlockK / 32) + ni * Mtile + mi;
                         #if defined(__gfx936__) || defined(__gfx938__)
                             #pragma unroll
                             for (int vec_id = 0; vec_id < 2; ++vec_id) {
@@ -64,19 +65,20 @@ __forceinline__ __device__ void fwd_apply_attention_sink(
     }
 }
 
-template<int WARP_M, int kBlockK, int kHeadDimV, bool Is_dropout, typename ElementAccum>
+template<int WARP_M, int kBlockK, int kHeadDimV, bool Is_dropout, typename ElementAccum,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
 __forceinline__ __device__ void fwd_epilugue_rescale_acco(
-    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * (WARP_M / 32) * (kBlockK / 32)][4],
-    vec2_Accum<ElementAccum> lse[WARP_M / 32],
-    vec2_Accum<ElementAccum> scores_max[WARP_M / 32],
-    vec2_Accum<ElementAccum> scores_sum[WARP_M / 32],
+    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * Mtile * (kBlockK / 32)][4],
+    vec2_Accum<ElementAccum> lse[Mtile],
+    vec2_Accum<ElementAccum> scores_max[Mtile],
+    vec2_Accum<ElementAccum> scores_sum[Mtile],
     const ElementAccum scale_softmax,
     const ElementAccum rp_dropout) {
     // Epilogue
     #pragma unroll
-    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+    for (int mi = 0; mi < Mtile; ++mi) {
         #pragma unroll
-        for(int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+        for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
             ElementAccum sum = scores_sum[mi].f32[min_tile_m];
             ElementAccum inv_sum = (sum == 0.f || sum != sum) ? 1.f : 1.f / sum;
             lse[mi].f32[min_tile_m] = (sum == 0.f || sum != sum) ? INFINITY : scores_max[mi].f32[min_tile_m] * scale_softmax + __logf(sum);
@@ -89,7 +91,7 @@ __forceinline__ __device__ void fwd_epilugue_rescale_acco(
                     const int mmac_id = min_tile_n * 2 + min_tile_m;
                     #pragma unroll
                     for(int pv_n_loop = 0; pv_n_loop < (kHeadDimV / kBlockK); ++pv_n_loop) {
-                        const int pv_tile_id = pv_n_loop * (WARP_M / 32) * (kBlockK / 32) + ni * (WARP_M / 32) + mi;
+                        const int pv_tile_id = pv_n_loop * Mtile * (kBlockK / 32) + ni * Mtile + mi;
                         #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
                             for(int vec_id = 0; vec_id < 2; ++vec_id) {
                                 acc_o[pv_tile_id][mmac_id].u64[vec_id] = __builtin_hcu_pk_mul_f32(
@@ -109,11 +111,82 @@ __forceinline__ __device__ void fwd_epilugue_rescale_acco(
     }
 }
 
+template<int WARP_M, int kHeadDimV, typename ElementAccum>
+__forceinline__ __device__ void fwd_apply_attention_sink_hdim16(
+    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / 16) * (WARP_M / 32)][2],
+    vec2_Accum<ElementAccum> scores_max[WARP_M / 32],
+    vec2_Accum<ElementAccum> scores_sum[WARP_M / 32],
+    const ElementAccum scale_softmax,
+    const float sink_value) {
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const ElementAccum old_scaled_max = scores_max[mi].f32[min_tile_m] * scale_softmax;
+            const ElementAccum new_scaled_max = max(old_scaled_max, ElementAccum(sink_value));
+            const ElementAccum old_rescale = __expf(old_scaled_max - new_scaled_max);
+            scores_sum[mi].f32[min_tile_m] = scores_sum[mi].f32[min_tile_m] * old_rescale + __expf(ElementAccum(sink_value) - new_scaled_max);
+            scores_max[mi].f32[min_tile_m] = new_scaled_max / scale_softmax;
 
+            const __float2 old_rescale_pair = {old_rescale, old_rescale};
+            #pragma unroll
+            for (int pv_n_loop = 0; pv_n_loop < (kHeadDimV / 16); ++pv_n_loop) {
+                const int pv_tile_id = pv_n_loop * (WARP_M / 32) + mi;
+                #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+                acc_o[pv_tile_id][min_tile_m].u64[0] = __builtin_hcu_pk_mul_f32(acc_o[pv_tile_id][min_tile_m].u64[0], old_rescale_pair);
+                acc_o[pv_tile_id][min_tile_m].u64[1] = __builtin_hcu_pk_mul_f32(acc_o[pv_tile_id][min_tile_m].u64[1], old_rescale_pair);
+                #else
+                #pragma unroll
+                for (int vec_id = 0; vec_id < 4; ++vec_id) {
+                    acc_o[pv_tile_id][min_tile_m].f32[vec_id] *= old_rescale;
+                }
+                #endif
+            }
+        }
+    }
+}
 
-template<int WARP_M, bool Is_even_MN, bool SplitD, bool Is_Interleaved, typename ElementAccum>
-__forceinline__ __device__ void fwd_epilogue_store_lse(
+template<int WARP_M, int kHeadDimV, bool Is_dropout, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilugue_rescale_acco_hdim16(
+    vec4_Accum<ElementAccum> acc_o[(kHeadDimV / 16) * (WARP_M / 32)][2],
     vec2_Accum<ElementAccum> lse[WARP_M / 32],
+    vec2_Accum<ElementAccum> scores_max[WARP_M / 32],
+    vec2_Accum<ElementAccum> scores_sum[WARP_M / 32],
+    const ElementAccum scale_softmax,
+    const ElementAccum rp_dropout) {
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const ElementAccum sum = scores_sum[mi].f32[min_tile_m];
+            const ElementAccum inv_sum = (sum == 0.f || sum != sum) ? 1.f : 1.f / sum;
+            lse[mi].f32[min_tile_m] = (sum == 0.f || sum != sum) ? INFINITY : scores_max[mi].f32[min_tile_m] * scale_softmax + __logf(sum);
+            const ElementAccum scale = Is_dropout ? inv_sum * rp_dropout : inv_sum;
+            const __float2 scale_pair = {scale, scale};
+
+            #pragma unroll
+            for (int pv_n_loop = 0; pv_n_loop < (kHeadDimV / 16); ++pv_n_loop) {
+                const int pv_tile_id = pv_n_loop * (WARP_M / 32) + mi;
+                #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx946__) || defined(__gfx92a__)
+                acc_o[pv_tile_id][min_tile_m].u64[0] = __builtin_hcu_pk_mul_f32(acc_o[pv_tile_id][min_tile_m].u64[0], scale_pair);
+                acc_o[pv_tile_id][min_tile_m].u64[1] = __builtin_hcu_pk_mul_f32(acc_o[pv_tile_id][min_tile_m].u64[1], scale_pair);
+                #else
+                #pragma unroll
+                for (int vec_id = 0; vec_id < 4; ++vec_id) {
+                    acc_o[pv_tile_id][min_tile_m].f32[vec_id] *= scale;
+                }
+                #endif
+            }
+        }
+    }
+}
+
+
+
+template<int WARP_M, bool Is_even_MN, bool SplitD, bool Is_Interleaved, typename ElementAccum,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+__forceinline__ __device__ void fwd_epilogue_store_lse(
+    vec2_Accum<ElementAccum> lse[Mtile],
     void *softmax_lse_ptr,
     int row_offset_lse,
     int warp_id,
@@ -129,9 +202,9 @@ __forceinline__ __device__ void fwd_epilogue_store_lse(
     const bool write_lse = SplitD > 1 ? (lane_id >> 4) == 0 and headdim_split_id == 0: (lane_id >> 4) == 0;
     if (write_lse) {
         #pragma unroll
-        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        for (int mi = 0; mi < Mtile; ++mi) {
             #pragma unroll
-            for(int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
                 const int row = Is_Interleaved
                     ? warp_id * WARP_M + mi * 32 + (lane_id & 15) + min_tile_m * 16
                     : warp_id * WARP_M + mi * 32 + (lane_id & 15) * 2 + min_tile_m;
@@ -369,6 +442,201 @@ __forceinline__ __device__ void fwd_epilogue_store_output(
 
 }
 
+// gfx936 matrix-load V path with an LDS epilogue repack.
+template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M, bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle, typename Element, typename ElementAccum,
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+__forceinline__ __device__ void fwd_epilogue_store_output_gfx936_mshape_lds(
+        Element *o_ptr,
+        vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * Mtile * (kBlockK / 32)][4],
+        int m_block,
+        int warp_id,
+        int lane_id,
+        int seqlen_o_stride,
+        int seqlen_q_limit,
+        Element *scratch_lds) {
+
+    static_assert(Is_Interleaved, "gfx936 fast output store requires interleaved MMAC");
+
+    const int pv_lane_seq_idx      = lane_id & 15;
+    const int pv_lane_head_pair    = lane_id >> 4;
+    const auto o_resource = prepare_for_buffer_load<kHeadDimV, Element, TcpSwizzle>(o_ptr);
+
+    // Each wave owns two 16x32 half tiles (1KB each) for double buffering.
+    constexpr int kTileElements = 16 * 32;
+    Element* wave_scratch = scratch_lds + warp_id * (2 * kTileElements);
+
+    #pragma unroll
+    for (int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
+        #pragma unroll
+        for (int warp_m_idx = 0; warp_m_idx < Mtile; ++warp_m_idx) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
+                const int tile_id = k_loop * (WARP_M / 16) + min_tile_m;
+                const int buf = tile_id & 1;
+                Element* tile_lds = wave_scratch + buf * kTileElements;
+                const int row_in_half = pv_lane_seq_idx;
+                const int pv_tile_id = k_loop * Mtile * (kBlockK / 32) + warp_m_idx * (kBlockK / 32);
+
+                // LDS dword = row * 16 + hp * 4 + ei; each lane writes four contiguous dwords.
+                union_vec4_f16x2<Element> v_data;
+                #pragma unroll
+                for (int ei = 0; ei < 4; ++ei) {
+                    v_data.f16x2[ei] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[ei],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[ei]);
+                }
+                const int write_dword = row_in_half * 16 + pv_lane_head_pair * 4;
+                {
+                    vec4_uint vbits = *reinterpret_cast<vec4_uint*>(&v_data);
+                    inlineasm_ds_write_b128(
+                        (int)(reinterpret_cast<size_t>(tile_lds + write_dword * 2)), vbits);
+                }
+
+                flash::wait_lds_data_arrived<false>(0);
+
+                // Two ds_read2_b32 (offset1=4 dwords) return hp0..hp3 in head order.
+                const int read_row = lane_id >> 2;
+                const int read_head = (lane_id & 3) * 8;
+                const int read_dword = read_row * 16 + (lane_id & 3);
+                vec2_uint lo_reg, hi_reg;
+                inline_ds_read2_b32_no_wait_bytes(
+                    (int)(reinterpret_cast<size_t>(tile_lds + read_dword * 2)), lo_reg, 4);
+                inline_ds_read2_b32_no_wait_bytes(
+                    (int)(reinterpret_cast<size_t>(tile_lds + (read_dword + 8) * 2)), hi_reg, 4);
+                vec4_uint out_reg;
+                out_reg[0] = lo_reg[0]; out_reg[1] = lo_reg[1];
+                out_reg[2] = hi_reg[0]; out_reg[3] = hi_reg[1];
+
+                flash::wait_lds_data_arrived<false>(0);
+
+                const int global_row = warp_id * WARP_M + warp_m_idx * 32 + min_tile_m * 16 + read_row;
+                const int global_col = k_loop * 32 + read_head;
+                if constexpr (not Is_even_MN) {
+                    if (m_block * kBlockM + global_row >= seqlen_q_limit) {
+                        continue;
+                    }
+                }
+                const int v_offset = global_row * seqlen_o_stride + global_col;
+                inline_buffer_store_dwordx4<vec4_uint, 1>(out_reg, v_offset, o_resource, 0, 0);
+            }
+        }
+    }
+
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)" : : : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+// gfx936 matrix-load V path: lane owns 2 adjacent head dims per pair.
+template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M, bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle, typename Element, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilogue_store_output_gfx936_mshape(
+        Element *o_ptr,
+        vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * (WARP_M / 32) * (kBlockK / 32)][4],
+        int m_block,
+        int warp_id,
+        int lane_id,
+        int seqlen_o_stride,
+        int seqlen_q_limit) {
+
+    static_assert(Is_Interleaved, "gfx936 fast output store requires interleaved MMAC");
+
+    const int pv_lane_seq_idx      = lane_id & 15;
+    const int pv_lane_head_pair    = lane_id >> 4;
+    const auto o_resource = prepare_for_buffer_load<kHeadDimV, Element, TcpSwizzle>(o_ptr);
+
+    #pragma unroll
+    for (int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
+        #pragma unroll
+        for (int warp_m_idx = 0; warp_m_idx < (WARP_M / 32); ++warp_m_idx) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                const int seqlen_q_offset = warp_id * WARP_M + warp_m_idx * 32 + min_tile_m * 16 + pv_lane_seq_idx;
+                const int pv_tile_id = k_loop * (WARP_M / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32);
+
+                if constexpr (not Is_even_MN) {
+                    if (m_block * kBlockM + seqlen_q_offset >= seqlen_q_limit) {
+                        continue;
+                    }
+                }
+
+                #pragma unroll
+                for (int ei = 0; ei < 4; ++ei) {
+                    union_vec2_f16x2<Element> v_data;
+                    v_data.f16x2[0] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[ei],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[ei]);
+                    const int v_offset =
+                        seqlen_q_offset * seqlen_o_stride +
+                        k_loop * 32 + pv_lane_head_pair * 2 + ei * 8;
+                    inline_buffer_store_dword<uint32_t, 1>(
+                        *reinterpret_cast<uint32_t*>(&v_data.f16x2[0]), v_offset, o_resource, 0, 0);
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)" : : : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+// Direct store for the gfx936 literal fragment layout (TailTile16=2).
+template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M, bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle, typename Element, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilogue_store_output_gfx936(
+        Element *o_ptr,
+        vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * (WARP_M / 32) * (kBlockK / 32)][4],
+        int m_block,
+        int warp_id,
+        int lane_id,
+        int seqlen_o_stride,
+        int seqlen_q_limit) {
+
+    static_assert(Is_Interleaved, "gfx936 fast output store requires interleaved MMAC");
+
+    const int pv_lane_seq_idx      = lane_id & 15;
+    const int pv_lane_head_dim_idx = lane_id >> 4;
+
+    #pragma unroll
+    for (int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
+        #pragma unroll
+        for (int warp_m_idx = 0; warp_m_idx < (WARP_M / 32); ++warp_m_idx) {
+            #pragma unroll
+            for (int k_tile_idx = 0; k_tile_idx < (kBlockK / 32); ++k_tile_idx) {
+                #pragma unroll 2
+                for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                    const int seqlen_q_offset = warp_id * WARP_M + warp_m_idx * 32 + min_tile_m * 16 + pv_lane_seq_idx;
+                    const int pv_tile_id = k_loop * (WARP_M / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32) + k_tile_idx;
+
+                    union_vec4_f16x2<Element> v_data;
+                    v_data.f16x2[0] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[0],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[0]);
+                    v_data.f16x2[1] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[1],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[1]);
+                    v_data.f16x2[2] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[2],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[2]);
+                    v_data.f16x2[3] = DownCastPairNoPack<ElementAccum, Element>(
+                        acc_o[pv_tile_id][min_tile_m + 0 * 2].f32[3],
+                        acc_o[pv_tile_id][min_tile_m + 1 * 2].f32[3]);
+
+                    const int s_offset = k_tile_idx * 32;
+                    const int v_offset = seqlen_q_offset * seqlen_o_stride + k_loop * kBlockK + pv_lane_head_dim_idx * 8;
+
+                    if constexpr (not Is_even_MN) {
+                        if (m_block * kBlockM + seqlen_q_offset < seqlen_q_limit) {
+                            *(vec4_fp32*)(o_ptr + v_offset + s_offset) = v_data.f32;
+                        }
+                    } else {
+                        *(vec4_fp32*)(o_ptr + v_offset + s_offset) = v_data.f32;
+                    }
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
 namespace flash {
 template<int kHeadDimV, typename ElementAccum>
 __forceinline__ __device__ void prefix_prefill_hdim512_16x64_apply_attention_sink(
@@ -451,3 +719,80 @@ __forceinline__ __device__ void prefix_prefill_hdim512_16x64_store_output(
 }
 
 } // namespace flash
+template<int WARP_M, bool Is_even_MN, bool SplitD, bool Is_Interleaved, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilogue_store_lse_hdim16(
+        vec2_Accum<ElementAccum> lse[WARP_M / 32],
+        void *softmax_lse_ptr,
+        int row_offset_lse,
+        int warp_id,
+        int lane_id,
+        int headdim_split_id,
+        int seqlen_q_limit) {
+    ElementAccum *gLSE = reinterpret_cast<ElementAccum *>(softmax_lse_ptr) + row_offset_lse;
+    const bool write_lse = SplitD > 1
+        ? (lane_id >> 4) == 0 and headdim_split_id == 0
+        : (lane_id >> 4) == 0;
+    if (!write_lse) {
+        return;
+    }
+
+    #pragma unroll
+    for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+        #pragma unroll
+        for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+            const int row = Is_Interleaved ? warp_id * WARP_M + mi * 32 + (lane_id & 15) + min_tile_m * 16 : warp_id * WARP_M + mi * 32 + (lane_id & 15) * 2 + min_tile_m;
+            if constexpr (Is_even_MN) {
+                gLSE[row] = lse[mi].f32[min_tile_m];
+            } else if (row < seqlen_q_limit) {
+                gLSE[row] = lse[mi].f32[min_tile_m];
+            }
+        }
+    }
+}
+
+// PV applies the V head-dimension shuffle, so each lane owns four contiguous
+// output dimensions and can issue one contiguous 64-bit store per row.
+template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M,
+         bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle,
+         typename Element, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilogue_store_output_hdim16(
+        Element *o_ptr,
+        vec4_Accum<ElementAccum> acc_o[(kHeadDimV / 16) * (WARP_M / 32)][2],
+        int m_block,
+        int warp_id,
+        int lane_id,
+        int seqlen_o_stride,
+        int seqlen_q_limit) {
+    static_assert(kHeadDimV == 16);
+    static_assert(kBlockK == 16);
+    static_assert(Is_Interleaved);
+
+    const int lane_row = lane_id & 15;
+    const int lane_head_dim = (lane_id >> 4) * 4;
+    const auto o_resource = prepare_for_buffer_load<kHeadDimV, Element, TcpSwizzle>(o_ptr);
+    #pragma unroll
+    for (int pv_n_loop = 0; pv_n_loop < (kHeadDimV / 16); ++pv_n_loop) {
+        #pragma unroll
+        for (int warp_m_idx = 0; warp_m_idx < (WARP_M / 32); ++warp_m_idx) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                const int row_in_block = warp_id * WARP_M + warp_m_idx * 32 + lane_row + min_tile_m * 16;
+                const bool row_valid =
+                    Is_even_MN
+                    || (m_block * kBlockM + row_in_block < seqlen_q_limit);
+                if (row_valid) {
+                    const int pv_tile_id = pv_n_loop * (WARP_M / 32) + warp_m_idx;
+                    union_vec2_f16x2<Element> v_data;
+                    v_data.f16x2[0] = DownCastPair<ElementAccum, Element>(acc_o[pv_tile_id][min_tile_m].f32x2[0]);
+                    v_data.f16x2[1] = DownCastPair<ElementAccum, Element>(acc_o[pv_tile_id][min_tile_m].f32x2[1]);
+
+                    const int v_offset = row_in_block * seqlen_o_stride + pv_n_loop * 16 + lane_head_dim;
+                    inline_buffer_store_dwordx2<vec4_Element<Element>, 1>(v_data.f16x4, v_offset, o_resource, 0, 0);
+                }
+            }
+        }
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(0)" : : : "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}

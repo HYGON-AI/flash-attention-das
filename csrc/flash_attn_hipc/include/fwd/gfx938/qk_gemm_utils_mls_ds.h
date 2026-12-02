@@ -5,7 +5,35 @@
 #include "intrinsic_mls_ds.h"
 
 
-template<int kHeadDim, int kBlockM, int kBlockK, int WARP_M, typename Element, bool Is_even_MN>
+template<typename Fragment>
+__forceinline__ __device__ void read_q_matrix_mls_ds_wait(
+        const int lds_offset, Fragment& first_fragment, Fragment& second_fragment) {
+    // Keep the wait inside asm so compiler spills cannot consume pending Q reads.
+#if defined(__gfx938__)
+    asm volatile(
+        "s_mov_b32 m0, %2\n\t"
+        "s_nop 0\n\t"
+        "ds_read_matrix_trans_format %0, m0 offset:0 element:0x2 row:0x2 col:0x1 alt:0x0\n\t"
+        "ds_read_matrix_trans_format %1, m0 offset:1024 element:0x2 row:0x2 col:0x1 alt:0x0\n\t"
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "s_barrier\n"
+        : "=v"(first_fragment), "=v"(second_fragment)
+        : "s"(lds_offset)
+        : "memory", "m0");
+#elif defined(__gfx946__) || defined(__gfx92a__)
+    asm volatile(
+        "s_nop 0\n\t"
+        "ds_read_matrix_trans_format %0, %2 offset:0 element:0x2 row:0x2 col:0x1 alt:0x0\n\t"
+        "ds_read_matrix_trans_format %1, %2 offset:1024 element:0x2 row:0x2 col:0x1 alt:0x0\n\t"
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "s_barrier\n"
+        : "=v"(first_fragment), "=v"(second_fragment)
+        : "s"(lds_offset)
+        : "memory");
+#endif
+}
+
+template<int kHeadDim, int kBlockM, int kBlockK, int WARP_M, typename Element, bool Is_even_MN, bool SynchronizeQRead=false>
 __forceinline__ __device__ void  prefetch_q_to_vgpr_mls_ds(
         vec4_uint q_ptr,
         Element* q_lds,
@@ -58,13 +86,17 @@ __forceinline__ __device__ void  prefetch_q_to_vgpr_mls_ds(
         __builtin_amdgcn_sched_barrier(0);
 
         int lds_load_offset = q_lds_base + (stage_id * kBlockM * kBlockK + warp_id * 32 * 32) * ELEMENT_BYTES;
+        if constexpr (SynchronizeQRead) {
+            read_q_matrix_mls_ds_wait(lds_load_offset, q_reg[(k_loop - 1) * 2].f16, q_reg[(k_loop - 1) * 2 + 1].f16);
+        } else {
         #ifdef __gfx938__
             DS_READ_MATRIX_32X32_B16(lds_load_offset, q_reg[(k_loop - 1) * 2].f16, q_reg[(k_loop - 1) * 2 + 1].f16, true);
         #elif defined(__gfx946__) || defined(__gfx92a__)
             DS_READ_MATRIX_32X32_B16_GFX946(lds_load_offset, q_reg[(k_loop - 1) * 2].f16, q_reg[(k_loop - 1) * 2 + 1].f16, true);
         #endif
+        }
         // __syncthreads();
-        flash::wait_lds_data_arrived<true>(0);
+        if constexpr (!SynchronizeQRead) { flash::wait_lds_data_arrived<true>(0); }
     }
 
     {
@@ -74,15 +106,19 @@ __forceinline__ __device__ void  prefetch_q_to_vgpr_mls_ds(
         __builtin_amdgcn_sched_barrier(0);
         constexpr int k_loop = kHeadDim / kBlockK - 1;
         int lds_load_offset = q_lds_base + (stage_id * kBlockM * kBlockK + warp_id * 32 * 32) * ELEMENT_BYTES;
+        if constexpr (SynchronizeQRead) {
+            read_q_matrix_mls_ds_wait(lds_load_offset, q_reg[k_loop * 2].f16, q_reg[k_loop * 2 + 1].f16);
+        } else {
         #ifdef __gfx938__
             DS_READ_MATRIX_32X32_B16(lds_load_offset, q_reg[k_loop * 2].f16, q_reg[k_loop * 2 + 1].f16, true);
         #elif defined(__gfx946__) || defined(__gfx92a__)
             DS_READ_MATRIX_32X32_B16_GFX946(lds_load_offset, q_reg[k_loop * 2].f16, q_reg[k_loop * 2 + 1].f16, true);
         #endif
+        }
     }
     __builtin_amdgcn_s_waitcnt(0);
     // __syncthreads();
-    flash::wait_lds_data_arrived<true>(0);
+    if constexpr (!SynchronizeQRead) { flash::wait_lds_data_arrived<true>(0); }
 }
 
 

@@ -26,8 +26,7 @@ __forceinline__ __device__ void store_s_dmask_gfx938(
 ) {
     if (p_ptr == nullptr) return;
     StoreType *p = reinterpret_cast<StoreType *>(p_ptr);
-    const int logical_m_block = actual_seqlen_q <= kBlockM ? 0 : ((actual_seqlen_q - 1) / kBlockM - m_block);
-    const int row_offset_p = ((bidb * num_heads + bidh) * seqlen_q_rounded + logical_m_block * kBlockM) * seqlen_k_rounded + n_block * kBlockN;
+    const int row_offset_p = ((bidb * num_heads + bidh) * seqlen_q_rounded + m_block * kBlockM) * seqlen_k_rounded + n_block * kBlockN;
     const int lane_row = lane_id & 15;
     const int lane_col_group = lane_id >> 4;
 
@@ -186,6 +185,59 @@ inline __device__ void apply_alibi_gfx938(DataType tensor[(WARP_M / 32) * (WARP_
                         const int relative_pos = row_idx + max_seqlen_k - max_seqlen_q - col_idx;
                         tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] +=
                             -g_alibi * static_cast<float>(relative_pos >= 0 ? relative_pos : -relative_pos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+// Apply mask/additive/bias in the gfx938 four-way interleaved layout.
+template <bool Use_mask, bool Use_additive_mask, bool Use_attn_bias,
+          typename Element, typename DataType, int WARP_M, int WARP_N>
+inline __device__ void apply_attnmask_bias_gfx938(
+        DataType tensor[(WARP_M / 32) * (WARP_N / 32)][4],
+        const uint8_t* mask_ptr, const int mask_seq_q_stride,
+        const Element* additive_mask_ptr, const int additive_mask_seq_q_stride,
+        const Element* attn_bias_ptr, const int attn_bias_seq_q_stride,
+        const int row_idx_offset_, const int col_idx_offset_,
+        const int max_seqlen_q, const int max_seqlen_k,
+        const float masked_value, const float inv_softmax_scale) {
+
+    if constexpr (Use_mask || Use_additive_mask || Use_attn_bias) {
+        const int lane_id = threadIdx.x & 63;
+        const int row_idx_offset = row_idx_offset_ + (lane_id & 15);
+        const int col_idx_offset = col_idx_offset_ + (lane_id >> 4) * 4;
+
+        #pragma unroll
+        for (int mi = 0; mi < (WARP_M / 32); ++mi) {
+            #pragma unroll
+            for (int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
+                const int row = row_idx_offset + mi * 32 + min_tile_m * 16;
+                #pragma unroll
+                for (int ni = 0; ni < (WARP_N / 32); ++ni) {
+                    #pragma unroll
+                    for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
+                        const int col_base = col_idx_offset + ni * 32 + min_tile_n * 16;
+                        #pragma unroll
+                        for (int vec_idx = 0; vec_idx < 4; ++vec_idx) {
+                            const int col = col_base + vec_idx;
+                            const bool in_bounds = row < max_seqlen_q && col < max_seqlen_k;
+                            float value = tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx];
+
+                            if constexpr (Use_mask) {
+                                const bool keep = in_bounds && (mask_ptr[(int64_t)row * mask_seq_q_stride + col] != 0);
+                                value = keep ? value : masked_value;
+                            }
+                            if constexpr (Use_additive_mask || Use_attn_bias) {
+                                if (in_bounds) {
+                                    if constexpr (Use_additive_mask) { value += static_cast<float>(additive_mask_ptr[(int64_t)row * additive_mask_seq_q_stride + col]) * inv_softmax_scale; }
+                                    if constexpr (Use_attn_bias) { value += static_cast<float>(attn_bias_ptr[(int64_t)row * attn_bias_seq_q_stride + col]) * inv_softmax_scale; }
+                                }
+                            }
+                            tensor[mi + ni * (WARP_M / 32)][min_tile_n * 2 + min_tile_m].f32[vec_idx] = value;
+                        }
                     }
                 }
             }

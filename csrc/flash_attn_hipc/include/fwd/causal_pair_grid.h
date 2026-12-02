@@ -69,3 +69,75 @@ __host__ __device__ inline CausalPairPlan causal_pair_grid_enabled(
     if (cfg.dissolve_tail && r > 0 && r * 5 <= slots) plan.dissolve_pairs = (int)r; // 当尾波块很少时再拆分
     return plan;
 }
+
+// gfx936 D128/M128 thresholds, calibrated for 80 CUs and 3 CTAs/CU.
+// Pairing thresholds depend on m and its unpaired middle row block.
+struct CausalPairCfg936 {
+    int waves_x10_small;      // even, m <= 32
+    int waves_x10_mid;        // even, 32 < m <= 128
+    int waves_x10_large;      // even, m > 128
+    int waves_x10_mod2_small; // m % 4 == 2, m <= 32
+    int waves_x10_mod2_mid;   // m % 4 == 2, m > 32
+    int waves_x10_odd_small;  // odd, m <= 32
+    int waves_x10_odd_mid;    // odd, m > 32
+    int odd_min_m;
+    int max_q_heads;
+    int min_batches;
+    bool allow_gqa;
+    bool dissolve_tail;
+};
+
+constexpr CausalPairCfg936 kCausalPairCfg936_128x128 = {
+    20, 40, 80,   // even m bins: 2.0 / 4.0 / 8.0 waves
+    23, 40,       // m % 4 == 2 bins: 2.3 / 4.0 waves
+    20, 40,       // odd m bins: 2.0 / 4.0 waves
+    9,            // odd_min_m
+    128,          // max_q_heads
+    1,            // min_batches
+    false,        // allow_gqa
+    true          // dissolve_tail
+};
+
+__host__ __device__ inline CausalPairPlan causal_pair_grid_enabled_gfx936(
+        const CausalPairCfg936 &cfg,
+        const int num_q_heads, const int num_heads, const int num_heads_kv,
+        const int batch_size, const int num_m_blocks, const int m_eff,
+        const int cu_count, const int ctas_per_cu) {
+    CausalPairPlan plan{false, 0, 0, 0, 0};
+
+    if ((!cfg.allow_gqa) && num_heads != num_heads_kv) return plan;
+    if (num_m_blocks < 2) return plan;
+    if (ctas_per_cu <= 0 || cu_count <= 0) return plan;
+
+    const long long slots = (long long)ctas_per_cu * (long long)cu_count;
+    const long long pair_slots = (long long)((num_m_blocks + 1) / 2);
+    const long long n_pair =
+        (long long)num_heads * (long long)batch_size * pair_slots;
+
+    plan.pair_slots = (int)pair_slots;
+    plan.slots = slots;
+    plan.n_pair = n_pair;
+
+    const int m = m_eff;
+    int need_x10;
+    if ((m & 1) != 0) {
+        if (m < cfg.odd_min_m) return plan;
+        need_x10 = (m <= 32) ? cfg.waves_x10_odd_small : cfg.waves_x10_odd_mid;
+    } else if ((m & 3) == 2) {
+        need_x10 = (m <= 32) ? cfg.waves_x10_mod2_small : cfg.waves_x10_mod2_mid;
+    } else {
+        need_x10 = (m <= 32) ? cfg.waves_x10_small
+                            : ((m <= 128) ? cfg.waves_x10_mid : cfg.waves_x10_large);
+    }
+
+    if (n_pair * 10 < (long long)need_x10 * slots) return plan;
+    if (num_q_heads > cfg.max_q_heads) return plan;
+    if (batch_size < cfg.min_batches) return plan;
+
+    plan.use_pair = true;
+    const long long r = n_pair % slots;
+    if (cfg.dissolve_tail && r > 0 && r * 5 <= slots) {
+        plan.dissolve_pairs = (int)r;
+    }
+    return plan;
+}
