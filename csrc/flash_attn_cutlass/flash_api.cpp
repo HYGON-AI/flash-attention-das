@@ -512,6 +512,53 @@ static inline bool can_use_hg_dense_bwd(
         && enable_hg_bwd;
 }
 
+// Shared policy for the validated BF16 D32 varlen forward/backward path.
+// Tensor storage may be strided; the public entry validates the last dimension.
+static inline bool can_use_hg_d32_varlen(
+        const at::ScalarType dtype, int head_size_qk, int head_size_v,
+        int total_q, int total_k, int max_seqlen_q, int max_seqlen_k,
+        bool is_causal, int window_size_left, int window_size_right,
+        float p_dropout, float softcap,
+        const c10::optional<at::Tensor>& alibi_slopes) {
+    return (is_gfx936() || is_gfx938())
+        && head_size_qk == 32 && head_size_v == 32
+        && total_q > 0 && total_k > 0
+        && max_seqlen_q > 0 && max_seqlen_k > 0
+        && !is_causal && window_size_left < 0 && window_size_right < 0
+        && p_dropout == 0.f && softcap == 0.f && !alibi_slopes.has_value();
+}
+
+static inline bool can_use_hg_d32_varlen_fwd(
+        const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+        int max_seqlen_q, int max_seqlen_k, bool is_causal,
+        int window_size_left, int window_size_right, float p_dropout,
+        float softcap, bool return_softmax, bool paged_kv,
+        const c10::optional<at::Tensor>& seqused_k,
+        const c10::optional<const at::Tensor>& leftpad_k,
+        const c10::optional<at::Tensor>& alibi_slopes,
+        const c10::optional<at::Tensor>& q_descale,
+        const c10::optional<at::Tensor>& k_descale,
+        const c10::optional<at::Tensor>& v_descale,
+        const c10::optional<at::Tensor>& s_aux) {
+    return !paged_kv && !seqused_k.has_value() && !leftpad_k.has_value()
+        && !q_descale.has_value() && !k_descale.has_value() && !v_descale.has_value()
+        && !s_aux.has_value() && !return_softmax
+        && can_use_hg_d32_varlen(q.scalar_type(), q.size(2), v.size(2),
+            q.size(0), k.size(0), max_seqlen_q, max_seqlen_k, is_causal,
+            window_size_left, window_size_right, p_dropout, softcap, alibi_slopes);
+}
+
+static inline bool can_use_hg_d32_varlen_bwd(
+        const at::ScalarType dtype, int head_size_qk, int head_size_v,
+        int total_q, int total_k, int max_seqlen_q, int max_seqlen_k,
+        bool is_causal, int window_size_left, int window_size_right,
+        float p_dropout, float softcap,
+        const c10::optional<at::Tensor>& alibi_slopes) {
+    return enable_hg_bwd && can_use_hg_d32_varlen(dtype, head_size_qk, head_size_v,
+        total_q, total_k, max_seqlen_q, max_seqlen_k, is_causal,
+        window_size_left, window_size_right, p_dropout, softcap, alibi_slopes);
+}
+
 static inline bool can_use_hg_varlen_bwd(
         const at::ScalarType q_dtype,
         const c10::optional<at::Tensor> &alibi_slopes_,
@@ -1330,6 +1377,24 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                 true /*is_bf16_output*/);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
+    if (can_use_hg_d32_varlen_fwd(
+            q, k, v, max_seqlen_q, max_seqlen_k, hg_is_causal,
+            hg_window_size_left, hg_window_size_right, p_dropout, softcap,
+            return_softmax, paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
+            q_descale_, k_descale_, v_descale_, s_aux_)) {
+        if (print_param || print_hg_path) {
+            printf("[flash_attn] HG D32 VARLEN FWD PATH total_q=%d total_k=%d heads=%d\n",
+                int(q.size(0)), int(k.size(0)), num_heads);
+        }
+        auto hg_result = hg_varlen_fwd_bshd(
+            q, const_cast<at::Tensor&>(k), const_cast<at::Tensor&>(v), out_,
+            cu_seqlens_q, cu_seqlens_k, seqused_k, alibi_slopes_,
+            max_seqlen_q, max_seqlen_k, p_dropout, softmax_scale, zero_tensors,
+            hg_is_causal, hg_window_size_left, hg_window_size_right, softcap,
+            return_softmax, gen_, q_descale_, k_descale_, v_descale_,
+            true /*BF16 output*/, s_aux_);
+        return make_hg_varlen_fwd_result(std::move(hg_result));
+    }
     const bool use_hg_b16_d192_varlen = can_use_hg_b16_d192_varlen_fwd(
             q.scalar_type(), paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
             q_descale_, k_descale_, v_descale_, p_dropout, softcap,
@@ -2115,12 +2180,14 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
             zero_tensors, is_causal, window_size_left, window_size_right,
             softcap, deterministic, gen_, rng_state);
     }
-    const bool use_hg_nmz_hdim128_varlen_bwd = head_size == 128 && head_size_value == 128;
-    if ( use_hg_nmz_hdim128_varlen_bwd
-        && can_use_hg_varlen_bwd(
-            q.scalar_type(), alibi_slopes_,
-            head_size, head_size_value, total_q, total_k, max_seqlen_k,
-            window_size_left, window_size_right, p_dropout)) {
+    const bool use_hg_d32 = can_use_hg_d32_varlen_bwd(
+        q.scalar_type(), head_size, head_size_value, total_q, total_k,
+        max_seqlen_q, max_seqlen_k, is_causal, window_size_left,
+        window_size_right, p_dropout, softcap, alibi_slopes_);
+    const bool use_hg_d128 = can_use_hg_varlen_bwd(
+        q.scalar_type(), alibi_slopes_, head_size, head_size_value,
+        total_q, total_k, max_seqlen_k, window_size_left, window_size_right, p_dropout);
+    if (use_hg_d32 || use_hg_d128) {
         if (print_param || print_hg_path) {
             printf("[flash_attn] HG VARLEN BWD PATH q=(%d,%d,%d) k=(%d,%d,%d) v=(%d,%d,%d) dout=(%d,%d,%d) batch_size=%d max_seqlen_q=%d max_seqlen_k=%d\n",
                 (int)q.size(0), (int)q.size(1), (int)q.size(2),
@@ -2984,7 +3051,7 @@ at::Tensor qsa_paged_select_tokens(
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
     const at::Tensor &sequence_lengths, int64_t token_topk, int64_t compress_ratio,
     c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
-    c10::optional<double> score_scale, int64_t workspace_mib);
+    c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic);
 
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
@@ -3041,7 +3108,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sparse_gqa_attention_fp8", &sparse_gqa_attention_fp8,
           "Sparse GQA forward with FP8 KV and FP16/BF16 Q/output");
     m.def("qsa_paged_select_tokens", &qsa_paged_select_tokens,
-          "Select request-relative tokens from paged compressed index keys");
+          "Select request-relative tokens from paged compressed index keys",
+          pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("page_table"),
+          pybind11::arg("token_to_req"), pybind11::arg("query_positions"),
+          pybind11::arg("sequence_lengths"), pybind11::arg("token_topk"), pybind11::arg("compress_ratio"),
+          pybind11::arg("max_seq_len"), pybind11::arg("out"), pybind11::arg("score_scale"),
+          pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false);
     m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,

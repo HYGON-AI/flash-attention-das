@@ -73,16 +73,18 @@ __forceinline__ __device__ void inline_buffer_load_dword_lds(DataType *const sha
                :);
 }
 
-template<class DataType, const int shfl_count=2>
+template<class DataType, const int shfl_count=2, const int ImmBytes=0>
 __forceinline__ __device__ void inline_buffer_load_dwordx2_lds(DataType *const shared_addr, const vec4_uint global_addr, const int &lds_offset, const int &gvOffset_s, const int &gvOffset_v) {
+  static_assert(ImmBytes >= 0 && ImmBytes < 4096);
 
-  int ldsAddrPerWave = reinterpret_cast<size_t>(shared_addr) + (lds_offset << shfl_count);
+  // The instruction immediate also advances the LDS destination; compensate M0.
+  int ldsAddrPerWave = reinterpret_cast<size_t>(shared_addr) + (lds_offset << shfl_count) - ImmBytes;
   int offset_s = gvOffset_s << shfl_count;
   int offset_v = gvOffset_v << shfl_count;
 
   asm volatile("s_mov_b32 m0, %1 \n\t"
-               "buffer_load_dwordx2 %0, %2, %3 ,offen  offset:0, lds \n"
-               :: "v"(offset_v), "s"(ldsAddrPerWave), "s"(global_addr), "s"(offset_s)
+               "buffer_load_dwordx2 %0, %2, %3 ,offen  offset:%4, lds \n"
+               :: "v"(offset_v), "s"(ldsAddrPerWave), "s"(global_addr), "s"(offset_s), "n"(ImmBytes)
                :);
 }
 

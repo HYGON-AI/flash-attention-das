@@ -1379,7 +1379,7 @@ __forceinline__ __device__ void  qk_gemm_prefetch_v(
 
 // gfx936 QK: double-buffer K slices, consume q_reg, and prefetch V.
 template<int kHeadDim, int kBlockN, int kBlockK, int WARP_NUM, int WARP_N, int STAGES, int STEP,
-         typename Element, bool Is_even_MN, typename InputElement=Element>
+         typename Element, bool Is_even_MN, typename InputElement=Element, int PhysicalHeadDim=kHeadDim>
 __forceinline__ __device__ void issue_k_slice_gfx936(
         vec4_uint& gK,
         Element* k_lds_stage,
@@ -1400,18 +1400,19 @@ __forceinline__ __device__ void issue_k_slice_gfx936(
     }
 
     if constexpr (Is_even_MN) {
-        prefetch_k_to_lds_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN, STAGES, InputElement>(
+        prefetch_k_to_lds_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN, STAGES, InputElement, PhysicalHeadDim>(
             gK, k_lds_stage, WARP_ID, seqlen_k_stride);
     } else {
         const int limit = max_seq_k_offset < kKeysPerSlice ? max_seq_k_offset : kKeysPerSlice;
-        prefetch_k_to_lds_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN, STAGES, InputElement>(
+        prefetch_k_to_lds_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, Element, Is_even_MN, STAGES, InputElement, PhysicalHeadDim>(
             gK, k_lds_stage, WARP_ID, seqlen_k_stride, limit);
     }
 }
 
 template<int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int STAGES,
          typename Element, typename ElementAccum, bool Is_even_MN, typename InputElement=Element,
-         bool PlainVKeyOrder=true, bool PrefetchV=true>
+         bool PlainVKeyOrder=true, bool PrefetchV=true,
+         int PhysicalHeadDim=kHeadDim, int PhysicalHeadDimV=kHeadDimV>
 __forceinline__ __device__ void qk_gemm_prefetch_v_gfx936(
         vec4_uint gQ,
         vec4_uint gK,
@@ -1480,7 +1481,7 @@ __forceinline__ __device__ void qk_gemm_prefetch_v_gfx936(
                 }
                 Element* next_k_stage = k_lds + ((slice + 1) % kPipelineStages) * kKSliceElements;
                 const int next_k_remaining = max_seq_k_offset - (slice + 1) * kKeysPerSlice;
-                issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement>(
+                issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, PhysicalHeadDim>(
                     gK, next_k_stage, WARP_ID, seqlen_k_stride, next_k_remaining);
             }
         }
@@ -1549,7 +1550,7 @@ __forceinline__ __device__ void qk_gemm_prefetch_v_gfx936(
                 // Single-stage reuse must wait for current DS reads.
                 flash::wait_lds_data_arrived<true>();
                 const int next_k_remaining = max_seq_k_offset - (slice + 1) * kKeysPerSlice;
-                issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement>(
+                issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, PhysicalHeadDim>(
                     gK, k_lds, WARP_ID, seqlen_k_stride, next_k_remaining);
             }
         }
@@ -1559,7 +1560,7 @@ __forceinline__ __device__ void qk_gemm_prefetch_v_gfx936(
     // PrefetchV=false lets attnmask stage V after applying the mask.
     if constexpr (STAGES >= 2 && PrefetchV) {
         flash::wait_all_warp_arrived();
-        issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement, PlainVKeyOrder>(
+        issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement, PlainVKeyOrder, PhysicalHeadDimV>(
             gV, v_lds, WARP_ID, seqlen_v_stride, max_seq_k_offset);
     }
     __builtin_amdgcn_sched_barrier(0);

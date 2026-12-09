@@ -164,6 +164,12 @@ void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_
             #else
                 if (params.d == 16 && params.d_value == 16 && is_hdim16_supported_arch()) {
                     run_mha_fwd_<elem_type, 16, 16>(params, stream);
+                } else if (params.d == 40 && params.d_value == 40) {
+                    run_mha_fwd_<elem_type, 40, 40>(params, stream);
+                } else if (params.d == 72 && params.d_value == 72) {
+                    run_mha_fwd_<elem_type, 72, 72>(params, stream);
+                } else if (params.d == 80 && params.d_value == 80) {
+                    run_mha_fwd_<elem_type, 80, 80>(params, stream);
                 } else {
                     ALL_HEADDIM_SWITCH(params.d, params.d_value, [&] {
                         run_mha_fwd_<elem_type, kHeadDimQ, kHeadDimV>(params, stream);

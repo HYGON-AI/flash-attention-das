@@ -14,6 +14,7 @@
 #include "fwd/gfx938/fwd_epilogue_gfx938.h"
 #include "fwd/fwd_prologue.h"
 #include "fwd/causal_pair_grid.h"
+#include "varlen_tile_map.h"
 
 namespace flash {
 
@@ -361,7 +362,9 @@ inline __device__ void compute_attn_mha_1rowblock_legacy(const Params &params, c
 }
 
 
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, int Layout, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, int Layout, typename Params, bool DeferSumReduction=false,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit>
 // gfx936 Q/K/V-register implementation.
 inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, const int bidb, const int __bidh, const int m_block, const int WARP_ID) {
     using Element           = typename Kernel_traits::Element;
@@ -380,14 +383,23 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     constexpr int SplitD    = Kernel_traits::SplitD;
     constexpr int kHeadDimVOrigin = Kernel_traits::kHeadDimV;
     constexpr int Mtile = WARP_M / 32 > 0 ? WARP_M / 32 : 1;
+    static_assert(PhysicalHeadDim <= kHeadDim && PhysicalHeadDimV <= kHeadDimV);
+    static_assert(PhysicalHeadDim % 8 == 0 && PhysicalHeadDimV % 8 == 0);
     // 获取 splitD 结果
     const int bidh = __bidh / SplitD;
 
     // 获取当前 TG 处理的任务大小
     const flash::BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
 
-    // 处理边界
-    if (m_block * kBlockM >= binfo.actual_seqlen_q || binfo.actual_seqlen_k == 0) return;
+    // Save dropout state even when the first sequence/tile has empty Q or K.
+    if constexpr (Is_dropout && Is_training) {
+        if (m_block == 0 && bidb == 0 && __bidh == 0 && threadIdx.x == 0
+                && params.rng_state != nullptr) {
+            params.rng_state[0] = params.rand_seed;
+            params.rng_state[1] = params.rand_offset;
+        }
+    }
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
     // 分配 lds
     extern __shared__ Element smem[];
@@ -409,6 +421,24 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     int row_offset_lse;
     int headdim_split_id = 0;
     fwd_prologue_compute_offset<Layout, kBlockM, kBlockN, kHeadDim, kHeadDimV, kHeadDimVOrigin, SplitD, Is_even_MN, false/*Is_PaddingMask*/, Params, decltype(binfo), decltype(row_offset_q)>(seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse, headdim_split_id, bidb, bidh, __bidh, m_block, n_block_min, binfo, params);
+
+    if (binfo.actual_seqlen_k == 0) {
+        ElementAccum empty_lse = INFINITY;
+        if (params.s_aux_ptr != nullptr) {
+            const float sink_value = fwd_attention_sink_load(params.s_aux_ptr, params.s_aux_type, bidh);
+            if (sink_value != -INFINITY && sink_value == sink_value) {
+                empty_lse = sink_value;
+            }
+        }
+        Element *o_ptr = reinterpret_cast<Element *>(params.o_ptr) + row_offset_o;
+        ElementAccum *lse_ptr = params.softmax_lse_ptr != nullptr && headdim_split_id == 0
+            ? reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr) + row_offset_lse
+            : nullptr;
+        fwd_epilogue_store_empty_k<kBlockM, kHeadDimV, Element, ElementAccum>(
+            o_ptr, lse_ptr, seqlen_o_stride, binfo.actual_seqlen_q - m_block * kBlockM,
+            params.d_value - headdim_split_id * kHeadDimV, empty_lse);
+        return;
+    }
     #if 0
     if (int(threadIdx.x) == 0) {
         printf("bidb: %d | bidh: %d | actual_seqlen_q: %d | actual_seqlen_k: %d | n_block_max: %d | row_offset_q: %d | row_offset_k: %d | row_offset_v: %d | row_offset_o: %d | seqlen_q_stride: %d | seqlen_k_stride: %d | seqlen_v_stride: %d\n",
@@ -435,18 +465,13 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
         rand_offset              = params.rand_offset + ((bidb * params.h + bidh) << 6) + (threadIdx.x & 63); /* 参考官方写法 offset(offset + (bid * nheads + hid) * 32 + tid % 32) */
         p_dropout_in_8bits_value = params.p_dropout_in_uint8_t & 0xffffffff; /*hcu 不支持 16bit 和 8bit 的比较指令*/
         warp_idx_for_dropout.u32.x = 1 * m_block * (kBlockM / 32)/*前面几个 block 累积的 warp 数目, 这里不直接填 WARP_M, 参照 NV 的写法*/ + WARP_ID/*当前 block 内的 warp id*/;
-        // Save seed and offset for backward, before any early exiting. Otherwise the 0-th thread block might exit early and no one saves the rng states.
-        if (Is_training and m_block == 0 and bidb == 0 and bidh == 0 and threadIdx.x == 0) {
-            params.rng_state[0] = rand_seed;
-            params.rng_state[1] = rand_offset;
-        }
     }
 
     // 预取 Q 的数据到寄存器
     union_vec4_f16x2<Element> q_reg[kHeadDim / kBlockK][WARP_M / 16];
     Is_even_MN
-    ? prefetch_q_to_vgpr_gfx936<kHeadDim, kBlockM, kBlockK, WARP_M, Element, Is_even_MN>(gQ, q_lds, q_reg, WARP_ID, seqlen_q_stride)
-    : prefetch_q_to_vgpr_gfx936<kHeadDim, kBlockM, kBlockK, WARP_M, Element, Is_even_MN>(gQ, q_lds, q_reg, WARP_ID, seqlen_q_stride, (binfo.actual_seqlen_q - m_block * kBlockM));
+    ? prefetch_q_to_vgpr_gfx936<kHeadDim, kBlockM, kBlockK, WARP_M, Element, Is_even_MN, Element, PhysicalHeadDim>(gQ, q_lds, q_reg, WARP_ID, seqlen_q_stride)
+    : prefetch_q_to_vgpr_gfx936<kHeadDim, kBlockM, kBlockK, WARP_M, Element, Is_even_MN, Element, PhysicalHeadDim>(gQ, q_lds, q_reg, WARP_ID, seqlen_q_stride, (binfo.actual_seqlen_q - m_block * kBlockM));
 
     // apply causal mask 的步骤和 no causal mask 的步骤分开算
     constexpr int n_masking_steps = (!Is_causal && !Is_local)
@@ -458,7 +483,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     constexpr bool ALLOW_PREFETCH = (STAGES > 1); // 客观上决定是否开启 prefetch
     if constexpr (PREFETCH_K and ALLOW_PREFETCH) {
         if (n_block_min < (n_block_max - n_masking_steps)) {
-            issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN>(gK, k_lds, WARP_ID, seqlen_k_stride, 0);
+            issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN, Element, PhysicalHeadDim>(gK, k_lds, WARP_ID, seqlen_k_stride, 0);
         }
     }
 
@@ -468,11 +493,11 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * (Mtile) * (kBlockK / 32)][4];
     attention_initialize<kHeadDimV / kBlockK, Mtile, kBlockK / 32, WARP_M / 16/*M_MMAC_COUNT*/, ElementAccum>(scores_max, scores_sum, acc_o);
     /***************************************************************************************************************************/
-    auto QK_GEMM_FUNC = &qk_gemm_prefetch_v_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN>;
+    auto QK_GEMM_FUNC = &qk_gemm_prefetch_v_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, Element, ElementAccum, Is_even_MN, Element, /*PlainVKeyOrder=*/true, /*PrefetchV=*/true, PhysicalHeadDim, PhysicalHeadDimV>;
 
-    auto PV_GEMM_FUNC = &pv_gemm_prefetch_k_gfx936<PREFETCH_K, kHeadDim, kHeadDimV, kBlockM, kBlockK, kBlockN, WARP_M, kBlockK, STAGES, Element, ElementAccum, Is_even_MN>;
+    auto PV_GEMM_FUNC = &pv_gemm_prefetch_k_gfx936<PREFETCH_K, kHeadDim, kHeadDimV, kBlockM, kBlockK, kBlockN, WARP_M, kBlockK, STAGES, Element, ElementAccum, Is_even_MN, Element, Mtile, 0, PhysicalHeadDimV>;
     // mask 循环中不需要做 prefetch K, 因此 prefetch K 固定为 false
-    auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_prefetch_k_gfx936<false, kHeadDim, kHeadDimV, kBlockM, kBlockK, kBlockN, WARP_M, kBlockK, STAGES, Element, ElementAccum, Is_even_MN>;
+    auto PV_GEMM_FUNC_IN_MASK = &pv_gemm_prefetch_k_gfx936<false, kHeadDim, kHeadDimV, kBlockM, kBlockK, kBlockN, WARP_M, kBlockK, STAGES, Element, ElementAccum, Is_even_MN, Element, Mtile, 0, PhysicalHeadDimV>;
 
 
     // These are the iterations where we don't need masking on S
@@ -485,7 +510,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
 
         // The pre-loop already issued K slice 0 for the first main iteration.
         if (n_block_loop != n_block_min or not (PREFETCH_K and ALLOW_PREFETCH)) {
-            issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN>(
+            issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN, Element, PhysicalHeadDim>(
                 gK, k_lds, WARP_ID, seqlen_k_stride, seqlen_kv_limit);
         }
 
@@ -504,7 +529,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
                                                                                     params.window_size_right);
         }
 
-        softmax_rescale_o_gfx936<false, Is_causal || Is_local, vec4_Accum<ElementAccum>, vec2_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, false/*IsInference*/>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+        softmax_rescale_o_gfx936<false, Is_causal || Is_local, vec4_Accum<ElementAccum>, vec2_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, false/*IsInference*/, Mtile, DeferSumReduction>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
         if constexpr (Return_softmax) {
             vec4_Accum<ElementAccum> s_reg_dmask[Mtile * (kBlockN / WARP_N)][4];
@@ -579,7 +604,8 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
 
     #pragma unroll
     for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, n_block++) {
-        if constexpr (!Is_even_MN) {
+        // Tail tiles also need the bound for aligned, unequal Q/K lengths.
+        if constexpr (!Is_even_MN || PhysicalHeadDim < kHeadDim || PhysicalHeadDimV < kHeadDimV) {
             if (n_block >= n_block_max) {
                 break;
             }
@@ -591,7 +617,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
         // c mini tile is 32 * 32
         vec4_Accum<ElementAccum> s_reg[(Mtile) * (kBlockN / WARP_N)][4];
 
-        issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN>(
+        issue_k_slice_gfx936<kHeadDim, kBlockN, kBlockK, WARP_NUM, WARP_N, STAGES, 0, Element, Is_even_MN, Element, PhysicalHeadDim>(
             gK, k_lds, WARP_ID, seqlen_k_stride, seqlen_kv_limit);
 
         Is_even_MN
@@ -641,7 +667,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
 #endif
 
         // TODO: when we have key_padding_mask we'll need to Check_inf
-        softmax_rescale_o_gfx936<false, Is_causal || Is_local, vec4_Accum<ElementAccum>, vec2_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, false/*IsInference*/>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
+        softmax_rescale_o_gfx936<false, Is_causal || Is_local, vec4_Accum<ElementAccum>, vec2_Accum<ElementAccum>, kHeadDimV, kBlockK, WARP_M, kBlockN, false/*IsInference*/, Mtile, DeferSumReduction>(s_reg, scores_max, scores_sum, acc_o, params.scale_softmax_log2);
 
         if constexpr (Return_softmax) {
             vec4_Accum<ElementAccum> s_reg_dmask[Mtile * (kBlockN / 32)][4];
@@ -714,6 +740,15 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     }
 #endif
     // Epilogue: rescale acco
+    // PV already uses a shared row max; only the denominator is lane-local.
+    // Reduce before attention-sink handling, which adds its term once per row.
+    if constexpr (DeferSumReduction) {
+        SumOp<float> sum_op;
+        #pragma unroll
+        for (int mi = 0; mi < Mtile; ++mi) {
+            scores_sum[mi] = Allreduce<64>::run(scores_sum[mi], sum_op);
+        }
+    }
     vec2_Accum<ElementAccum> lse[Mtile];
     if (params.s_aux_ptr != nullptr) {
         const float sink_value = fwd_attention_sink_load(params.s_aux_ptr, params.s_aux_type, bidh);
@@ -728,15 +763,29 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     }
     /**************************************************************************************************************************************/
     Element* o_ptr = output_base + row_offset_o;
-    fwd_epilogue_store_output_gfx936_mshape_lds<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN, true/*Is_Interleaved*/, false/*TcpSwizzle*/, Element, ElementAccum>(o_ptr, acc_o, m_block, WARP_ID, lane_id, seqlen_o_stride, binfo.actual_seqlen_q, v_lds);
+    fwd_epilogue_store_output_gfx936_mshape_lds<kHeadDimV, kBlockM, kBlockK, WARP_M, Is_even_MN, true/*Is_Interleaved*/, false/*TcpSwizzle*/, Element, ElementAccum, Mtile, PhysicalHeadDimV>(o_ptr, acc_o, m_block, WARP_ID, lane_id, seqlen_o_stride, binfo.actual_seqlen_q, v_lds);
+}
+
+// Keep the measured softmax policy independent of tile scheduling.
+template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local,
+         bool Return_softmax, bool Has_alibi, int Layout>
+constexpr bool use_deferred_sum_reduction() {
+    return std::is_same_v<typename Kernel_traits::Element, BFloat16> &&
+        Kernel_traits::kHeadDim == 32 && Kernel_traits::kHeadDimV == 32 &&
+        Kernel_traits::kWaveM == 32 && Layout == 1 &&
+        !Is_dropout && !Is_causal && !Is_local && !Return_softmax && !Has_alibi;
 }
 
 // gfx936/gfx938 use shared register staging; other architectures use ds_read2 + v_perm.
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, int Layout, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, int Layout, typename Params,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit,
+         bool DeferSumReduction = use_deferred_sum_reduction<Kernel_traits, Is_dropout,
+             Is_causal, Is_local, Return_softmax, Has_alibi, Layout>()>
 inline __device__ void compute_attn_mha_1rowblock(const Params &params, const int bidb, const int __bidh, const int m_block, const int WARP_ID) {
 #if defined(__gfx936__) || defined(__gfx938__)
     // gfx936 and gfx938 share the dedicated implementation.
-    compute_attn_mha_1rowblock_gfx936<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Params>(
+    compute_attn_mha_1rowblock_gfx936<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Params, DeferSumReduction, PhysicalHeadDim, PhysicalHeadDimV>(
         params, bidb, __bidh, m_block, WARP_ID);
 #else
     if constexpr (Kernel_traits::kWaveM == 16) {
@@ -1086,98 +1135,102 @@ inline __device__ void compute_attn_mha_1rowblock(const Params &params, const in
 
 
 #if defined(__gfx936__)
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, bool Is_GQA, int Layout, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal,
+         bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi,
+         bool Is_GQA, int Layout, typename Params, bool CompactVarlen = false,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit>
 inline __device__ void compute_attn(const Params &params) {
 
     constexpr int kBlockM = Kernel_traits::kBlockM;
     const int warp_id_vec = threadIdx.x / 64;
     const int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
 
-    if constexpr (Is_causal && !Is_GQA) {
+    if constexpr (Is_causal && !Is_GQA && !CompactVarlen) {
         // Only 128x128 tiles use pairing; other tiles keep LPT.
         if constexpr (Kernel_traits::kBlockM == 128 && Kernel_traits::kBlockN == 128) {
-        const bool pair_grid = (gridDim.y == 1 && gridDim.z == 1);
+            const bool pair_grid = (gridDim.y == 1 && gridDim.z == 1);
 
-        if (pair_grid) {
-            const int m_block = (params.seqlen_q + kBlockM - 1) / kBlockM;
-            const int pair_m_block = (m_block + 1) / 2;
-            const bool odd = (m_block & 1) != 0;
-            const int Q = odd ? (m_block - 1) / 2 : pair_m_block;
+            if (pair_grid) {
+                const int m_block = (params.seqlen_q + kBlockM - 1) / kBlockM;
+                const int pair_m_block = (m_block + 1) / 2;
+                const bool odd = (m_block & 1) != 0;
+                const int Q = odd ? (m_block - 1) / 2 : pair_m_block;
 
-            const int hgrid = params.h * (int)Kernel_traits::SplitD;
-            const int bh = hgrid * params.b;
-            const long long n_pair = (long long)bh * pair_m_block;
-            const int rest = (int)((long long)gridDim.x - n_pair);
-            const long long n_pair_main = n_pair - rest;
-            const long long idx = blockIdx.x;
+                const int hgrid = params.h * (int)Kernel_traits::SplitD;
+                const int bh = hgrid * params.b;
+                const long long n_pair = (long long)bh * pair_m_block;
+                const int rest = (int)((long long)gridDim.x - n_pair);
+                const long long n_pair_main = n_pair - rest;
+                const long long idx = blockIdx.x;
 
-            long long pair_index;
-            int half;
-            if (idx < n_pair_main) {
-                pair_index = idx;
-                half = -1;
-            } else {
-                pair_index = n_pair_main + ((idx - n_pair_main) >> 1);
-                half = (int)((idx - n_pair_main) & 1);
-            }
-
-            const int z = (int)(pair_index % pair_m_block);
-            const int cls = (int)(pair_index / pair_m_block);
-            const int bidb = cls / hgrid;
-            const int bidh = cls - bidb * hgrid;
-            const bool middle_slot = odd && (z == Q);
-
-            if (half < 0) {
-                flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, z, warp_id);
-                if (!middle_slot) {
-                    __syncthreads();
-                    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, m_block - 1 - z, warp_id);
+                long long pair_index;
+                int half;
+                if (idx < n_pair_main) {
+                    pair_index = idx;
+                    half = -1;
+                } else {
+                    pair_index = n_pair_main + ((idx - n_pair_main) >> 1);
+                    half = (int)((idx - n_pair_main) & 1);
                 }
-            } else if (!(middle_slot && half == 1)) {
-                const int mb = (half == 0) ? (m_block - 1 - z) : z;
-                flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, mb, warp_id);
+
+                const int z = (int)(pair_index % pair_m_block);
+                const int cls = (int)(pair_index / pair_m_block);
+                const int bidb = cls / hgrid;
+                const int bidh = cls - bidb * hgrid;
+                const bool middle_slot = odd && (z == Q);
+
+                if (half < 0) {
+                    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, z, warp_id);
+                    if (!middle_slot) {
+                        __syncthreads();
+                        flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, m_block - 1 - z, warp_id);
+                    }
+                } else if (!(middle_slot && half == 1)) {
+                    const int mb = (half == 0) ? (m_block - 1 - z) : z;
+                    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, mb, warp_id);
+                }
+                return;
             }
-            return;
-        }
         }
 
         // Unpaired causal MHA: LPT grid (h, b, m), heavy row blocks first.
         const int bidh = blockIdx.x;
         const int bidb = blockIdx.y;
         const int m_block = gridDim.z - 1 - blockIdx.z;
-        flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, m_block, warp_id);
+        flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, m_block, warp_id);
         return;
     }
 
-    const bool do_lpt = Is_causal && Is_GQA;
-    const int bidh = do_lpt ? blockIdx.x : blockIdx.y;
-    const int bidb = do_lpt ? blockIdx.y : blockIdx.z;
-    const int m_block = do_lpt ? gridDim.z - 1 - blockIdx.z : blockIdx.x;
-    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, m_block, warp_id);
+    const auto tile = fwd_tile<kBlockM, CompactVarlen, Is_causal && Is_GQA>(params);
+    const int bidh = tile.head;
+    const int bidb = tile.batch;
+    const int m_block = tile.block;
+    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, m_block, warp_id);
 }
 
 #else
-template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, bool Is_GQA, int Layout, typename Params>
+template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal,
+         bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi,
+         bool Is_GQA, int Layout, typename Params, bool CompactVarlen = false,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit>
 inline __device__ void compute_attn(const Params &params) {
 
-    constexpr bool Do_lpt = Is_causal and Is_GQA;
+    const auto tile = fwd_tile<Kernel_traits::kBlockM, CompactVarlen,
+        Is_causal && Is_GQA>(params);
+    const int bidh = tile.head;
+    const int bidb = tile.batch;
+    const int m_block = tile.block;
+    const int warp_id = __builtin_amdgcn_readfirstlane(int(threadIdx.x) / 64);
 
-    const int bidh = Do_lpt ? blockIdx.x: blockIdx.y;
+    flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, m_block, warp_id);
 
-    const int bidb = Do_lpt ? blockIdx.y: blockIdx.z;
-
-    int warp_id_vec = threadIdx.x / 64; // warp id in a block
-    int warp_id = __builtin_amdgcn_readfirstlane(warp_id_vec);
-
-    int m_block = Do_lpt ? gridDim.z - 1 - blockIdx.z: blockIdx.x;
-
-flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, m_block, warp_id);
-
-    if constexpr (Is_causal and !Is_GQA/*MHA causal mask*/) {
+    if constexpr (Is_causal && !Is_GQA && !CompactVarlen /*MHA causal mask*/) {
         __builtin_amdgcn_sched_barrier(0);
         __syncthreads();
         __builtin_amdgcn_sched_barrier(0);
-flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params>(params, bidb, bidh, gridDim.x * 2 - 1 - m_block, warp_id);
+        flash::compute_attn_mha_1rowblock<Kernel_traits, Is_training, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Layout, Flash_fwd_params, PhysicalHeadDim, PhysicalHeadDimV>(params, bidb, bidh, gridDim.x * 2 - 1 - m_block, warp_id);
     }
 }
 #endif

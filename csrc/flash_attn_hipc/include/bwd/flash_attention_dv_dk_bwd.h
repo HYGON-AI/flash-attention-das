@@ -190,7 +190,7 @@
 }
 
 template<class Element, class ElementAccumType, bool Is_dropout, bool Is_causal , bool Is_local, bool Is_even_MN, bool Is_even_store_N, bool Is_even_M, bool Is_even_K, bool Is_first, bool Is_last, bool Seq_parallel=false,  int kBlockM_, int kBlockN_, int K, int K_v, int kBlockK_, int WARP_M_, int WARP_N_, bool USE_BSHD_LAYOUT, typename Params>
-__forceinline__ __device__ void compute_dk_dv_1colblock(Params &params, int bidb, int bidh, int n_block
+__forceinline__ __device__ void compute_dk_dv_1colblock_legacy(Params &params, int bidb, int bidh, int n_block
     ) {
 #ifdef DEBUGING
     ElementAccumType * kq_ptr = static_cast<ElementAccumType*>(params.kq_ptr);

@@ -247,11 +247,11 @@ void paged_attention_impl(torch::Tensor &out,
     TORCH_CHECK(slots <= int_max / value_dim, "PA partition output exceeds kernel indexing limits");
 #endif
 
-    int temp_out_size = (arch == "gfx938") ? 500000000 : 200000000;
+    int temp_out_size = 200000000;
     static float *tmp_out_ptr = nullptr;
     if (tmp_out_ptr == nullptr)
     {
-        hipMalloc(&tmp_out_ptr, temp_out_size + 10000000);
+        hipMalloc(&tmp_out_ptr, temp_out_size);
     }
 
     // Own normalized inputs, output and scratch until all launches are enqueued

@@ -183,6 +183,27 @@ __forceinline__ __device__ void fwd_epilugue_rescale_acco_hdim16(
 
 
 
+// Empty K has no matrix tiles to consume, but still owns valid O/LSE rows.
+// The caller supplies the normal output offsets, including any split-D slice.
+template<int kBlockM, int kHeadDimV, typename Element, typename ElementAccum>
+__forceinline__ __device__ void fwd_epilogue_store_empty_k(
+        Element *o_ptr, ElementAccum *lse_ptr, int row_stride,
+        int seqlen_q_limit, int head_dim_limit, ElementAccum empty_lse) {
+    const int row_count = seqlen_q_limit < kBlockM ? seqlen_q_limit : kBlockM;
+    for (int idx = threadIdx.x; idx < row_count * kHeadDimV; idx += blockDim.x) {
+        const int row = idx / kHeadDimV;
+        const int col = idx % kHeadDimV;
+        if (col < head_dim_limit) {
+            o_ptr[int64_t(row) * row_stride + col] = DownCast<float, Element, true>(0.0f);
+        }
+    }
+    if (lse_ptr != nullptr) {
+        for (int row = threadIdx.x; row < row_count; row += blockDim.x) {
+            lse_ptr[row] = empty_lse;
+        }
+    }
+}
+
 template<int WARP_M, bool Is_even_MN, bool SplitD, bool Is_Interleaved, typename ElementAccum,
          int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
 __forceinline__ __device__ void fwd_epilogue_store_lse(
@@ -444,7 +465,8 @@ __forceinline__ __device__ void fwd_epilogue_store_output(
 
 // gfx936 matrix-load V path with an LDS epilogue repack.
 template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M, bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle, typename Element, typename ElementAccum,
-         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1,
+         int PhysicalHeadDimV=kHeadDimV>
 __forceinline__ __device__ void fwd_epilogue_store_output_gfx936_mshape_lds(
         Element *o_ptr,
         vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * Mtile * (kBlockK / 32)][4],
@@ -456,6 +478,7 @@ __forceinline__ __device__ void fwd_epilogue_store_output_gfx936_mshape_lds(
         Element *scratch_lds) {
 
     static_assert(Is_Interleaved, "gfx936 fast output store requires interleaved MMAC");
+    static_assert(PhysicalHeadDimV <= kHeadDimV && PhysicalHeadDimV % 8 == 0);
 
     const int pv_lane_seq_idx      = lane_id & 15;
     const int pv_lane_head_pair    = lane_id >> 4;
@@ -511,6 +534,9 @@ __forceinline__ __device__ void fwd_epilogue_store_output_gfx936_mshape_lds(
 
                 const int global_row = warp_id * WARP_M + warp_m_idx * 32 + min_tile_m * 16 + read_row;
                 const int global_col = k_loop * 32 + read_head;
+                if constexpr (PhysicalHeadDimV < kHeadDimV) {
+                    if (global_col >= PhysicalHeadDimV) continue;
+                }
                 if constexpr (not Is_even_MN) {
                     if (m_block * kBlockM + global_row >= seqlen_q_limit) {
                         continue;

@@ -108,6 +108,13 @@ private:
             if(Kernel_traits::kHeadDim == 256) {
                 this->lds_size = 64 * 1024;
             }
+            if constexpr (Kernel_traits::kHeadDim == 32 && Kernel_traits::kHeadDimV == 32) {
+                if (this->gcn_arch == 936 || this->gcn_arch == 938) {
+                    // Default for the 32x32 backward implementation. The explicit
+                    // FA_ENFORCE_LDS_SIZE override below still takes precedence.
+                    this->lds_size = 10 * 1024;
+                }
+            }
         } else if constexpr (Func == FAFUNC::KVCACHE) {
             /*尚未实现, 因为 kvcache 存在 reuse, lds 大小取决于 reuse 大小*/
         }

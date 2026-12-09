@@ -8,15 +8,10 @@
 // Just compute dot(do, o) and write the result (softmax_d) to global memory as a separate kernel.
 // This is used in the case where we want to parallelize the backward across seqlen_k.
 template<bool Clear_dQaccum=true, bool Is_even_MN, class Element, class ElementAccum,  int kBlockM, int kBlockN, int WARP_M, int WARP_N, int K, int STAGES, bool USE_BSHD_LAYOUT, typename Params>
-inline __device__ void compute_dot_do_o_gfx938(const Params &params) {
+inline __device__ void compute_dot_do_o_gfx938_tile(const Params &params, int m_block, int bidb, int bidh) {
     Element *do_ptr = static_cast<Element*>(params.do_ptr);
     Element *o_ptr = static_cast<Element*>(params.o_ptr);
     ElementAccum* dsoftmax_sum = static_cast<ElementAccum*>(params.dsoftmax_sum);
-    const int m_block = blockIdx.x;
-    // The block index for the batch.
-    const int bidb = blockIdx.z;
-    // The block index for the head.
-    const int bidh = blockIdx.y;
     // The thread index.
     const int tidx = threadIdx.x;
     //wave size should be defined in launch file. Here use 64 threads
@@ -112,4 +107,12 @@ inline __device__ void compute_dot_do_o_gfx938(const Params &params) {
             }
         }
     }
+}
+
+// Preserve the existing entry point and coordinate order for all other paths.
+template<bool Clear_dQaccum=true, bool Is_even_MN, class Element, class ElementAccum, int kBlockM, int kBlockN, int WARP_M, int WARP_N, int K, int STAGES, bool USE_BSHD_LAYOUT, typename Params>
+inline __device__ void compute_dot_do_o_gfx938(const Params &params) {
+    compute_dot_do_o_gfx938_tile<Clear_dQaccum, Is_even_MN, Element, ElementAccum,
+        kBlockM, kBlockN, WARP_M, WARP_N, K, STAGES, USE_BSHD_LAYOUT>(
+            params, blockIdx.x, blockIdx.z, blockIdx.y);
 }

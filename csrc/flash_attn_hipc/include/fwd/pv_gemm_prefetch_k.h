@@ -1726,7 +1726,8 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_gfx936_vperm(
 // gfx936 PV: stream 32-key V slices through double-buffered LDS.
 template<bool PREFETCH_K, int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
          int STAGES, typename Element, typename ElementAccum, bool Is_even_MN, typename InputElement=Element,
-         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1, int MaskWaitCount = 0>
+         int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1, int MaskWaitCount = 0,
+         int PhysicalHeadDimV=kHeadDimV>
 __forceinline__ __device__ void pv_gemm_prefetch_k_gfx936(
         vec4_uint gV,
         vec4_uint gK,
@@ -1769,11 +1770,11 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_gfx936(
                 flash::wait_lds_data_arrived<true>();
             }
             if (slice == 0) {
-                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 0, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true, PhysicalHeadDimV>(
                     gV, v_lds, WARP_ID, seqlen_v_stride, max_seq_kv_offset);
             } else {
                 const int v_remaining = max_seq_kv_offset - slice * 32;
-                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true, PhysicalHeadDimV>(
                     gV, v_lds, WARP_ID, seqlen_v_stride, v_remaining);
             }
         }
@@ -1790,7 +1791,7 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_gfx936(
                 // The barrier above completes all DS reads before stage reuse.
                 Element* next_v_stage = v_lds + ((slice + 1) % kPipelineStages) * kVSliceElements;
                 const int next_v_remaining = max_seq_kv_offset - (slice + 1) * 32;
-                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true>(
+                issue_v_slice_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, STAGES, 1, Element, Is_even_MN, InputElement, /*PlainKeyOrder=*/true, PhysicalHeadDimV>(
                     gV, next_v_stage, WARP_ID, seqlen_v_stride, next_v_remaining);
             }
         }

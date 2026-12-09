@@ -303,6 +303,28 @@ inline __device__ vec4_fp32 mmac<bhalf_t, float>(const vec4_bf16 &v1, const vec4
 #endif
 }
 
+template<class T, class AccumType = float>
+inline __device__ vec4_fp32 mmac_lit(const vec4_Element<T> &v1, const vec4_Element<T> &v2, const vec4_fp32 &v3)
+{
+#if defined(__gfx916__) || defined(__gfx926__)
+    return {0, 0, 0, 0};
+#else
+    if constexpr (std::is_same_v<T, bhalf_t>) {
+#if defined(__gfx938__)
+        return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(v1, v2, v3, 1, 0);
+#else
+        return __builtin_hcu_mmac_f32_16x16x16_bf16(v1, v2, v3);
+#endif
+    } else {
+#if defined(__gfx938__)
+        return __builtin_hcu_mmac_f32_16x16x16_f16_lit_lts(v1, v2, v3, 1, 0);
+#else
+        return __builtin_hcu_mmac_f32_16x16x16_f16(v1, v2, v3);
+#endif
+    }
+#endif
+}
+
 //封装buffer_load
 template<int Is_M_equal,int WARP_NUM,int N_row_len,int M,int N,typename Element>
 __forceinline__ __device__ void buffer_load_lds_tile(vec4_uint global_ptr, Element* lds_ptr, int global_offset, int lds_stage_offset, int max_M_len, int warp_id, int lane_id) {

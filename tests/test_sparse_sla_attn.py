@@ -63,6 +63,32 @@ def _column_buffers(batch, heads, num_q_blocks):
     return column_count, column_index
 
 
+@pytest.mark.parametrize(("seqlen_q", "block_m"), [(128, 64), (2177, 128)])
+def test_gfx92a_bf16_sla_writes_output(seqlen_q, block_m):
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch != "gfx92a":
+        pytest.skip(f"BF16 SLA regression requires gfx92a (got {arch})")
+
+    q = torch.zeros((1, seqlen_q, 2, 128), device=DEVICE, dtype=torch.bfloat16)
+    k = q.new_zeros((1, 3 * BLOCK_K, 2, 128))
+    v = torch.full_like(k, -9)
+    v[:, :BLOCK_K] = 1
+    v[:, 2 * BLOCK_K:] = 5
+    num_q_blocks = (seqlen_q + block_m - 1) // block_m
+    block_count = torch.full((1, 2, num_q_blocks), 2, device=DEVICE, dtype=torch.int32)
+    block_offset = torch.tensor([0, 2 * BLOCK_K], device=DEVICE, dtype=torch.int32)
+    block_offset = block_offset.expand(1, 2, num_q_blocks, 2).contiguous()
+    column_count, column_index = _column_buffers(1, 2, num_q_blocks)
+    out = torch.full_like(q, float("nan"))
+
+    result = sparse_attn_func(
+        q, k, v, block_count, block_offset, column_count, column_index, is_sla=True, out=out
+    )
+
+    # Zero Q/K make attention uniform over the two selected KV blocks.
+    torch.testing.assert_close(result, torch.full_like(q, 3), atol=0, rtol=0)
+
+
 def test_discrete_block_selection_fixed_matches_manual():
     torch.manual_seed(42)
 
@@ -156,6 +182,40 @@ def test_sparse_linear_attention_check(dtype=torch.bfloat16, headdim=128):
         return_sparsity=False,
     )
 
+
+
+def test_sparse_gqa4_shared_page_exact():
+    arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "").split(":")[0]
+    if arch != "gfx936":
+        pytest.skip(f"shared-page GQA4 requires gfx936 (got {arch})")
+
+    torch.manual_seed(42)
+    B, Lq, Lk, Hq, Hkv, D, W = 1, 128, 256, 4, 1, 128, 2
+    q = torch.randn(B, Lq, Hq, D, device=DEVICE, dtype=torch.bfloat16)
+    k = torch.randn(B, Lk, Hkv, D, device=DEVICE, dtype=torch.bfloat16)
+    v = torch.randn(B, Lk, Hkv, D, device=DEVICE, dtype=torch.bfloat16)
+
+    n_qb = (Lq + BLOCK_K - 1) // BLOCK_K
+    counts = torch.tensor([[2, 1]], device=DEVICE, dtype=torch.int32)
+    offsets = torch.tensor([[[0, 128], [64, 192]]], device=DEVICE, dtype=torch.int32)
+
+    bc4 = counts.view(B, 1, n_qb).expand(B, Hq, n_qb).contiguous()
+    bo4 = offsets.view(B, 1, n_qb, W).expand(B, Hq, n_qb, W).contiguous()
+    cc4, ci4 = _column_buffers(B, Hq, n_qb)
+    leg_out, leg_lse = sparse_attn_func(
+        q, k, v, bc4, bo4, cc4, ci4, causal=False, return_softmax_lse=True
+    )
+
+    empty = torch.empty(0, device=DEVICE, dtype=torch.int32)
+    out = torch.empty_like(q)
+    lse = torch.empty((B, Hq, Lq), device=DEVICE, dtype=torch.float32)
+    ret_out, ret_lse = sparse_attn_func(
+        q, k, v, counts, offsets, empty, empty,
+        causal=False, return_softmax_lse=True, out=out, lse_out=lse,
+    )
+    assert ret_out is out and ret_lse is lse
+    assert torch.equal(out.view(torch.uint8), leg_out.view(torch.uint8))
+    assert torch.equal(lse, leg_lse)
 
 
 if __name__ == "__main__":

@@ -2811,7 +2811,7 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    const hipStream_t stream = nullptr;//at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+    const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
     launch(params, stream, /*configure=*/false);
     // For MQA/GQA we need to sum dK and dV across the groups
     if (num_heads_k != num_heads) {

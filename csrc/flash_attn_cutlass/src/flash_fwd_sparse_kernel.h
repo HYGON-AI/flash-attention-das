@@ -1991,7 +1991,7 @@ inline __device__ void compute_sparse_attn_sla(const Params &params) {
     const int bidb = blockIdx.z;
     // The block index for the head.
     const int bidh = blockIdx.y;
-    #if (defined(__gfx936__) || defined(__gfx938__) )
+    #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
     if constexpr (Kernel_traits::kHeadDim == 128) {
         flash::sparse_attn_1rowblock_sla<Kernel_traits, Is_even_MN, Is_even_K, Return_softmax>(params, bidb, bidh, m_block);
     } else if constexpr (Kernel_traits::kHeadDim == 64) {

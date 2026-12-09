@@ -77,9 +77,31 @@ constexpr int kGroup = 12;
 constexpr int kPagedRouteWaves = 4;
 constexpr int kPagedSummaryWaves = 4;
 
+inline bool gfx936_tiny_four_wave_grid(int64_t programs, int64_t tiles) {
+    return programs <= 2 && tiles >= 128 && tiles <= 256;
+}
+
+// A four-wave CTA handles a short span. Keep about one CTA per CU for the
+// small grid, with extra partitions for a decode row that would underfill it.
+inline int gfx936_four_wave_splits(int64_t programs, int64_t tiles, int64_t device_cus) {
+    if (gfx936_tiny_four_wave_grid(programs, tiles)) return 32;
+    if (programs <= 2 || programs > device_cus) return 0;
+    int splits = 1;
+    const int64_t cap = std::min<int64_t>(32, std::max<int64_t>(1, tiles / 4));
+    while (splits * 2 <= cap && programs <= device_cus / (splits * 2))
+        splits *= 2;
+    return splits;
+}
+
 // ---- Shared cross-TU merge declarations; definitions exist once in the main CU ----
+constexpr int kPagedDirectOutputLseBits = 0x7fc00001;
+
 void launch_merge(const float *partial, const float *lse, at::BFloat16 *out, int64_t rows,
                   int64_t heads, int splits, int64_t os0, int64_t os1, hipStream_t stream);
+
+void launch_merge_with_nan_lse(const float *partial, const float *lse, at::BFloat16 *out, int64_t rows,
+                               int64_t heads, int splits, int64_t os0, int64_t os1,
+                               hipStream_t stream, bool check_direct_output = false);
 
 void launch_merge_tiny32(const float *partial, const float *lse, at::BFloat16 *out,
                           int64_t rows, int64_t heads, int64_t os0, int64_t os1,
@@ -211,6 +233,16 @@ using sparse_attention_detail::CacheStrides;
 constexpr int kThreads = 64;
 constexpr int kOutputTile = 256;
 constexpr int kSharedStride = 260;
+
+template<int Waves, int Group, bool PackedNan>
+constexpr int paged_wave_merge_bytes(bool gfx936) {
+    if constexpr (Waves == 1) return 0;
+    if (gfx936) {
+        return ((Waves - (PackedNan ? 1 : 0)) * kSharedStride +
+                 Waves * (PackedNan ? 2 : 1)) * Group * sizeof(float);
+    }
+    return Waves * Group * (kSharedStride + 1) * sizeof(float);
+}
 constexpr float kLog2E = 1.4426950408889634f;
 
 // ---- Private FP8 preparation: metadata and KV stay on the current stream ----
@@ -654,7 +686,8 @@ __device__ __forceinline__ void paged_load_lane_bases(
 // ---- Shared attention kernels ----
 template <class Cache, int Waves, bool Split = false, bool Ahead = false,
           bool Grid3D = false, bool TileRows = false, class PageLookup = hytlass::FastDivmod,
-          int RowsPerCTA = 1, int Routing = 0, bool FixedPagedLayout = false, bool RetryOnly = false>
+          int RowsPerCTA = 1, int Routing = 0, bool FixedPagedLayout = false, bool RetryOnly = false,
+          int Group = kGroup, bool CheckSplitDensity = false>
 __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_attention_mmac_kernel(
     const at::BFloat16 *q, const typename Cache::KElement *k, const typename Cache::VElement *v,
     const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
@@ -675,7 +708,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
         if (use_mixed != (Routing == 1)) return;
     }
     using namespace sparse_attention_detail::mmac;
-    constexpr int Group = kGroup;
+    static_assert(Group == kGroup || Group == 8 || Group == 4);
     // Keep the measured storage/architecture choices local to this kernel.
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx92a__))
     constexpr bool InLaneV = true;
@@ -693,13 +726,12 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
 #endif
     using Words4 = __attribute__((vector_size(16))) uint32_t;
     const float k_scale = Cache::fp8 ? *k_scale_ptr : 1.0f;
-    constexpr bool is_split = Split;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
     // W1 target split uses LateV; W4 tiny grids retain EarlyV.
     constexpr bool load_v_first = (Cache::packed_nan && Waves == 1)
-        ? false : is_split || !Cache::fp8;
+        ? false : Split || !Cache::fp8;
 #else
-    const bool load_v_first = is_split;
+    constexpr bool load_v_first = Split;
 #endif
     // Several independent query waves may share a CTA. Waves remains the
     // number collaborating on ONE query; it stays one for this experiment.
@@ -728,6 +760,14 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     }
     const int64_t request = requests[row];
     const bool request_valid = request >= 0 && request < num_requests;
+    bool is_split = Split;
+    if constexpr (CheckSplitDensity) {
+        static_assert(Cache::fp8 && Group != kGroup && Waves == 1 && Split);
+        // Most lightly populated rows have a masked suffix. This probe only
+        // selects a schedule: the direct path still visits every slot.
+        is_split = request_valid && indices[row * is0 + (topk * 3) / 4 - 1] >= 0;
+        if (!is_split && split != 0) return;
+    }
     const int64_t first_head = kv_head * Group;
     const Vec8 zero = {{0, 0, 0, 0}, {0, 0, 0, 0}};
     Vec8 query[8];
@@ -765,7 +805,8 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     }
     using TileIndex = std::conditional_t<FixedPagedLayout, int, int64_t>;
     static_assert(!FixedPagedLayout || (RowsPerCTA == 4 && Waves == 1 && !Split));
-    const int shift = FixedPagedLayout ? 0 : __ffs(splits * Waves) - 1;
+    const int row_splits = CheckSplitDensity && !is_split ? 1 : splits;
+    const int shift = FixedPagedLayout ? 0 : __ffs(row_splits * Waves) - 1;
     const TileIndex first = FixedPagedLayout ? 0 : ((split * Waves + wave) * tiles) >> shift;
     const TileIndex last = FixedPagedLayout
         ? (static_cast<TileIndex>(topk) + 15) / 16
@@ -1271,6 +1312,11 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             }
             if (g == 0) {
                 shared_lse[wave * Group + r] = final_lse;
+                // A poisoned QK state is different from an empty wave.
+                if constexpr (Group != kGroup) {
+                    if (isnan(row_sum))
+                        shared_lse[wave * Group + r] = __int_as_float(0x7fc00000);
+                }
                 if constexpr (RawWaveMerge)
                     shared_sum[wave * Group + r] = row_sum > 0 ? row_sum : 0.0f;
             }
@@ -1295,6 +1341,13 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                 else
                     denominator += weights[w];
             }
+            bool bad_qk = false;
+            if constexpr (Group != kGroup) {
+#pragma unroll
+                for (int w = 0; w < Waves; ++w)
+                    bad_qk |= isnan(shared_lse[w * Group + r]);
+                if (bad_qk) denominator = 0.0f;
+            }
 #pragma unroll
             for (int d = 0; d < 16; ++d) {
 #pragma unroll
@@ -1312,6 +1365,9 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                 }
             }
             final_lse = denominator > 0 ? maximum + log2f(denominator) : -INFINITY;
+            if constexpr (Group != kGroup) {
+                if (bad_qk) final_lse = __int_as_float(0x7fc00000);
+            }
         }
     }
     const int64_t pr = (static_cast<int64_t>(split) * rows + row) * heads + first_head + r;
@@ -1352,8 +1408,20 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             }
         }
     }
-    if (r < Group && is_split && g == 0)
+    if (r < Group && is_split && g == 0) {
+        // A bad QK score poisons the full head, including across splits.
+        // Keep that state distinct from a split with no valid tokens.
+        if constexpr (Group == 4 || Group == 8) {
+            if (isnan(row_sum)) final_lse = __int_as_float(0x7fc00000);
+        }
         lse[pr] = final_lse;
+    }
+    if constexpr (CheckSplitDensity) {
+        if (r < Group && !is_split && g == 0) {
+            // Split zero wrote the final output. Other partials are unwritten.
+            lse[pr] = __int_as_float(kPagedDirectOutputLseBits);
+        }
+    }
 #endif
 }
 
@@ -1759,6 +1827,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     if (q.size(0) == 0)
         return out;
     const int64_t programs = q.size(0) * k_cache.size(2);
+    const int64_t tiles = (logical_indices.size(1) + 15) / 16;
     const int64_t group = q.size(1) / k_cache.size(2);
     // Eight independent rows per CTA trade inter-row cache reuse for more
     // memory-level parallelism. Limit this schedule to the measured raw E5 layout.
@@ -1773,13 +1842,15 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
         Cache::packed_nan && !Cache::mixed_predecoded && q.size(0) >= 4096 &&
         dim == 256 && k_cache.size(1) == page_size && k_cache.stride(1) == token_stride &&
         (two_kv_heads || tp_one_kv_head) && logical_indices.size(1) == 2051;
-    // MMAC, its split workspace and mixed-cache preparation are G12-only.
-    bool fast = group == kGroup && dim == 256 && is_pointer_aligned_8(q) &&
+    const bool supported_tile = dim == 256 && is_pointer_aligned_8(q) &&
                 is_pointer_aligned_8(k_cache) && is_pointer_aligned_8(v_cache) &&
                 q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0 && k_cache.stride(0) % 8 == 0 &&
                 k_cache.stride(1) % 8 == 0 && k_cache.stride(2) % 8 == 0 &&
                 v_cache.stride(0) % 8 == 0 && v_cache.stride(1) % 8 == 0 &&
                 v_cache.stride(2) % 8 == 0;
+    bool fast = group == kGroup && supported_tile;
+    const bool small_group_fp8 = Cache::fp8 && !Cache::mixed_predecoded &&
+        (group == 4 || group == 8) && supported_tile;
     bool one_wave = true;
     bool native_fp8_arch = false;
     bool arch936 = false;
@@ -1787,7 +1858,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     int device_cus = 1;
     int grid_limits[3] = {0, 0, 0};
     // Other targets use the scalar kernel when the MMAC body is unavailable.
-    if (fast) {
+    if (fast || small_group_fp8) {
         hipDeviceProp_t props{};
         if (known_props)
             props = *known_props;
@@ -1799,7 +1870,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
         arch92a = arch.compare(0, 6, "gfx92a") == 0;
         native_fp8_arch = arch.compare(0, 6, "gfx938") == 0 || arch92a;
         arch936 = arch.compare(0, 6, "gfx936") == 0;
-        fast = arch936 || native_fp8_arch;
+        fast = fast && (arch936 || native_fp8_arch);
         one_wave = (Cache::fp8 && (programs >= 128 || programs <= 4)) || native_fp8_arch;
         device_cus = std::max(1, props.multiProcessorCount);
         for (int i = 0; i < 3; ++i) grid_limits[i] = props.maxGridSize[i];
@@ -1808,6 +1879,88 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     if constexpr (Cache::mixed_predecoded)
         TORCH_CHECK(fast && arch936,
                     "private mixed K/V workspace requires the validated gfx936 MMAC path");
+#if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
+    if constexpr (Cache::fp8 && !Cache::mixed_predecoded) {
+        if (small_group_fp8 && (arch936 || (native_fp8_arch && !arch92a))) {
+            const int four_splits = arch936 && tiles >= 128 && tiles <= 256
+                ? gfx936_four_wave_splits(programs, tiles, device_cus) : 0;
+            const bool four_waves = four_splits > 0 && q.size(0) <= grid_limits[0] &&
+                k_cache.size(2) <= grid_limits[1] && four_splits <= grid_limits[2];
+            int splits = four_waves ? four_splits : 1;
+            if (!four_waves) {
+                // Split long rows only when the number of queries cannot fill the device.
+                while (splits < 16 && programs <= int64_t(device_cus) / (2 * splits) &&
+                       logical_indices.size(1) / (2 * splits) >= 128)
+                    splits *= 2;
+            }
+            // On an 80-CU gfx936, extra token partitions improve latency hiding
+            // on mid-size grids with about 2K to 4K selected slots.
+            const bool check_split_density = arch936 && device_cus == 80 && !four_waves &&
+                programs >= 512 && programs <= 2048 && tiles >= 128 && tiles <= 256;
+            if (check_split_density)
+                splits = programs <= 1024 ? 4 : 2;
+            at::Tensor partial, lse;
+            float *partial_ptr = nullptr, *lse_ptr = nullptr;
+            if (splits > 1) {
+                partial = at::empty({splits, q.size(0), q.size(1), dim}, q.options().dtype(at::kFloat));
+                lse = at::empty({splits, q.size(0), q.size(1)}, q.options().dtype(at::kFloat));
+                partial_ptr = partial.data_ptr<float>();
+                lse_ptr = lse.data_ptr<float>();
+            }
+            auto launch_small_group = [&](auto group_tag, auto wave_tag, auto split_tag,
+                                          auto density_tag) {
+                constexpr int Group = decltype(group_tag)::value;
+                constexpr int Waves = decltype(wave_tag)::value;
+                constexpr bool Grid3D = Waves == 4;
+                const dim3 grid = Grid3D ? dim3(q.size(0), k_cache.size(2), splits)
+                                         : dim3(checked_grid_extent(programs * splits));
+                constexpr int shared_bytes = paged_wave_merge_bytes<Waves, Group, Cache::packed_nan>(true);
+                sparse_gqa_paged_attention_mmac_kernel<Cache, Waves, decltype(split_tag)::value,
+                    false, Grid3D, false, hytlass::FastDivmod, 1, 0, false, false,
+                    Group, decltype(density_tag)::value>
+                    <<<grid, Waves * 64, shared_bytes, stream>>>(
+                    q.data_ptr<at::BFloat16>(),
+                    reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
+                    reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
+                    logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
+                    token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(),
+                    partial_ptr, lse_ptr, q.size(0), q.size(1), k_cache.size(2), k_cache.size(0),
+                    block_table.size(1), block_table.size(0), logical_indices.size(1), q.stride(0),
+                    q.stride(1), cache_strides(k_cache), cache_strides(v_cache),
+                    logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
+                    splits, k_scale_ptr, v_scale_ptr, hytlass::FastDivmod(int(k_cache.size(1))),
+                    nullptr);
+            };
+            auto launch_for_group = [&](auto group_tag) {
+                auto launch_for_waves = [&](auto wave_tag) {
+                    if (splits > 1)
+                        launch_small_group(group_tag, wave_tag, std::true_type{}, std::false_type{});
+                    else
+                        launch_small_group(group_tag, wave_tag, std::false_type{}, std::false_type{});
+                };
+                if (check_split_density)
+                    launch_small_group(group_tag, std::integral_constant<int, 1>{},
+                                       std::true_type{}, std::true_type{});
+                else if (four_waves)
+                    launch_for_waves(std::integral_constant<int, 4>{});
+                else
+                    launch_for_waves(std::integral_constant<int, 1>{});
+            };
+            if (group == 4)
+                launch_for_group(std::integral_constant<int, 4>{});
+            else
+                launch_for_group(std::integral_constant<int, 8>{});
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            if (splits > 1) {
+                launch_merge_with_nan_lse(partial_ptr, lse_ptr, out.data_ptr<at::BFloat16>(),
+                                          q.size(0), q.size(1), splits, out.stride(0),
+                                          out.stride(1), stream, check_split_density);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+            }
+            return out;
+        }
+    }
+#endif
     if (!fast) {
         const int64_t grid = q.size(0) * q.size(1) * ((dim + kOutputTile - 1) / kOutputTile);
         sparse_gqa_paged_attention_generic_kernel<Cache><<<checked_grid_extent(grid), kThreads, 0, stream>>>(
@@ -2038,9 +2191,8 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
         }
     }
 // ---- Family performance policy: choose waves and private splits without changing the API ----
-    const int64_t tiles = (logical_indices.size(1) + 15) / 16;
     const bool target936 = arch936 && Cache::packed_nan;
-    const bool tiny_target = target936 && programs <= 2 && tiles >= 128 && tiles <= 256;
+    const bool tiny_target = target936 && gfx936_tiny_four_wave_grid(programs, tiles);
     int splits = 1;
     // FP8 on gfx938/gfx92a: 129-tile tiny grids
     // favor four waves and smaller external merge fan-in. Keep V8
@@ -2086,17 +2238,12 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     // 37824 bytes of LDS, still at most one CTA per 64-KiB CU.
     // Retain the measured one-CTA-round schedule below and the historical
     // schedule above one base CTA/CU (81..112 programs regressed).
-    if (target936 &&
-        programs > 2 && programs <= int64_t(device_cus)) {
-        one_wave = false;
-        splits = 1;
-        const int64_t cap = std::min<int64_t>(32, std::max<int64_t>(1, tiles / 4));
-        while (splits * 2 <= cap && programs <= int64_t(device_cus) / (splits * 2))
-            splits *= 2;
-    }
-    if (tiny_target) {
-        one_wave = false;
-        splits = 32;
+    if (target936) {
+        const int four_splits = gfx936_four_wave_splits(programs, tiles, device_cus);
+        if (four_splits > 0) {
+            one_wave = false;
+            splits = four_splits;
+        }
     }
     at::Tensor reordered;
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx92a__)
@@ -2168,12 +2315,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                                          : dim3(flat_grid));
     auto launch = [&](auto wave_tag, auto split_tag, auto ahead_tag, auto page_lookup) {
         constexpr int Waves = decltype(wave_tag)::value;
-        constexpr bool TargetShared = Cache::packed_nan;
-        constexpr int target_shared_bytes = Waves == 1 ? 0 :
-            ((Waves - (TargetShared ? 1 : 0)) * kGroup * kSharedStride +
-             Waves * kGroup * (TargetShared ? 2 : 1)) * sizeof(float);
-        const int shared_bytes = arch936 ? target_shared_bytes :
-            (Waves == 1 ? 0 : Waves * kGroup * (kSharedStride + 1) * sizeof(float));
+        const int shared_bytes = paged_wave_merge_bytes<Waves, kGroup, Cache::packed_nan>(arch936);
         auto launch_grid = [&](auto grid_tag, auto tile_tag) {
           auto emit = [&](auto rows_tag) {
             constexpr int RowsPerCTA = decltype(rows_tag)::value;

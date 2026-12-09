@@ -953,9 +953,11 @@ inline __device__ void scale_apply_exp2(DataType0 tensor[(WARP_M / 32) * (WARP_N
 
 
 
-template<bool Is_first, bool Check_inf, typename DataType0, typename DataType1, int K/*head_dim*/, int kBlockK, int WARP_M, int WARP_N, bool IsInference=true, int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1>
+template<bool Is_first, bool Check_inf, typename DataType0, typename DataType1, int K/*head_dim*/, int kBlockK, int WARP_M, int WARP_N, bool IsInference=true, int Mtile = (WARP_M / 32 > 0) ? (WARP_M / 32) : 1, bool DeferSumReduction=false>
 inline __device__ void softmax_rescale_o_gfx936(DataType0 scores[(WARP_N / 32) * Mtile][4], DataType1 *scores_max, DataType1 *scores_sum,
                                          DataType0 acc_o[(K / kBlockK) * Mtile * (kBlockK / 32)][4], float softmax_scale_log2) {
+    static_assert(!DeferSumReduction || !Is_first,
+                  "Deferred sums start with initialized max=-inf and sum=0");
     if constexpr (Is_first) {
         reduce_max</*zero_init=*/true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max);
         scale_apply_exp2<true, DataType0, DataType1, WARP_M, WARP_N>(scores, scores_max, softmax_scale_log2);
@@ -1097,10 +1099,14 @@ inline __device__ void softmax_rescale_o_gfx936(DataType0 scores[(WARP_N / 32) *
                 }
             }
         }
-        SumOp<float> sum_op;
-        #pragma unroll
-        for (int mi = 0; mi < Mtile; ++mi) {
-            scores_sum_cur[mi] = Allreduce<64>::run(scores_sum_cur[mi], sum_op);
+        // With a shared row max, local denominators use the same scale and can
+        // be accumulated across KV blocks before one epilogue allreduce.
+        if constexpr (!DeferSumReduction) {
+            SumOp<float> sum_op;
+            #pragma unroll
+            for (int mi = 0; mi < Mtile; ++mi) {
+                scores_sum_cur[mi] = Allreduce<64>::run(scores_sum_cur[mi], sum_op);
+            }
         }
 
         #pragma unroll

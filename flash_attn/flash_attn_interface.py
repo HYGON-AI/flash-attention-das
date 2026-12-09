@@ -227,7 +227,7 @@ def varlen_fwd_fake(
     total_q = q.size(0)
     batch_size = cu_seqlens_q.size(0) - 1
     out = torch.empty_like(q)
-    softmax_lse = torch.empty([num_heads, total_q], dtype=q.dtype, device=q.device)
+    softmax_lse = torch.empty((num_heads, total_q), dtype=torch.float32, device=q.device)
     seqlen_q_rounded = round_multiple(max_seqlen_q, 128)
     seqlen_k_rounded = round_multiple(max_seqlen_k, 128)
     if return_softmax:
@@ -1647,6 +1647,11 @@ def flash_attn_kvpacked_func(
     )
 
 
+def padding_bmhk(t):   # BMHK 
+    batch, seqlen, nheads, dim = t.shape
+    t_tmp = torch.nn.functional.pad(t.reshape(batch, seqlen, nheads*dim), (0, 32), 'constant', 0)[:,:,:-32].reshape(batch, seqlen, nheads, dim)
+    return t_tmp
+
 def flash_attn_func(
     q,
     k,
@@ -1717,6 +1722,8 @@ def flash_attn_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    if not torch.is_grad_enabled() and not bhsd and k.shape[-2]>=16 and k.shape[1]>=8192:
+        k=padding_bmhk(k)
     return FlashAttnFunc.apply(
         q,
         k,
@@ -2794,13 +2801,20 @@ def sparse_attn_func(
     out=None,
     pv_threshold=50.0,         # Dynamic PV skip threshold
     enable_dynamic_skip=False, # Enable dynamic PV skip optimization (disabled by default for dense scenarios)
-    is_sla=False
+    is_sla=False,
+    lse_out=None,
 ):
     """Compute attention with vertical and slash sparsity patterns.
     Most Arguments are the same with the flash_attn_func interface, except for 4 extra args:
     block_count and block_offset for slash sparsity patterns, and
     column_count and column_index for vertical sparsity patterns.
     For more details please refer to Appendix C.4.2 of paper https://arxiv.org/abs/2407.02490.
+
+    On gfx936, BF16 GQA4 (four Q heads, one KV head, D=128) also accepts
+    shared int32 page offsets [B,W] or [B,R,W] and counts [B] or [B,R],
+    with empty column tensors. R indexes 64-query rows (1 broadcasts).
+    Each active offset is a token start for 64 valid consecutive K/V tokens.
+    This exact forward supports out= and a writable FP32 lse_out=[B,4,Lq].
 
     Arguments:
         q: (batch_size, seqlen, nheads, headdim)
@@ -2830,6 +2844,20 @@ def sparse_attn_func(
     """
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
+    if block_offset.ndim in (2, 3):
+        if column_count.numel() or column_index.numel():
+            raise ValueError("compact block offsets require empty column metadata")
+        if dropout_p or causal or softcap or alibi_slopes is not None or enable_dynamic_skip or is_sla or return_attn_probs:
+            raise ValueError("compact shared pages support exact, unmasked forward only")
+        from . import _sparse_gqa4
+        if out is None:
+            out = torch.empty_like(q)
+        if lse_out is None:
+            lse_out = torch.empty((q.size(0), q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
+        _sparse_gqa4.forward(q, k, v, block_count, block_offset, out, lse_out, softmax_scale)
+        return (out, lse_out) if return_softmax_lse else out
+    if lse_out is not None:
+        raise ValueError("lse_out requires compact shared-page metadata")
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, softmax_lse = flash_attn_cuda.fwd_sparse(
         q,
@@ -3054,6 +3082,7 @@ def qsa_paged_select_tokens_func(
     out: Optional[torch.Tensor] = None,
     score_scale: Optional[float] = None,
     workspace_mib: int = 128,
+    deterministic: bool = False,
 ) -> torch.Tensor:
     """Select request-relative token positions for sparse paged attention.
 
@@ -3065,9 +3094,13 @@ def qsa_paged_select_tokens_func(
     The selector scores visible, completed compression groups, takes up to
     token_topk // compress_ratio groups, and appends the visible unfinished
     group's tokens. token_topk must be a positive multiple of compress_ratio.
-    Selected block order and membership at equal scores are unspecified.
-    Tokens within each block are emitted in ascending order. The int32 result
-    has shape [rows, token_topk + compress_ratio - 1], with -1 in unused slots.
+    By default, cutoff ties and block order are unspecified, and tokens
+    within a block are emitted in ascending order. With deterministic=True,
+    equal FP32 scores prefer larger request-relative block indices. Valid
+    tokens, including the causal tail, are emitted in descending logical
+    order. This fixes selection and ordering for identical scores.
+    The int32 result has shape [rows, token_topk + compress_ratio - 1],
+    with -1 in unused slots.
     Supply a contiguous out of this shape for
     writeback. Pass the result directly to either sparse paged attention API.
 
@@ -3078,10 +3111,12 @@ def qsa_paged_select_tokens_func(
     exceed this budget. score_scale is the positive divisor of the summed
     rectified head scores, defaulting to sqrt(dim).
     """
-    result = flash_attn_cuda.qsa_paged_select_tokens(
+    selector = flash_attn_cuda.qsa_paged_select_tokens
+    args = (
         q, k_cache, page_table, token_to_req, query_positions, sequence_lengths,
         token_topk, compress_ratio, max_seq_len, out, score_scale, workspace_mib,
     )
+    result = selector(*args, deterministic=True) if deterministic else selector(*args)
     return result if out is None else out
 
 

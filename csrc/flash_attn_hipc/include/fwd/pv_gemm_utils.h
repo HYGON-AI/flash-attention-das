@@ -235,7 +235,7 @@ __forceinline__ __device__ void  prefetch_v_to_lds(
 // PlainKeyOrder=false: rotated four-key groups for ds_read2 + v_perm.
 template<int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N, int stage_id,
          typename Element, bool Is_even_MN, int STAGES=2, typename InputElement=Element,
-         bool PlainKeyOrder=false>
+         bool PlainKeyOrder=false, int PhysicalHeadDimV=kHeadDimV>
 __forceinline__ __device__ void prefetch_v_to_lds_gfx936(
         vec4_uint gV,
         Element* v_lds,
@@ -250,6 +250,8 @@ __forceinline__ __device__ void prefetch_v_to_lds_gfx936(
     static_assert(sizeof(Element) == 2);
     static_assert(!FwdInputPipeline<InputElement, Element>::kUseCompactLds);
 
+    static_assert(PhysicalHeadDimV >= 32 && PhysicalHeadDimV <= kHeadDimV);
+    static_assert(PhysicalHeadDimV % 8 == 0);
     constexpr int WARP_NUM = kBlockM / WARP_M;
     constexpr int kVSliceKeys = 32;
     constexpr int kVTileElements = kVSliceKeys * 32;
@@ -290,6 +292,8 @@ __forceinline__ __device__ void prefetch_v_to_lds_gfx936(
         }
         seqlen_pos = row_half * 4 + lane_token;
         int head_offset = head_tile * 32 + (lane_id & 3) * 8;
+        // Invalid output columns are discarded; in-head placeholders need no V zeroing.
+        if constexpr (PhysicalHeadDimV < kHeadDimV) head_offset = min(head_offset, PhysicalHeadDimV - 8);
         int lds_offset = head_tile * kVTileElements + row_half * (32 * 16);
 
         if constexpr (not Is_even_MN) {
@@ -304,7 +308,7 @@ __forceinline__ __device__ void prefetch_v_to_lds_gfx936(
 
 template<int kHeadDim, int kHeadDimV, int kBlockM, int kBlockN, int kBlockK, int WARP_M, int WARP_N,
          int STAGES, int STEP, typename Element, bool Is_even_MN, typename InputElement=Element,
-         bool PlainKeyOrder=false>
+         bool PlainKeyOrder=false, int PhysicalHeadDimV=kHeadDimV>
 __forceinline__ __device__ void issue_v_slice_gfx936(
         vec4_uint& gV,
         Element* v_lds_stage,
@@ -325,11 +329,11 @@ __forceinline__ __device__ void issue_v_slice_gfx936(
     }
 
     if constexpr (Is_even_MN) {
-        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder>(
+        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder, PhysicalHeadDimV>(
             gV, v_lds_stage, WARP_ID, seqlen_v_stride);
     } else {
         const int limit = max_seq_kv_offset < kVSliceKeys ? max_seq_kv_offset : kVSliceKeys;
-        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder>(
+        prefetch_v_to_lds_gfx936<kHeadDim, kHeadDimV, kBlockM, kBlockN, kBlockK, WARP_M, WARP_N, 0, Element, Is_even_MN, STAGES, InputElement, PlainKeyOrder, PhysicalHeadDimV>(
             gV, v_lds_stage, WARP_ID, seqlen_v_stride, limit);
     }
 }

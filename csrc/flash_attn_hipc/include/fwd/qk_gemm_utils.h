@@ -315,7 +315,7 @@ __forceinline__ __device__ void prefetch_k_to_lds(
 // gfx936 Q/K register staging for head dimensions divisible by 32.
 
 template<int kHeadDim, int kBlockM, int kBlockK, int WARP_M, typename Element, bool Is_even_MN,
-         typename InputElement=Element>
+         typename InputElement=Element, int PhysicalHeadDim=kHeadDim>
 __forceinline__ __device__ void prefetch_q_to_vgpr_gfx936(
         vec4_uint gQ,
         Element* q_lds,
@@ -330,6 +330,8 @@ __forceinline__ __device__ void prefetch_q_to_vgpr_gfx936(
     static_assert(kHeadDim % kBlockK == 0, "kHeadDim must be divisible by kBlockK");
     static_assert(sizeof(Element) == 2, "gfx936 Q prefetch expects f16/bf16 elements");
 
+    static_assert(PhysicalHeadDim >= 32 && PhysicalHeadDim <= kHeadDim);
+    static_assert(PhysicalHeadDim % 8 == 0, "Q tail loads require complete 8-half chunks");
     constexpr int WARP_NUM = kBlockM / WARP_M;
 
     int lane_id = threadIdx.x & 63; // lane id, 0-63
@@ -370,9 +372,15 @@ __forceinline__ __device__ void prefetch_q_to_vgpr_gfx936(
             }
             const int q_row_local = load_id * 16 + lane_q_row;
             const int lane_q_head = ((lane_q_head_base - (q_row_local >> 1)) & 3) * 8;
-            const int offset_v = seqlen_pos * seqlen_q_stride + lane_q_head;
             const int lds_offset = q_stage_base + load_id * 32 * 16;
-            inline_buffer_load_dwordx4_lds<Element, 1>(q_lds, gQ, lds_offset, offset_s, offset_v);
+            if constexpr (PhysicalHeadDim < kHeadDim) {
+                const int head_offset = min(offset_s + lane_q_head, PhysicalHeadDim - 8);
+                const int offset_v = seqlen_pos * seqlen_q_stride + head_offset;
+                inline_buffer_load_dwordx4_lds<Element, 1>(q_lds, gQ, lds_offset, 0, offset_v);
+            } else {
+                const int offset_v = seqlen_pos * seqlen_q_stride + lane_q_head;
+                inline_buffer_load_dwordx4_lds<Element, 1>(q_lds, gQ, lds_offset, offset_s, offset_v);
+            }
         }
 
         int lds_offset = (stage_id ^ 1) * WARP_NUM * WARP_M * 32 + WARP_ID * WARP_M * 32;
@@ -407,12 +415,27 @@ __forceinline__ __device__ void prefetch_q_to_vgpr_gfx936(
     }
 
     flash::wait_lds_data_arrived<true>();
+    if constexpr (PhysicalHeadDim < kHeadDim) {
+        // Only the final 32-wide group is partial. Wait for all DS reads before
+        // modifying their destinations; one predicate covers both M16 fragments.
+        static_assert(PhysicalHeadDim > kHeadDim - 32);
+        constexpr int last_group = kHeadDim / kBlockK - 1;
+        const bool valid_head = last_group * 32 + (lane_id >> 4) * 8 < PhysicalHeadDim;
+        #pragma unroll
+        for (int m = 0; m < WARP_M / 16; ++m) {
+            auto& bits = *reinterpret_cast<vec4_uint*>(&q_reg[last_group][m]);
+            #pragma unroll
+            for (int word = 0; word < 4; ++word) {
+                bits[word] = valid_head ? bits[word] : 0u;
+            }
+        }
+    }
     // q_reg[k_loop][min_tile_m]: row 16*min_tile_m+(lane&15), heads 8*(lane>>4)..+7.
     // Each f16x4 half is one 16x16x16 MMAC A fragment.
 }
 
 template<int kHeadDim, int kBlockN, int kBlockK, int WARP_NUM, int WARP_N, typename Element, bool Is_even_MN,
-         int STAGES=2, typename InputElement=Element>
+         int STAGES=2, typename InputElement=Element, int PhysicalHeadDim=kHeadDim>
 __forceinline__ __device__ void prefetch_k_to_lds_gfx936(
         vec4_uint gK,
         Element* k_lds,
@@ -426,6 +449,8 @@ __forceinline__ __device__ void prefetch_k_to_lds_gfx936(
     static_assert(sizeof(Element) == 2, "gfx936 K prefetch expects f16/bf16 elements");
     static_assert(kBlockN >= 32 && kBlockN % 32 == 0, "kBlockN must contain whole 32-key slices");
     static_assert(4 % WARP_NUM == 0);
+    static_assert(PhysicalHeadDim >= 32 && PhysicalHeadDim <= kHeadDim);
+    static_assert(PhysicalHeadDim % 8 == 0);
     
     const int lane_id = threadIdx.x & 63;
     if constexpr(kHeadDim == 128 && WARP_NUM == 4){ // fast route : 4 dwordx4 -> 64x32 tile
@@ -435,7 +460,8 @@ __forceinline__ __device__ void prefetch_k_to_lds_gfx936(
         #pragma unroll
         for (int head_tile32 = WARP_ID >> 1; head_tile32 < kHeadDim / kBlockK; head_tile32 += 2) {
             const int key_tile = WARP_ID & 1;
-            const int lane_head_offset = head_tile32 * 32 + ((lane_head_offset_base - (lane_seq_offset >> 2)) & 3) * 8;
+            int lane_head_offset = head_tile32 * 32 + ((lane_head_offset_base - (lane_seq_offset >> 2)) & 3) * 8;
+            if constexpr (PhysicalHeadDim < kHeadDim) lane_head_offset = min(lane_head_offset, PhysicalHeadDim - 8);
 
             int seqlen_pos = key_tile * 4 + (lane_seq_offset >> 2) * 8 + (lane_seq_offset & 3);
             if constexpr (not Is_even_MN) {
@@ -460,7 +486,8 @@ __forceinline__ __device__ void prefetch_k_to_lds_gfx936(
             #pragma unroll
             for (int load_i = 0; load_i < kLoadsPerWave; ++load_i) {
                 const int key_tile = WARP_ID + load_i * WARP_NUM;
-                const int lane_head_offset = head_tile32 * 32 + ((lane_head_offset_base - (lane_seq_offset >> 2) * 2 - (key_tile & 1) * 4) & 7) * 4;
+                int lane_head_offset = head_tile32 * 32 + ((lane_head_offset_base - (lane_seq_offset >> 2) * 2 - (key_tile & 1) * 4) & 7) * 4;
+                if constexpr (PhysicalHeadDim < kHeadDim) lane_head_offset = min(lane_head_offset, PhysicalHeadDim - 4);
 
                 int seqlen_pos = (key_tile >> 1) * 4 + (key_tile & 1) * 16 + (lane_seq_offset >> 2) * 8 + (lane_seq_offset & 3);
                 if constexpr (not Is_even_MN) {

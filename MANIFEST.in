@@ -1,4 +1,5 @@
 recursive-include csrc *.cu
+include csrc/flash_attn_cutlass/src/shared_page_gqa4.hip
 recursive-include csrc *.h
 recursive-include csrc *.cuh
 recursive-include csrc *.cpp

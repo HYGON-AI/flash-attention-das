@@ -31,9 +31,11 @@
 #include "prefetch.h"
 #include "flash_singleton.h"
 #include "flash_attention_dv_dk_bwd.h"
+#include "flash_attention_dv_dk_bwd_gfx936.h"
 #include "flash_attention_dv_dk_bwd_gfx938.h"
 #include "flash_attention_dv_dk_bwd_gfx946.h"
 #include "flash_attention_dq_bwd.h"
+#include "flash_attention_dq_bwd_gfx936.h"
 #include "flash_attention_dq_bwd_gfx938.h"
 #include "flash_attention_dq_bwd_gfx946.h"
 

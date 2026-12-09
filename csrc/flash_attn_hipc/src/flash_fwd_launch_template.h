@@ -2,17 +2,25 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #pragma once
+#include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 #include "flash_fwd_launch_template_pa.h"
 #include "flash_singleton.h"
 #include "fwd/causal_pair_grid.h"
+#include "varlen_tile_map.h"
 
 
-template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, bool Is_GQA, int Layout>
+template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local,
+         bool Is_even_MN, bool Return_softmax, bool Has_alibi, bool Is_GQA,
+         int Layout, bool CompactVarlen = false,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit>
 __global__ void __launch_bounds__(256, 1) flash_fwd_kernel(Flash_fwd_params params) {
     static_assert(!(Is_causal && Is_local));  // If Is_local is true, Is_causal should be false
-    flash::compute_attn<Kernel_traits, /*Is_training*/true, Is_dropout, Is_causal, Is_local, Is_even_MN, Return_softmax, Has_alibi, Is_GQA, Layout>(params);
+    flash::compute_attn<Kernel_traits, /*Is_training*/true, Is_dropout, Is_causal,
+        Is_local, Is_even_MN, Return_softmax, Has_alibi, Is_GQA, Layout,
+        Flash_fwd_params, CompactVarlen, PhysicalHeadDim, PhysicalHeadDimV>(params);
 }
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, bool Is_GQA, int Layout>
@@ -64,7 +72,9 @@ __global__ void __launch_bounds__(256, 1) flash_fwd_kernel_gfx92a(Flash_fwd_para
 }
 
 
-template<typename Kernel_traits, bool Is_dropout, bool Is_causal>
+template<typename Kernel_traits, bool Is_dropout, bool Is_causal,
+         int PhysicalHeadDim=Kernel_traits::kHeadDim,
+         int PhysicalHeadDimV=Kernel_traits::kHeadDimVSplit>
 void run_flash_fwd(Flash_fwd_params &params, hipStream_t stream) {
 
     auto& instance    = DeviceProperties<Kernel_traits, FAFUNC::FORWARD>::GetInstance();
@@ -105,63 +115,73 @@ void run_flash_fwd(Flash_fwd_params &params, hipStream_t stream) {
         }
     }
 
+    const bool compact_varlen = (getArch() == 936 || getArch() == 938) &&
+        flash::use_compact_varlen_fwd_grid<Kernel_traits::kBlockM>(params);
+    if (compact_varlen) {
+        grid = dim3(
+            flash::compact_varlen_tile_count<Kernel_traits::kBlockM>(params.total_q, params.b),
+            params.h * Kernel_traits::SplitD, 1);
+    }
+
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
     const bool is_even_K = params.d == Kernel_traits::kHeadDim;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = (params.alibi_slopes_ptr not_eq nullptr);
 
+    BOOL_SWITCH(compact_varlen, CompactVarlen, [&] {
 #ifdef BUILD_ASM
-    constexpr bool Has_Alibi = false;
-    BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
-        BOOL_SWITCH(is_gqa, Is_GQA, [&] {
-            constexpr int IsEvenKConst = true; // not used yet
-            BOOL_SWITCH(is_swa, Is_local, [&] {
-                if constexpr (Is_dropout) {
-                    BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
-                        LAYOUT_SWITCH(params.layout, [&]{
-                            auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout>;
-                            kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
-                        });
-                    });
-                } else {
-                    constexpr bool ReturnSoftmaxConst = false;
-                    LAYOUT_SWITCH(params.layout, [&]{
-                        auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout>;
-                        kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
-                    });
-                }
-            });
-        });
-    });
-#else
-    BOOL_SWITCH(has_alibi, Has_Alibi, [&]{
+        constexpr bool Has_Alibi = false;
         BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
             BOOL_SWITCH(is_gqa, Is_GQA, [&] {
                 constexpr int IsEvenKConst = true; // not used yet
                 BOOL_SWITCH(is_swa, Is_local, [&] {
-                    LAYOUT_SWITCH(params.layout, [&]{
-                        auto launch = [&](auto return_softmax_const) {
-                            constexpr bool ReturnSoftmaxConst = decltype(return_softmax_const)::value;
-                            auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout>;
-                            if (smem_size >= 64 * 1024) {
-                                HIP_CHECK(hipFuncSetAttribute(
-                                    (const void*)(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-                            }
-                            kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
-                        };
-                        if constexpr (Is_dropout) {
-                            BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
-                                launch(std::integral_constant<bool, ReturnSoftmaxConst>{});
+                    if constexpr (Is_dropout) {
+                        BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
+                            LAYOUT_SWITCH(params.layout, [&]{
+                                auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout, CompactVarlen, PhysicalHeadDim, PhysicalHeadDimV>;
+                                kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
                             });
-                        } else {
-                            launch(std::false_type{});
-                        }
+                        });
+                    } else {
+                        constexpr bool ReturnSoftmaxConst = false;
+                        LAYOUT_SWITCH(params.layout, [&]{
+                            auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout, CompactVarlen, PhysicalHeadDim, PhysicalHeadDimV>;
+                            kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
+                        });
+                    }
+                });
+            });
+        });
+#else
+        BOOL_SWITCH(has_alibi, Has_Alibi, [&]{
+            BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
+                BOOL_SWITCH(is_gqa, Is_GQA, [&] {
+                    constexpr int IsEvenKConst = true; // not used yet
+                    BOOL_SWITCH(is_swa, Is_local, [&] {
+                        LAYOUT_SWITCH(params.layout, [&]{
+                            auto launch = [&](auto return_softmax_const) {
+                                constexpr bool ReturnSoftmaxConst = decltype(return_softmax_const)::value;
+                                auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout, CompactVarlen, PhysicalHeadDim, PhysicalHeadDimV>;
+                                if (smem_size >= 64 * 1024) {
+                                    HIP_CHECK(hipFuncSetAttribute(
+                                        (const void*)(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+                                }
+                                kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
+                            };
+                            if constexpr (Is_dropout) {
+                                BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
+                                    launch(std::integral_constant<bool, ReturnSoftmaxConst>{});
+                                });
+                            } else {
+                                launch(std::false_type{});
+                            }
+                        });
                     });
                 });
             });
         });
-    });
 #endif // end of BUILD_ASM
+    });
 }
 
 
@@ -519,7 +539,7 @@ void run_mha_fwd_hdim32(Flash_fwd_params &params, hipStream_t stream) {
     int seq_len = params.seqlen_q;
     if (params.p_dropout < 1.f) {
         BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 32, 32, 32, 32, 1, false, false, T>, true, Is_causal>(params, stream);
+            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 32, 32, 32, 32, 2, false, false, T>, true, Is_causal>(params, stream);
         });
     } else {
         constexpr bool Is_dropout = false;
@@ -529,13 +549,83 @@ void run_mha_fwd_hdim32(Flash_fwd_params &params, hipStream_t stream) {
                 return;
             }
             if(seq_len < 64)
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim,  32, 32, 32, 32, 32, 1, false, false, T>, Is_dropout, Is_causal>(params, stream);
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim,  32, 32, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
             else if(seq_len < 128)
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 32, 32, 32, 32, 1, false, false, T>, Is_dropout, Is_causal>(params, stream);
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 32, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
             else if(seq_len < 256)
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 32, 32, 32, 32, 1, false, false, T>, Is_dropout, Is_causal>(params, stream);
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 32, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
             else
-                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 32, 32, 32, 32, 1, false, false, T>, Is_dropout, Is_causal>(params, stream);
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 32, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
+        });
+    }
+#endif
+}
+
+// Common parameter preparation; tile selection belongs to each head-dim launcher.
+template<int PhysicalHeadDim, int ComputeDim>
+bool prepare_mha_fwd_native(Flash_fwd_params& params) {
+    static_assert(PhysicalHeadDim >= 32 && PhysicalHeadDim % 8 == 0);
+    static_assert(ComputeDim % 32 == 0 && PhysicalHeadDim <= ComputeDim &&
+                  PhysicalHeadDim > ComputeDim - 32);
+    const int arch = getArch();
+    if (params.d != PhysicalHeadDim || params.d_value != PhysicalHeadDim ||
+        (arch != 936 && arch != 938) || params.is_e4m3 || params.is_e5m2 ||
+        (params.layout != 0 && params.layout != 1) || params.seqused_k != nullptr ||
+        params.attn_mask != nullptr || params.padding_mask != nullptr ||
+        params.block_table != nullptr || params.leftpad_k != nullptr ||
+        params.softcap != 0.f || !(params.p_dropout > 0.f && params.p_dropout <= 1.f)) {
+        std::fprintf(stderr, "[flash-attn] native headdim=%d requires gfx936/gfx938, "
+                     "matching fp16/bf16 Q/K/V, BHSD/BSHD, regular dense/varlen "
+                     "attention, no softcap, and p_dropout expressed as keep probability\n",
+                     PhysicalHeadDim);
+        std::abort();
+    }
+    if (params.b == 0 || params.seqlen_q == 0) return false;
+    params.d_rounded = ComputeDim;
+    params.d_value_rounded = ComputeDim;
+    params.num_splits = 1;
+    if (params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr) {
+        params.is_seqlens_k_cumulative = true;
+    }
+    if (params.is_causal) params.window_size_right = 0;
+    return true;
+}
+
+template<typename T>
+void run_mha_fwd_hdim40(Flash_fwd_params &params, hipStream_t stream) {
+#ifndef HEADDIM_128_ONLY
+    constexpr int PhysicalHeadDim = 40;
+    constexpr int Headdim = 64;
+    if (!prepare_mha_fwd_native<PhysicalHeadDim, Headdim>(params)) return;
+    int seq_len = params.seqlen_q;
+    if (params.p_dropout < 1.f) {
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 128, 32, 32, 32, 2, false, false, T>, true, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+        });
+    } else {
+        constexpr bool Is_dropout = false;
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            // gfx936 causal D64 uses WaveM16 for small grids, bounded by the measured CTA range.
+            if constexpr (Is_causal) {
+                if (seq_len > 64 && seq_len <= 2048 &&
+                    params.h == params.h_k && params.layout == 1 &&
+                    getArch() == 936) {
+                    const auto& device = DeviceProperties<
+                        Flash_fwd_kernel_traits<Headdim, Headdim, 128, 128, 32, 32, 32, 2, false, false, T>,
+                        FAFUNC::FORWARD>::GetInstance();
+                    const long long row_ctas =
+                        static_cast<long long>(params.b) * params.h * ((seq_len + 127) / 128);
+                    if (row_ctas <= 2LL * device.cu_count) {
+                        run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 128, 32, 16, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+                        return;
+                    }
+                }
+            }
+            if (seq_len <= 64 && params.seqlen_k <= 64 && getArch() == 936) {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 64, 32, 16, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+                return;
+            }
+            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 128, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
         });
     }
 #endif
@@ -574,6 +664,58 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, hipStream_t stream) {
                 return;
             }
             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 128, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal>(params, stream);
+        });
+    }
+#endif
+}
+
+template<typename T>
+void run_mha_fwd_hdim72(Flash_fwd_params &params, hipStream_t stream) {
+#ifndef HEADDIM_128_ONLY
+    constexpr int PhysicalHeadDim = 72;
+    constexpr int Headdim = 96;
+    if (!prepare_mha_fwd_native<PhysicalHeadDim, Headdim>(params)) return;
+    bool is_sm8x = 1;
+    if (params.p_dropout < 1.f) {
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 64, 32, 32, 32, 2, false, false, T>, true, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+        });
+    } else {
+        constexpr bool Is_dropout = false;
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            if constexpr(!Is_causal) {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 64, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            } else if (params.seqlen_q >= 512 && params.seqlen_k >= 512) {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 128, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            } else {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 64, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            }
+        });
+    }
+#endif
+}
+
+template<typename T>
+void run_mha_fwd_hdim80(Flash_fwd_params &params, hipStream_t stream) {
+#ifndef HEADDIM_128_ONLY
+    constexpr int PhysicalHeadDim = 80;
+    constexpr int Headdim = 96;
+    if (!prepare_mha_fwd_native<PhysicalHeadDim, Headdim>(params)) return;
+    bool is_sm8x = 1;
+    if (params.p_dropout < 1.f) {
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 64, 32, 32, 32, 2, false, false, T>, true, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+        });
+    } else {
+        constexpr bool Is_dropout = false;
+        BOOL_SWITCH(params.is_causal, Is_causal, [&] {
+            if constexpr(!Is_causal) {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 64, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            } else if (params.seqlen_q >= 512 && params.seqlen_k >= 512) {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 128, 128, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            } else {
+                run_flash_fwd<Flash_fwd_kernel_traits<Headdim, Headdim, 64, 64, 32, 32, 32, 2, false, false, T>, Is_dropout, Is_causal, PhysicalHeadDim, PhysicalHeadDim>(params, stream);
+            }
         });
     }
 #endif

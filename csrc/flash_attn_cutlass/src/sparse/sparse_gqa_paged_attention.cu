@@ -6,13 +6,13 @@
 #include "sparse_gqa_paged_attention.h"
 
 namespace {
-template <int Parts>
-__global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_small_kernel(
-    const float *partial, const float *partial_lse, at::BFloat16 *out, int64_t state_rows, int dim,
-    int64_t heads, int64_t os0, int64_t os1) {
-#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+constexpr int kDirectCheckHeads = 4;
+
+template <int Parts, bool PreserveBadQK>
+__device__ __forceinline__ void merge_small_head(
+    const float *partial, const float *partial_lse, at::BFloat16 *out, int64_t row,
+    int64_t state_rows, int dim, int64_t heads, int64_t os0, int64_t os1) {
     const int lane = threadIdx.x;
-    const int64_t row = blockIdx.x;
     float logs[Parts], values[Parts][4];
 #pragma unroll
     for (int s = 0; s < Parts; ++s) {
@@ -21,6 +21,17 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_small_ker
         for (int c = 0; c < 4; ++c) {
             const int d = lane + c * 64;
             values[s][c] = d < dim ? partial[(int64_t(s) * state_rows + row) * dim + d] : 0;
+        }
+    }
+    if constexpr (PreserveBadQK) {
+        bool invalid = false;
+#pragma unroll
+        for (int s = 0; s < Parts; ++s) invalid |= isnan(logs[s]);
+        if (invalid) {
+            auto* dest = out + (row / heads) * os0 + (row % heads) * os1;
+#pragma unroll
+            for (int d = lane; d < dim; d += 64) dest[d] = at::BFloat16(0.0f);
+            return;
         }
     }
     float peak = -INFINITY;
@@ -44,13 +55,33 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_small_ker
         if (d < dim)
             out[(row / heads) * os0 + (row % heads) * os1 + d] = at::BFloat16(acc * inverse);
     }
+}
+
+template <int Parts, bool PreserveBadQK = false, bool CheckDirectOutput = false>
+__global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_small_kernel(
+    const float *partial, const float *partial_lse, at::BFloat16 *out, int64_t state_rows, int dim,
+    int64_t heads, int64_t os0, int64_t os1) {
+#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+    if constexpr (CheckDirectOutput) {
+        // G4/G8 share the same schedule within each group of four heads.
+        const int64_t first = int64_t(blockIdx.x) * kDirectCheckHeads;
+        if (__float_as_int(partial_lse[first]) == sparse_gqa_paged_detail::kPagedDirectOutputLseBits)
+            return;
+#pragma unroll 1
+        for (int head = 0; head < kDirectCheckHeads; ++head)
+            merge_small_head<Parts, PreserveBadQK>(
+                partial, partial_lse, out, first + head, state_rows, dim, heads, os0, os1);
+    } else {
+        merge_small_head<Parts, PreserveBadQK>(
+            partial, partial_lse, out, blockIdx.x, state_rows, dim, heads, os0, os1);
+    }
 #endif
 }
 
 // Parallelize both output dimensions and split reduction for small state grids.
 // Each wave handles 16 columns with four independent split accumulators, so
 // large split counts do not serialize every column through all 128 states.
-template <int Parts>
+template <int Parts, bool PreserveBadQK = false>
 __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiled_kernel(
     const float *partial, const float *partial_lse, at::BFloat16 *out, int64_t state_rows, int dim,
     int64_t heads, int64_t os0, int64_t os1) {
@@ -67,6 +98,16 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiled_ker
         const int s = g + i * 4;
         logs[i] = partial_lse[int64_t(s) * state_rows + row];
         values[i] = d < dim ? partial[(int64_t(s) * state_rows + row) * dim + d] : 0;
+    }
+    if constexpr (PreserveBadQK) {
+        bool invalid = false;
+#pragma unroll
+        for (int i = 0; i < per_lane; ++i) invalid |= isnan(logs[i]);
+        if (__ballot(invalid) != 0) {
+            if (g == 0 && d < dim)
+                out[(row / heads) * os0 + (row % heads) * os1 + d] = at::BFloat16(0.0f);
+            return;
+        }
     }
     float peak = -INFINITY;
 #pragma unroll
@@ -131,14 +172,15 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiny32_ke
 } // namespace
 
 // ---- Shared merge launchers used by both precision paths ----
-void sparse_gqa_paged_detail::launch_merge(const float *partial, const float *lse,
+template <bool PreserveBadQK>
+static void launch_merge_impl(const float *partial, const float *lse,
                                            at::BFloat16 *out, int64_t rows, int64_t heads,
                                            int splits, int64_t os0, int64_t os1,
                                            hipStream_t stream) {
     using namespace sparse_attention_detail;
     if (splits < 16) {
 #define SMALL(P)                                                                                   \
-    sparse_gqa_paged_attention_merge_small_kernel<P><<<checked_grid_extent(rows *heads), 64, 0, stream>>>(   \
+    sparse_gqa_paged_attention_merge_small_kernel<P, PreserveBadQK><<<checked_grid_extent(rows *heads), 64, 0, stream>>>(   \
         partial, lse, out, rows * heads, 256, heads, os0, os1)
         switch (splits) {
         case 2: {
@@ -158,7 +200,7 @@ void sparse_gqa_paged_detail::launch_merge(const float *partial, const float *ls
     } else {
         const dim3 grid(checked_grid_extent(rows * heads), 16);
 #define TILED(P)                                                                                   \
-    sparse_gqa_paged_attention_merge_tiled_kernel<P>                                               \
+    sparse_gqa_paged_attention_merge_tiled_kernel<P, PreserveBadQK>                                               \
         <<<grid, 64, 0, stream>>>(partial, lse, out, rows * heads, 256, heads, os0, os1)
         switch (splits) {
         case 16: {
@@ -176,6 +218,30 @@ void sparse_gqa_paged_detail::launch_merge(const float *partial, const float *ls
         }
 #undef TILED
     }
+}
+
+void sparse_gqa_paged_detail::launch_merge(const float *partial, const float *lse,
+                                          at::BFloat16 *out, int64_t rows, int64_t heads,
+                                          int splits, int64_t os0, int64_t os1, hipStream_t stream) {
+    launch_merge_impl<false>(partial, lse, out, rows, heads, splits, os0, os1, stream);
+}
+
+void sparse_gqa_paged_detail::launch_merge_with_nan_lse(const float *partial, const float *lse,
+                                                 at::BFloat16 *out, int64_t rows, int64_t heads,
+                                                 int splits, int64_t os0, int64_t os1,
+                                                 hipStream_t stream, bool check_direct_output) {
+    if (check_direct_output) {
+        const int64_t row_heads = rows * heads;
+        const dim3 grid(sparse_attention_detail::checked_grid_extent(row_heads / kDirectCheckHeads));
+        if (splits == 4)
+            sparse_gqa_paged_attention_merge_small_kernel<4, true, true><<<grid, 64, 0, stream>>>(
+                partial, lse, out, row_heads, 256, heads, os0, os1);
+        else
+            sparse_gqa_paged_attention_merge_small_kernel<2, true, true><<<grid, 64, 0, stream>>>(
+                partial, lse, out, row_heads, 256, heads, os0, os1);
+        return;
+    }
+    launch_merge_impl<true>(partial, lse, out, rows, heads, splits, os0, os1, stream);
 }
 
 void sparse_gqa_paged_detail::launch_merge_tiny32(

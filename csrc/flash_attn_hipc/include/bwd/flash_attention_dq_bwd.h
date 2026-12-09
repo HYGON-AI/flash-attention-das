@@ -68,7 +68,7 @@
 #endif
 
 template<class Element, class ElementAccum, bool Is_dropout, bool Is_causal , bool Is_local, bool Is_even_MN, bool Is_even_store_M, bool Is_even_K, bool Is_first, bool Is_last, bool Seq_parallel,  int kBlockM_, int kBlockN_, int K, int K_v, int kBlockK_, int WARP_M_, int WARP_N_, int STAGES, int USE_BSHD_LAYOUT, typename Params>
-__forceinline__ __device__ void compute_dq_1colblock(Params &params, int bidb, int bidh, int m_block
+__forceinline__ __device__ void compute_dq_1colblock_legacy(Params &params, int bidb, int bidh, int m_block
     ) {
 #ifdef DEBUGING
     ElementAccum * kq_ptr = static_cast<ElementAccum*>(params.kq_ptr);
