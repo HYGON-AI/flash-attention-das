@@ -1,0 +1,441 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+name: FlashAttention CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  pull_request_target:
+    branches: [main]
+    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pipeline:
+        description: Pipeline to run
+        type: choice
+        options: [pr, nightly]
+        default: pr
+
+permissions:
+  contents: read
+
+concurrency:
+  # Fork pull_request events and unrelated labels must not cancel an approved run.
+  group: >-
+    ${{ (github.event_name == 'push' || inputs.pipeline == 'nightly')
+        && format('flashattn-nightly-{0}', github.ref)
+        || format('flashattn-ci-{0}-{1}', github.event.pull_request.number || github.ref,
+                  github.event_name == 'pull_request_target' && github.event.label.name || github.event_name) }}
+  cancel-in-progress: ${{ github.event_name != 'push' && inputs.pipeline != 'nightly' }}
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+
+jobs:
+  authorize:
+    name: Authorize CI
+    if: >
+      (github.event_name == 'workflow_dispatch' && inputs.pipeline == 'pr') ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request_target' &&
+       github.event.pull_request.head.repo.full_name != github.repository &&
+       github.event.label.name == 'run-hygon-ci')
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out trusted base for fork merge resolution
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Authorize and resolve the source commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_ACTOR: ${{ github.event.sender.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
+            permission="$(curl -fsS --retry 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/collaborators/${LABEL_ACTOR}/permission" \
+              | sed -n 's/.*"permission"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+            case "${permission}" in
+              admin|write) ;;
+              *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
+            esac
+
+            # Read the merge object without checking out fork code on the CPU runner.
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+            sha="$(git rev-parse FETCH_HEAD)"
+            head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+            if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+              echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+              exit 1
+            fi
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Build (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
+    needs: authorize
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: &hcu_image ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    strategy:
+      fail-fast: false
+      matrix:
+        version: &pr_versions ${{ fromJSON(vars.FLASHATTN_PR_MATRIX) }}
+    env:
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - &mark_workspace_safe
+        name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      # Shared by PR build, HCU test, and Nightly publish.
+      - &prepare_hcu_env
+        name: Prepare DTK and Python environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mode="$GITHUB_JOB"
+          case "${mode}" in
+            build|publish) ;;
+            test) source /opt/dtk/env.sh ;;
+            *) echo "Unknown HCU environment mode: ${mode}" >&2; exit 2 ;;
+          esac
+
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
+
+          python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          if [[ "${python_version}" != "${PY_VERSION}" ]]; then
+            echo "::error::Expected Python ${PY_VERSION}, found ${python_version}."
+            exit 1
+          fi
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+
+          pip_install() {
+            python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
+              --trusted-host "${PIP_TRUSTED_HOST}" "$@"
+          }
+
+          if [[ "${mode}" == publish ]]; then
+            export PIP_CONSTRAINT="${RUNNER_TEMP}/flashattn-pip-constraints.txt"
+            : > "${PIP_CONSTRAINT}"
+            printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\nPIP_CONSTRAINT=%s\n' \
+              "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" "${PIP_CONSTRAINT}" >> "${GITHUB_ENV}"
+            pip_install "torch==${TORCH_VERSION}"
+          else
+            pip_install "torch==${TORCH_VERSION}" triton
+            pip_install --no-deps vllm
+          fi
+
+          installer="$(mktemp)"
+          trap 'rm -f -- "${installer}"' EXIT
+          curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+            "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+          bash "${installer}"
+          source /opt/dtk/env.sh
+
+          if [[ "${mode}" == test ]]; then
+            pip_install optest
+          fi
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - &build_hcu_wheel
+        name: Build manylinux wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          source /opt/dtk/env.sh
+          bash ci_script/build_wheel_and_manylinux.sh
+          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
+          git rev-parse HEAD > dist/ci-merge-sha
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: &pr_wheel_artifact flashattn-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
+          path: |
+            dist/*manylinux*.whl
+            dist/ci-merge-sha
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  test:
+    name: Test (${{ matrix.runner.tag }} / DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
+    needs: [authorize, build]
+    runs-on: ${{ matrix.runner.label }}
+    timeout-minutes: 360
+    container:
+      image: *hcu_image
+      options: >-
+        --volume /opt/hyhal:/opt/hyhal:ro
+        --device /dev/kfd:/dev/kfd
+        --device /dev/dri:/dev/dri
+        --cap-add=SYS_PTRACE
+        --privileged
+        --shm-size 16g
+    strategy:
+      fail-fast: false
+      matrix:
+        version: *pr_versions
+        runner:
+          - { label: hygon-bw1100-4card, tag: bw1100 }
+          - { label: hygon-bw1000-4card, tag: bw1000 }
+    env:
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
+      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner.tag, matrix.version.dtk, matrix.version.torch, matrix.version.python) }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Download wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: *pr_wheel_artifact
+          path: dist
+
+      - name: Verify wheel provenance and name the optest branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          expected="$(cat dist/ci-merge-sha)"
+          actual="$(git rev-parse HEAD)"
+          if [[ "${expected}" != "${actual}" ]]; then
+            echo "::error::The wheel and the checked-out source were built from different commits."
+            exit 1
+          fi
+          git switch --create "ci-${{ matrix.runner.tag }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${{ strategy.job-index }}"
+
+      - *prepare_hcu_env
+
+      - name: Run operator tests
+        id: optest
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
+          python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
+          optest --op_name flashattn --test_mode all --test_dir "$GITHUB_WORKSPACE"
+
+      - name: Generate JUnit report
+        id: junit
+        if: always()
+        continue-on-error: true
+        shell: bash
+        run: python ci_script/optest_to_junit.py "$GITHUB_WORKSPACE" "$CI_NAME"
+
+      - name: Summarize test results
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          import xml.etree.ElementTree as ET
+          from html import escape
+          from pathlib import Path
+
+
+          def main():
+              name = os.environ["CI_NAME"]
+              report = Path(os.environ["GITHUB_WORKSPACE"]) / "tests" / f"{name}_flashattn_performance_output.xml"
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(f"## {name}\n\n")
+                  if not report.is_file():
+                      summary.write("No JUnit report was produced.\n")
+                      return
+
+                  suite = ET.parse(report).getroot()
+                  summary.write("| Result | Count |\n|---|---:|\n")
+                  for result in ("tests", "failures", "errors", "skipped"):
+                      summary.write(f"| {result} | {suite.get(result, '0')} |\n")
+
+                  failed_cases = [
+                      case.get("name", "") for case in suite.iter("testcase")
+                      if case.find("failure") is not None or case.find("error") is not None
+                  ]
+                  if failed_cases:
+                      summary.write("\n<details><summary>Failed cases</summary>\n\n")
+                      for case in failed_cases:
+                          summary.write(f"- <code>{escape(case)}</code>\n")
+                      summary.write("\n</details>\n")
+
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Upload test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashattn-test-${{ env.CI_NAME }}
+          path: tests/${{ env.CI_NAME }}_flashattn_performance_output.xml
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 7
+
+      - name: Mark operator-test failure
+        if: always() && (steps.optest.outcome == 'failure' || steps.junit.outcome == 'failure')
+        shell: bash
+        run: exit 1
+
+  ci-gate:
+    name: CI Gate
+    needs: [authorize, build, test]
+    if: ${{ !cancelled() && needs.authorize.result != 'skipped' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    steps:
+      - name: Require authorization, builds and tests to pass
+        shell: bash
+        env:
+          AUTHORIZE_RESULT: ${{ needs.authorize.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          printf 'Authorization: %s\nBuild wheels:  %s\nOperator tests: %s\n' \
+            "${AUTHORIZE_RESULT}" "${BUILD_RESULT}" "${TEST_RESULT}"
+          [[ "${AUTHORIZE_RESULT}" == success && "${BUILD_RESULT}" == success && "${TEST_RESULT}" == success ]]
+
+  cleanup-label:
+    name: Cleanup CI label
+    needs: ci-gate
+    if: >
+      !cancelled() && needs.ci-gate.result != 'skipped' &&
+      github.event_name == 'pull_request_target' &&
+      github.event.label.name == 'run-hygon-ci'
+    runs-on: hygon-cpu
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Remove run-hygon-ci label
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/run-hygon-ci")"
+          if [[ "${status}" != 200 && "${status}" != 204 && "${status}" != 404 ]]; then
+            echo "::error::Removing run-hygon-ci returned HTTP ${status}."
+            exit 1
+          fi
+
+  publish:
+    name: Publish (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
+    if: >
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.pipeline == 'nightly'))
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      image: *hcu_image
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(vars.FLASHATTN_NIGHTLY_MATRIX) }}
+    env:
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4.4.0
+        with:
+          persist-credentials: false
+
+      - *mark_workspace_safe
+      - *prepare_hcu_env
+      - *build_hcu_wheel
+
+      - name: Repair the wheel for DevPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
+          CIUpload REPAIR \
+            --dtk_version "${DTK_VERSION//./}" \
+            --torch_version "${TORCH_VERSION}" \
+            --git_commit "$(git rev-parse --short=6 HEAD)" \
+            --outputdir output \
+            -f dist/*manylinux*.whl
+          test -f output/*.whl
+
+      - name: Publish wheel to DevPI
+        shell: bash
+        env:
+          PYPI_NIGHTLY_PASSWORD: ${{ secrets.PYPI_NIGHTLY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${PYPI_NIGHTLY_PASSWORD:?missing PYPI_NIGHTLY_PASSWORD secret}"
+          CIUpload NIGHTLY \
+            --devpi_url "${PYPI_URL}" \
+            --password "${PYPI_NIGHTLY_PASSWORD}" \
+            --dtk_version "${DTK_VERSION//./}" \
+            -f output/*.whl \
+            --record
+
+      - name: Upload published wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: flashattn-dtk${{ matrix.version.dtk }}-torch${{ matrix.version.torch }}-py${{ matrix.version.python }}
+          path: output/*.whl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
+      - name: Cleanup build tree
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- build dist output flash_attn.egg-info
+          if [[ -n "${PIP_CONSTRAINT:-}" ]]; then rm -f -- "${PIP_CONSTRAINT}"; fi
