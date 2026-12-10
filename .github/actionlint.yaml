@@ -1,0 +1,6 @@
+self-hosted-runner:
+  labels:
+    - hygon-cpu
+    - hygon-build
+    - hygon-bw1100-4card
+    - hygon-bw1000-4card
