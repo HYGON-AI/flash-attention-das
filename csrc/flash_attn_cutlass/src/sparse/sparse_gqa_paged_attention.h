@@ -76,6 +76,8 @@ __device__ __forceinline__ float paged_xor16(float value) {
 constexpr int kGroup = 12;
 constexpr int kPagedRouteWaves = 4;
 constexpr int kPagedSummaryWaves = 4;
+constexpr int kGfx936TunedCUs = 80;
+constexpr int kG8CompactIndexSlots = 512;
 
 inline bool gfx936_tiny_four_wave_grid(int64_t programs, int64_t tiles) {
     return programs <= 2 && tiles >= 128 && tiles <= 256;
@@ -91,6 +93,76 @@ inline int gfx936_four_wave_splits(int64_t programs, int64_t tiles, int64_t devi
     while (splits * 2 <= cap && programs <= device_cus / (splits * 2))
         splits *= 2;
     return splits;
+}
+
+inline int paged_one_wave_splits(int64_t programs, int64_t tiles, int64_t device_cus,
+                                bool native_fp8_arch) {
+    const bool populated = programs >= device_cus;
+    const int64_t cap = std::min<int64_t>(populated ? 8 : 64, std::max<int64_t>(1, tiles / 2));
+    int splits = 1;
+    if (native_fp8_arch && populated && programs <= 4 * device_cus) {
+        // Round up to fill eight CTA waves per CU on neighboring grid sizes.
+        const int64_t target = 1 + (8 * device_cus - 1) / programs;
+        while (splits < target && splits * 2 <= cap)
+            splits *= 2;
+    } else {
+        const int64_t target = (populated ? 32 : 8) * device_cus;
+        while (splits * 2 <= cap && programs <= target / (splits * 2))
+            splits *= 2;
+    }
+    return splits;
+}
+
+inline int paged_four_wave_splits(int64_t programs, int64_t tiles) {
+    const int64_t cap = std::min<int64_t>(32, std::max<int64_t>(1, tiles / 4));
+    const int64_t target = 1 + 127 / programs;
+    int splits = 1;
+    while (splits < target && splits * 2 <= cap)
+        splits *= 2;
+    return splits;
+}
+
+struct SmallGroupPagedSchedule {
+    int splits;
+    bool four_waves;
+    bool check_split_density;
+    bool trim_masked_tiles;
+};
+
+inline SmallGroupPagedSchedule choose_small_group_paged_schedule(
+    int64_t rows, int64_t kv_heads, int64_t index_slots, int device_cus,
+    const int (&grid_limits)[3], bool arch936, bool one_wave, bool e4_g8) {
+    const int64_t programs = rows * kv_heads;
+    const int64_t tiles = (index_slots + 15) / 16;
+    const bool tuned_gfx936 = arch936 && device_cus == kGfx936TunedCUs;
+    const bool wide = tiles >= 128 && tiles <= 256;
+    // Include the final tile when the 512-slot input has a padded tail.
+    const bool compact = tiles >= kG8CompactIndexSlots / 16 && tiles <= kG8CompactIndexSlots / 16 + 1;
+    const bool use_shared_schedule = tuned_gfx936 && e4_g8 &&
+        ((compact && programs <= 1024) || (wide && programs > device_cus && programs < 512));
+    const int four_splits = use_shared_schedule
+        ? (one_wave ? 0 : paged_four_wave_splits(programs, tiles))
+        : (arch936 && wide ? gfx936_four_wave_splits(programs, tiles, device_cus) : 0);
+    const bool four_waves = four_splits > 0 && rows <= grid_limits[0] &&
+        kv_heads <= grid_limits[1] && four_splits <= grid_limits[2];
+    int splits = four_waves ? four_splits : 1;
+    if (!four_waves) {
+        if (use_shared_schedule) {
+            splits = paged_one_wave_splits(programs, tiles, device_cus, false);
+        } else {
+            while (splits < 16 && programs <= int64_t(device_cus) / (2 * splits) &&
+                   index_slots / (2 * splits) >= 128)
+                splits *= 2;
+        }
+    }
+    // Extra partitions hide latency when the mid-size grid has long index rows.
+    const bool check_split_density = tuned_gfx936 && !four_waves && wide &&
+        programs >= 512 && programs <= 2048;
+    if (check_split_density)
+        splits = programs <= 1024 ? 4 : 2;
+    const bool trim_masked_tiles = tuned_gfx936 && e4_g8 && four_waves && wide &&
+        programs > 4 && programs <= device_cus;
+    return {splits, four_waves, check_split_density, trim_masked_tiles};
 }
 
 // ---- Shared cross-TU merge declarations; definitions exist once in the main CU ----
@@ -679,6 +751,42 @@ __device__ __forceinline__ void paged_load_lane_bases(
     }
 }
 
+#if defined(__gfx936__)
+struct PagedTileRange {
+    int first;
+    int count;
+};
+
+// Four waves prove the bounds before excluding any masked slots. Sampling
+// either end only decides whether the full scan is worthwhile.
+__device__ __forceinline__ PagedTileRange find_unmasked_paged_tile_range(
+    const int32_t *row_indices, int width, int tile_count, int lane, int wave) {
+    if (row_indices[16] >= 0 && row_indices[(width / 16 - 1) * 16] >= 0)
+        return {0, tile_count};
+
+    constexpr int Waves = 4;
+    int local_first = tile_count;
+    int local_end = 0;
+    for (int start = wave * 64; start < width; start += Waves * 64) {
+        const int slot = start + lane;
+        const uint64_t active = __ballot(slot < width && row_indices[slot] >= 0);
+        if (active) {
+            local_first = min(local_first, (start + __builtin_ctzll(active)) / 16);
+            local_end = (start + 63 - __clzll(active)) / 16 + 1;
+        }
+    }
+    __shared__ int first_tile[Waves], end_tile[Waves];
+    if (lane == 0) {
+        first_tile[wave] = local_first;
+        end_tile[wave] = local_end;
+    }
+    __syncthreads();
+    const int first = min(min(first_tile[0], first_tile[1]), min(first_tile[2], first_tile[3]));
+    const int end = max(max(end_tile[0], end_tile[1]), max(end_tile[2], end_tile[3]));
+    return {first, max(0, end - first)};
+}
+#endif
+
 // One wave needs no LDS merge; gfx936 BF16/small-FP8 use four-wave token partitioning.
 // Reuse each K/V tile across Group query heads in the same 16-row MMAC tile.
 // FP8 and split kernels take the tuned metadata path; Ahead adds lookahead to
@@ -697,7 +805,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     int64_t os1, int splits, const float *k_scale_ptr, const float *v_scale_ptr,
     PageLookup page_lookup, const int32_t *row_tile_counts,
     const int32_t *mixed_route = nullptr, const int32_t *ordered_indices = nullptr,
-    uint8_t *bf16_retry = nullptr) {
+    uint8_t *bf16_retry = nullptr, bool trim_masked_tiles = false) {
 #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
     static_assert(Routing == 0 || (Waves == 1 && !Split && Grid3D && !TileRows),
                   "dynamic route requires the unsplit one-wave 3D path");
@@ -763,9 +871,20 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     bool is_split = Split;
     if constexpr (CheckSplitDensity) {
         static_assert(Cache::fp8 && Group != kGroup && Waves == 1 && Split);
-        // Most lightly populated rows have a masked suffix. This probe only
-        // selects a schedule: the direct path still visits every slot.
-        is_split = request_valid && indices[row * is0 + (topk * 3) / 4 - 1] >= 0;
+        // This probe only selects a schedule. Direct output still visits every slot.
+        if constexpr (Group == 8 && !Cache::e5) {
+            // Sample four regions so a gap at one slot cannot serialize a
+            // widely spread row. Up to eight CTAs per CU, probe the tile ending
+            // at 3/4 of the 512-slot prefix. For larger grids, probe after it.
+            const int first_band = rows * kv_heads <= 8 * kGfx936TunedCUs
+                ? 3 * kG8CompactIndexSlots / 4 - 16 : kG8CompactIndexSlots;
+            const int64_t band = g == 0 ? first_band
+                : g == 3 ? (topk / 16 - 1) * 16 : (topk * (g + 1) / 64) * 16;
+            is_split = request_valid &&
+                __popcll(__ballot(indices[row * is0 + band + r] >= 0)) >= 4;
+        } else {
+            is_split = request_valid && indices[row * is0 + (topk * 3) / 4 - 1] >= 0;
+        }
         if (!is_split && split != 0) return;
     }
     const int64_t first_head = kv_head * Group;
@@ -785,6 +904,17 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
 #endif
     bool proved_prefix = false;
     int64_t slot_limit = topk;
+    int64_t tile_offset = 0;
+#if defined(__gfx936__)
+    if constexpr (Cache::fp8 && !Cache::e5 && Group == 8 && Waves == 4) {
+        if (trim_masked_tiles) {
+            const auto range = find_unmasked_paged_tile_range(
+                indices + row * is0, int(topk), int(tiles), lane, wave);
+            tile_offset = range.first;
+            tiles = range.count;
+        }
+    }
+#endif
     if constexpr (Cache::mixed_predecoded && Waves == 1 && !Split) {
         if (row_tile_counts) {
             int32_t row_work = row_tile_counts[row];
@@ -807,10 +937,11 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     static_assert(!FixedPagedLayout || (RowsPerCTA == 4 && Waves == 1 && !Split));
     const int row_splits = CheckSplitDensity && !is_split ? 1 : splits;
     const int shift = FixedPagedLayout ? 0 : __ffs(row_splits * Waves) - 1;
-    const TileIndex first = FixedPagedLayout ? 0 : ((split * Waves + wave) * tiles) >> shift;
+    const TileIndex first = FixedPagedLayout ? 0
+        : tile_offset + (((split * Waves + wave) * tiles) >> shift);
     const TileIndex last = FixedPagedLayout
         ? (static_cast<TileIndex>(topk) + 15) / 16
-        : ((split * Waves + wave + 1) * tiles) >> shift;
+        : tile_offset + (((split * Waves + wave + 1) * tiles) >> shift);
     // gfx938: FP8 and BF16 split kernels only; its BF16 unsplit (prefill)
     // kernel measured slower with these and keeps the per-tile form.
     // gfx936 group 12: every kernel. Lookahead costs its BF16 unsplit kernel
@@ -1882,23 +2013,10 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
     if constexpr (Cache::fp8 && !Cache::mixed_predecoded) {
         if (small_group_fp8 && (arch936 || (native_fp8_arch && !arch92a))) {
-            const int four_splits = arch936 && tiles >= 128 && tiles <= 256
-                ? gfx936_four_wave_splits(programs, tiles, device_cus) : 0;
-            const bool four_waves = four_splits > 0 && q.size(0) <= grid_limits[0] &&
-                k_cache.size(2) <= grid_limits[1] && four_splits <= grid_limits[2];
-            int splits = four_waves ? four_splits : 1;
-            if (!four_waves) {
-                // Split long rows only when the number of queries cannot fill the device.
-                while (splits < 16 && programs <= int64_t(device_cus) / (2 * splits) &&
-                       logical_indices.size(1) / (2 * splits) >= 128)
-                    splits *= 2;
-            }
-            // On an 80-CU gfx936, extra token partitions improve latency hiding
-            // on mid-size grids with about 2K to 4K selected slots.
-            const bool check_split_density = arch936 && device_cus == 80 && !four_waves &&
-                programs >= 512 && programs <= 2048 && tiles >= 128 && tiles <= 256;
-            if (check_split_density)
-                splits = programs <= 1024 ? 4 : 2;
+            const auto schedule = choose_small_group_paged_schedule(
+                q.size(0), k_cache.size(2), logical_indices.size(1), device_cus,
+                grid_limits, arch936, one_wave, !Cache::e5 && group == 8);
+            const int splits = schedule.splits;
             at::Tensor partial, lse;
             float *partial_ptr = nullptr, *lse_ptr = nullptr;
             if (splits > 1) {
@@ -1929,7 +2047,8 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     q.stride(1), cache_strides(k_cache), cache_strides(v_cache),
                     logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
                     splits, k_scale_ptr, v_scale_ptr, hytlass::FastDivmod(int(k_cache.size(1))),
-                    nullptr);
+                    /*row_tile_counts=*/nullptr, /*mixed_route=*/nullptr,
+                    /*ordered_indices=*/nullptr, /*bf16_retry=*/nullptr, schedule.trim_masked_tiles);
             };
             auto launch_for_group = [&](auto group_tag) {
                 auto launch_for_waves = [&](auto wave_tag) {
@@ -1938,10 +2057,10 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     else
                         launch_small_group(group_tag, wave_tag, std::false_type{}, std::false_type{});
                 };
-                if (check_split_density)
+                if (schedule.check_split_density)
                     launch_small_group(group_tag, std::integral_constant<int, 1>{},
                                        std::true_type{}, std::true_type{});
-                else if (four_waves)
+                else if (schedule.four_waves)
                     launch_for_waves(std::integral_constant<int, 4>{});
                 else
                     launch_for_waves(std::integral_constant<int, 1>{});
@@ -1954,7 +2073,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
             if (splits > 1) {
                 launch_merge_with_nan_lse(partial_ptr, lse_ptr, out.data_ptr<at::BFloat16>(),
                                           q.size(0), q.size(1), splits, out.stride(0),
-                                          out.stride(1), stream, check_split_density);
+                                          out.stride(1), stream, schedule.check_split_density);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
             }
             return out;
@@ -2193,7 +2312,6 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
 // ---- Family performance policy: choose waves and private splits without changing the API ----
     const bool target936 = arch936 && Cache::packed_nan;
     const bool tiny_target = target936 && gfx936_tiny_four_wave_grid(programs, tiles);
-    int splits = 1;
     // FP8 on gfx938/gfx92a: 129-tile tiny grids
     // favor four waves and smaller external merge fan-in. Keep V8
     // scheduling when the four-wave split CTAs exceed one per CU.
@@ -2205,29 +2323,8 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
         if (programs <= device_cus / four_splits)
             one_wave = false;
     }
-    if (one_wave) {
-        // Keep >=2 tiles per split. With enough base CTAs, cap merge fan-in
-        // while exposing more independent work; all choices use shape/device only.
-        const bool populated = programs >= device_cus;
-        const int64_t cap = std::min<int64_t>(populated ? 8 : 64, std::max<int64_t>(1, tiles / 2));
-        if (native_fp8_arch && populated && programs <= 4 * int64_t(device_cus)) {
-            // Fill eight CTA waves per CU, rounding split count upward.
-            // A floor budget underfills neighboring grids (e.g. 65/96/129).
-            const int64_t target = 1 + (8 * int64_t(device_cus) - 1) / programs;
-            while (splits < target && splits * 2 <= cap)
-                splits *= 2;
-        } else {
-            const int64_t target_ctas = (populated ? 32 : 8) * int64_t(device_cus);
-            while (splits * 2 <= cap && programs <= target_ctas / (splits * 2))
-                splits *= 2;
-        }
-    } else {
-        // Retain the measured four-wave split policy on gfx936 BF16.
-        const int64_t cap = std::min<int64_t>(32, std::max<int64_t>(1, tiles / 4));
-        const int64_t target = 1 + 127 / programs;
-        while (splits < target && splits * 2 <= cap)
-            splits *= 2;
-    }
+    int splits = one_wave ? paged_one_wave_splits(programs, tiles, device_cus, native_fp8_arch)
+                          : paged_four_wave_splits(programs, tiles);
     // E5 group-12 grids between two and four CTAs/CU: eight external
     // partitions increase partial/merge traffic without reducing main-kernel
     // latency. Four partitions won the paired full-interface sweep.
