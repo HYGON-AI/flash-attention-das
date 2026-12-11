@@ -269,8 +269,6 @@ __device__ __forceinline__ bool fixed_shift_cta_guard(
     TensorQ const& q, char* scratch, Params const& params,
     int bidb, int bidh, int m_block, int actual_seqlen_k, int remaining_q) {
     const FixedShiftWorkspaceLayout layout(params);
-    // The launcher allocates and fills per-tile BF16 score flags only on gfx936.
-#if defined(__gfx936__)
     if constexpr (CheckLongRange) {
         if (can_classify_bf16_score_range<HeadDim, Is_causal>(params)) {
             // D256 stores retry flags between the K/V bounds and the score flags.
@@ -278,7 +276,6 @@ __device__ __forceinline__ bool fixed_shift_cta_guard(
             return flags[(int64_t(bidb) * params.h + bidh) * layout.query_tiles + m_block] != 0.f;
         }
     }
-#endif
     static_assert(decltype(size<0>(q))::value * decltype(size<2>(q))::value == HeadDim / 4,
                   "The Q fragment must contain one quarter of each row per lane");
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
