@@ -1646,7 +1646,6 @@ def flash_attn_kvpacked_func(
         bhsd
     )
 
-
 def padding_bmhk(t):   # BMHK 
     batch, seqlen, nheads, dim = t.shape
     t_tmp = torch.nn.functional.pad(t.reshape(batch, seqlen, nheads*dim), (0, 32), 'constant', 0)[:,:,:-32].reshape(batch, seqlen, nheads, dim)
@@ -2252,7 +2251,6 @@ def flash_attn_varlen_func(
     assert not (layout != "bshd" and head_dim_qk == 192 and head_dim_v == 128),f"Only support bshd for qkdim 192 vdim 128"
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
-    dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
     real_window_size: Tuple[int, int]
     if window_size is None:
         real_window_size = (-1, -1)
@@ -2344,40 +2342,63 @@ def flash_attn_varlen_func(
         if q.dtype == torch.float8_e5m2:
             q=q.to(out.dtype)
         q_pa = q.reshape(bs, max_seqlen_q, nheads_q, head_dim_qk)
-        # PA expects 4D output metadata; keep the public 3D tensor and its storage.
         out_pa = out.view(bs, max_seqlen_q, nheads_q, head_dim_v)
-        if pa_layout==2 and  nheads_kv==1 and not use_mixed_pa_192_128:# bshd且khead=1时的特殊优化
-            flash_attn_cuda.paged_attention(out_pa,q_pa,k.permute(0, 2, 1, 3),v.permute(0, 2, 1, 3),
-                                            softmax_scale,block_table,seqused_k,alibi_slopes,"",q_descale,k_descale,v_descale,max_seqlen_k,s_aux,1,
-                                            real_window_size[0],real_window_size[1],causal)
-        else:
-            flash_attn_cuda.paged_attention(out_pa,q_pa,k,v,softmax_scale,block_table,
-                seqused_k,alibi_slopes,"",q_descale,k_descale,v_descale,max_seqlen_k,s_aux,pa_layout,
-                real_window_size[0],real_window_size[1],causal)
+        flash_attn_cuda.paged_attention(out_pa,q_pa,k,v,softmax_scale,block_table,
+            seqused_k,alibi_slopes,"",q_descale,k_descale,v_descale,max_seqlen_k,s_aux,pa_layout,
+            real_window_size[0],real_window_size[1],causal)
         return out
     use_kv_contiguous = (
         block_size == 64 and head_dim_qk == head_dim_v
     ) or use_b16_d192_contiguous_prefill or use_fp8_d192_d128_contiguous_prefill or (head_dim_qk==512 and block_size==32)
+    mixed_output = None
+    total_k = None
+    capturing = torch.cuda.is_current_stream_capturing()
+    kv_dtype = torch.bfloat16 if k.dtype == torch.float8_e5m2 else k.dtype
+    out_dtype = torch.bfloat16 if kv_dtype == torch.float8_e4m3fn else kv_dtype
+    if not capturing and block_size == 64 and head_dim_qk == head_dim_v:
+        from flash_attn.utils.paged_batch import plan_paged_batch, split_paged_batch
+
+        decode_prefix, prefill_k_prefix, sizes = plan_paged_batch(cu_seqlens_q, seqused_k)
+        num_decode, total_k, decode_max_k, prefill_max_k, prefill_max_q = sizes
+        if num_decode:
+            original_cu_q = cu_seqlens_q
+            decode, prefill = split_paged_batch(
+                q.to(kv_dtype), cu_seqlens_q, seqused_k, block_table,
+                decode_prefix, prefill_k_prefix, num_decode,
+            )
+            q_decode, decode_lengths, decode_table = decode
+            decode_out = torch.empty((num_decode, nheads_q, head_dim_v), device=q.device, dtype=out_dtype)
+            flash_attn_cuda.paged_attention(
+                decode_out.unsqueeze(1), q_decode.unsqueeze(1), k, v, softmax_scale,
+                decode_table, decode_lengths, alibi_slopes, "", None, None, None,
+                decode_max_k, s_aux, pa_layout, *real_window_size, causal,
+            )
+            if num_decode == total_q:
+                return decode_out if out is None else out.copy_(decode_out)
+            mixed_output = decode_out, original_cu_q, decode_prefix, out
+            q, seqused_k, block_table, cu_seqlens_q, cu_seqlens_k = prefill
+            max_seqlen_q, max_seqlen_k = prefill_max_q, prefill_max_k
+            out = None
+            use_kv_contiguous = True
     if use_kv_contiguous:
-        kv_dtype = k.dtype
-        if k.dtype == torch.float8_e5m2:
-            kv_dtype = torch.bfloat16
-        q=q.to(kv_dtype)
-        total_k = 0
-        if not torch.cuda.is_current_stream_capturing():
-            total_k = seqused_k.sum()
-        if total_k < 16384 : #total_k不设置最小值，Qwen2.5 7B 会出现core dump，是崩溃在框架侧，而不是fa中，原因不明
-            total_k = 16384 
-        kt = torch.zeros([total_k,nheads_kv,head_dim_qk],device = q.device,dtype=kv_dtype)
+        if total_k is None:
+            total_k = 0 if capturing else int(seqused_k.sum())
+        # 保留最小容量，避免 Qwen2.5 7B 在框架侧出现 core dump。
+        kv_capacity = max(total_k, 16384)
+        kt = torch.zeros((kv_capacity, nheads_kv, head_dim_qk), device=q.device, dtype=kv_dtype)
         vt = (torch.zeros_like(kt) if head_dim_qk == head_dim_v else
-              torch.zeros([total_k, nheads_kv, head_dim_v], device=q.device, dtype=kv_dtype))
-        cu_seqlens_k = torch.empty_like(cu_seqlens_q)
-        flash_attn_cuda.pagedkv_to_contiguouskv(kt,vt,k,v,block_table,seqused_k,cu_seqlens_k,max_seqlen_k,pa_layout)
-        k = kt
-        v = vt
+              torch.zeros((kv_capacity, nheads_kv, head_dim_v), device=q.device, dtype=kv_dtype))
+        if mixed_output is None:
+            cu_seqlens_k = torch.empty_like(cu_seqlens_q)
+        if max_seqlen_k > 0:
+            flash_attn_cuda.pagedkv_to_contiguouskv(
+                kt, vt, k, v, block_table.contiguous(), seqused_k.contiguous(),
+                cu_seqlens_k, max_seqlen_k, pa_layout,
+            )
+        k, v = kt, vt
         block_table = None
         seqused_k = None
-    q=q.to(k.dtype)
+    q = q.to(kv_dtype)
     out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.varlen_fwd(
         q,
         k,
@@ -2386,7 +2407,7 @@ def flash_attn_varlen_func(
         cu_seqlens_q,
         # cu_seqlens_k not used since we use seqused_k, but flash_api.cpp
         # still wants it so we pass all zeros
-        dummy_cu_seqlens_k if cu_seqlens_k is None else cu_seqlens_k,
+        torch.empty_like(cu_seqlens_q) if cu_seqlens_k is None else cu_seqlens_k,
         seqused_k,
         #leftpad_k,
         None,
@@ -2408,6 +2429,10 @@ def flash_attn_varlen_func(
         None,
         s_aux,
     )
+    if mixed_output is not None:
+        from flash_attn.utils.paged_batch import merge_paged_batch
+        decode_out, original_cu_q, decode_prefix, original_out = mixed_output
+        out = merge_paged_batch(decode_out, out, original_cu_q, decode_prefix, original_out)
     return out if not return_softmax_lse else (out, softmax_lse, S_dmask)
 
 hg_flash_attn_varlen_func = flash_attn_varlen_func

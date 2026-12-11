@@ -364,10 +364,6 @@ void run_flash_fwd_16x64_prefetch_fp8(Flash_fwd_params &params, cudaStream_t str
     });
 }
 
-
-
-
-
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal>
 void run_flash_fwd_16x64_prefetch_padding_mask(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(Kernel_traits::Share_Q_K_smem, "Share_Q_K_smem must be true");
