@@ -3177,6 +3177,34 @@ def sparse_gqa_paged_attn_fp8_func(
     return result if out is None else out
 
 
+def sparse_gqa_attention_backward(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    dout: torch.Tensor,
+    kv_blocks: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    q_blocks: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    mask: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """BF16 G8/D256 backward with FlexAttention's 64-token block metadata.
+
+    Q/K/out/dout use contiguous [1, H, S, 256]. V has the same logical
+    shape as K and token-major strides. LSE is FP32 in the log2 domain.
+    Each directional metadata tuple is (count, index, full_count, full_index)
+    with Int32 arrays. The reverse tuple is the transpose of the forward
+    tuple. Partial and full block lists must be unique and disjoint.
+    S must be a multiple of 64 up to 16384. The contiguous mask applies
+    only to partial blocks. Pass S*S bool entries or uint8 [1, S, S//8],
+    where bit (k % 8) in byte (k // 8) selects key k, low bit first.
+    Supply the raw forward output and zero dout for dummy-only queries.
+    """
+    return tuple(flash_attn_cuda.sparse_gqa_attention_backward(
+        q, k, v, out, lse, dout, kv_blocks, q_blocks, mask
+    ))
+
+
 def sparse_gqa_attn_func(
     q: torch.Tensor,
     k: torch.Tensor,

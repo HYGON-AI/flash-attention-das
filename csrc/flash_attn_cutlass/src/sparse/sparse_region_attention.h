@@ -11,9 +11,11 @@
 #include <type_traits>
 
 namespace sparse_region_detail {
+constexpr int kRegionHeadDim = 192;
+
 // Shared by prefill and decode; defined in sparse_region_attention.cu.
 void merge_internal_states(const at::Tensor &workspace, const at::Tensor &workspace_lse,
-    at::Tensor &out, at::Tensor &lse, int64_t state_rows, int dim, int parts, hipStream_t stream, bool vector_merge);
+    at::Tensor &out, at::Tensor &lse, int64_t state_rows, int parts, hipStream_t stream, bool vector_merge);
 inline bool region_native_fp8_enabled() {
     const char *value = std::getenv("FLASH_ATTENTION_REGION_NATIVE_FP8");
     return !value || std::strcmp(value, "0") != 0;
@@ -171,8 +173,8 @@ struct RegionWindowArgs : RegionArgs {
 };
 
 // Internal cross-translation-unit launchers; not Python/public APIs.
-void launch_prefill_bf16(RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim);
-void launch_decode_bf16(RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim);
+void launch_prefill_bf16(RegionArgs a, dim3 grid, hipStream_t stream);
+void launch_decode_bf16(RegionArgs a, dim3 grid, hipStream_t stream);
 
 // Prefill: int32 [valid:8 | physical:24]; decode: int64 [physical:32 | logical_start:32].
 struct RegionMeta { int64_t physical; int valid; };
@@ -187,9 +189,8 @@ __device__ __forceinline__ RegionMeta load_region(RegionArgs a, int64_t row, int
         return {meta&0xffffff,meta>=0 ? meta>>24 : 0};
     }
 }
-// PrefetchMeta splits load_region: the raw word is loaded a tile early and
-// decoded with the same layout. load_region stays whole because routing it
-// through decode_region changes the codegen of every other kernel.
+// PrefetchMeta loads the raw word one tile early. Keeping the other load inline
+// avoids perturbing code generation in non-prefetch kernels.
 template<bool Decode>
 using RegionWord = std::conditional_t<Decode, uint64_t, int32_t>;
 template<bool Decode>
@@ -246,7 +247,7 @@ std::vector<at::Tensor> run_region_attention(
                 "heads_per_group must be in [1,16]");
     TORCH_CHECK(k.dim() == 3 && k.sizes() == v.sizes() && k.size(1) == groups && k.size(2) == q.size(2),
                 "K/V must have matching [tokens, num_kv_groups, head_dim] shapes");
-    TORCH_CHECK(q.size(2) == 192,
+    TORCH_CHECK(q.size(2) == kRegionHeadDim,
                 "fa_sparse_attention_prefill/decode require head_dim == 192; got ", q.size(2));
     TORCH_CHECK(region > 0 && region <= 127, "region_size must be in [1,127]");
     check_device(packed, q, "packed_regions"); check_i32(counts, q, "region_counts");
@@ -313,64 +314,55 @@ std::vector<at::Tensor> run_region_attention(
         TORCH_CHECK(groups <= 65535 && parts <= 65535, "group/part grid exceeds device limits");
         const dim3 grid(checked_grid_extent(q.size(0)), static_cast<unsigned int>(groups),
                         static_cast<unsigned int>(parts));
-        launch(a, grid, stream, parts, int(q.size(2)));
+        launch(a, grid, stream);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         if (parts > 1) {
             sparse_region_detail::merge_internal_states(
                 workspace, workspace_lse, out, lse, q.size(0) * q.size(1),
-                q.size(2), parts, stream, vector_merge);
+                parts, stream, vector_merge);
         }
     }
     return {out, lse};
 }
 
-// InLaneV: words[3j+k] hold dims 12r+4k..12r+4k+3 of tile token g+4j.
-template<bool Masked, class Token>
-__device__ void region_fp8_load_lane_values(const RegionArgs &a, const Token (&tokens)[4],
-    int64_t group, int r, uint32_t (&words)[12]);
 // Operands for MMACs 4K..4K+3 (dims 12r+4K+b); element j is token g+4j.
 template<int K, bool Pair>
 __device__ void region_fp8_lane_values(const uint32_t (&words)[12],
     sparse_attention_detail::mmac::Half4 (&out)[4]);
-// InLaneV rows at base + tokens[j] * stride + 12r with 32-bit offsets.
-template<bool Masked, class Token>
-__device__ void region_fp8_load_lane_values32(const uint8_t *base, const Token (&tokens)[4],
-    uint32_t stride, int r, uint32_t (&words)[12]);
 
-// BF16 InLaneV mirrors the FP8 layout: values[3j+k] holds dims
-// 12r+4k..12r+4k+3 of tile token g+4j, 24 contiguous bytes per row.
-template<bool Masked, class Token>
-__device__ __forceinline__ void region_bf16_load_lane_values(const RegionArgs &a, const Token (&tokens)[4],
-    int64_t group, int r, sparse_attention_detail::mmac::Half4 (&values)[12]) {
-    using sparse_attention_detail::mmac::Half4;
+// Four tokens per lane, three words per token. A word holds four FP8 or BF16 elements.
+template<bool Masked, class Token, class Word>
+__device__ __forceinline__ void region_load_lane_values(const RegionArgs &a, const Token (&tokens)[4],
+    int64_t group, int r, Word (&values)[12]) {
+    using Element = std::conditional_t<std::is_same_v<Word, uint32_t>, uint8_t, at::BFloat16>;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const bool live = !Masked || tokens[j] >= 0;
         const int64_t offset = live ? int64_t(tokens[j]) * a.vs0 + group * a.vs1 + r * 12 : 0;
-        Half4 row[3] = {};
-        if (live)
-            __builtin_memcpy(row, __builtin_assume_aligned(static_cast<const at::BFloat16*>(a.v) + offset, 8), 24);
+        Word row[3] = {};
+        if (live) __builtin_memcpy(row, __builtin_assume_aligned(
+            static_cast<const Element*>(a.v) + offset, sizeof(Word)), sizeof(row));
         values[3 * j] = row[0];
         values[3 * j + 1] = row[1];
         values[3 * j + 2] = row[2];
     }
 }
-// Offset32 form: u24(token, stride_bytes) + 24r bytes from the SGPR group base.
-template<bool Masked, class Token>
-__device__ __forceinline__ void region_bf16_load_lane_values32(const uint8_t *base, const Token (&tokens)[4],
-    uint32_t stride, int r, sparse_attention_detail::mmac::Half4 (&values)[12]) {
-    using sparse_attention_detail::mmac::Half4;
+
+template<bool Masked, class Token, class Word>
+__device__ __forceinline__ void region_load_lane_values32(const uint8_t *base, const Token (&tokens)[4],
+    uint32_t stride, int r, Word (&values)[12]) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const bool live = !Masked || tokens[j] >= 0;
-        const uint32_t offset = __umul24(uint32_t(tokens[j]), stride) + uint32_t(r * 24);
-        Half4 row[3] = {};
-        if (live) __builtin_memcpy(row, __builtin_assume_aligned(base + uint64_t(offset), 8), 24);
+        const uint32_t offset = __umul24(uint32_t(tokens[j]), stride) + uint32_t(r * 3 * sizeof(Word));
+        Word row[3] = {};
+        if (!Masked || tokens[j] >= 0)
+            __builtin_memcpy(row, __builtin_assume_aligned(base + uint64_t(offset), sizeof(Word)), sizeof(row));
         values[3 * j] = row[0];
         values[3 * j + 1] = row[1];
         values[3 * j + 2] = row[2];
     }
 }
+
 // Operands for MMACs 4K..4K+3, i.e. dims 12r+4K+b; element j is token g+4j.
 // The selectors read the low/high halves of both tokens, so no conversion is
 // needed: the operands are the BF16 words already in registers.
@@ -395,6 +387,22 @@ __device__ __forceinline__ void region_bf16_lane_values(const sparse_attention_d
     __builtin_memcpy(out, packed, sizeof(packed));
 }
 
+// Full tiles optionally use a rebased window. Tails always read the original cache.
+template<bool Fp8KV, bool Masked, bool Offset32, bool InLaneV, class Token>
+__device__ __forceinline__ void region_tile_values(const RegionArgs &a, const uint8_t *base,
+    const Token (&tokens)[4], uint32_t stride, int64_t group, int r, int lane, int64_t vb,
+    bool live, RegionV4<Fp8KV> (&values)[12]) {
+    if constexpr (Offset32) {
+        region_load_lane_values32<Masked>(base, tokens, stride, r, values);
+    } else if constexpr (InLaneV) {
+        region_load_lane_values<Masked>(a, tokens, group, r, values);
+    } else {
+#pragma unroll
+        for (int d = 0; d < kRegionHeadDim / 16; ++d)
+            values[d] = (!Masked || live) ? region_load_v4<Fp8KV>(a.v, vb + d * 16 + (lane % 4) * 4) : RegionV4<Fp8KV>{};
+    }
+}
+
 // BF16 score and V loads for one tile: natural K plus shuffle, or Offset32
 // byte offsets; V is always the InLaneV layout.
 template<bool Masked, bool EarlyV, bool Offset32, class Token>
@@ -404,7 +412,7 @@ __device__ __forceinline__ void region_bf16_tile(const RegionArgs &a,
     const uint8_t *v_group, sparse_attention_detail::mmac::Float4 &score,
     sparse_attention_detail::mmac::Half4 (&values)[12]) {
     using namespace sparse_attention_detail::mmac;
-    constexpr int D = 192;
+    constexpr int D = kRegionHeadDim;
     const bool live = !Masked || natural_token >= 0;
     const Vec8 zero = {{0, 0, 0, 0}, {0, 0, 0, 0}};
     // Offset32: bytes from the SGPR group base; otherwise elements from a.k.
@@ -419,8 +427,8 @@ __device__ __forceinline__ void region_bf16_tile(const RegionArgs &a,
             return load8(static_cast<const at::BFloat16*>(a.k) + (kb + i * 32));
     };
     auto load_v = [&]() {
-        if constexpr (Offset32) region_bf16_load_lane_values32<Masked>(v_group, lane_tokens, uint32_t(a.vs0 * 2), r, values);
-        else region_bf16_load_lane_values<Masked>(a, lane_tokens, group, r, values);
+        if constexpr (Offset32) region_load_lane_values32<Masked>(v_group, lane_tokens, uint32_t(a.vs0 * 2), r, values);
+        else region_load_lane_values<Masked>(a, lane_tokens, group, r, values);
     };
     // EarlyV issues the independent V loads before the K window; the split
     // (Internal) kernels already do this through their own ordering.
@@ -504,6 +512,34 @@ __device__ __forceinline__ void region_accumulate_score(
     }
 }
 
+// Direct and rebased windows share the same 16-byte K layout.
+__device__ __forceinline__ void region_fp8_wide_qk(const void *base, uint32_t token, uint32_t stride,
+    int lane, int r, int g, const sparse_attention_detail::mmac::Words2 (&query_fp8)[6],
+    sparse_attention_detail::mmac::Float4 &score) {
+    using namespace sparse_attention_detail::mmac;
+    const uint32_t offset = __umul24(token, stride) + uint32_t(((lane & 1) << 1) + ((lane & 3) >> 1)) * 16u;
+    uint32_t block[3][4];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const uint8_t *ptr = static_cast<const uint8_t *>(base) + uint64_t(offset + uint32_t(64 * j));
+        __builtin_memcpy(block[j], __builtin_assume_aligned(ptr, 8), 16);
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        Words2 even{}, odd{};
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t low = block[j][w], high = block[j][w + 2];
+            const uint32_t share = (lane & 1) ? low : high;
+            const uint32_t peer = __builtin_amdgcn_mov_dpp(share, 0xb1, 0xf, 0xf, false);
+            even[w] = __shfl((lane & 1) ? peer : low, r * 4 + g, 64);
+            odd[w] = __shfl((lane & 1) ? high : peer, r * 4 + g, 64);
+        }
+        region_dot_fp8(query_fp8[j * 2], even, score);
+        region_dot_fp8(query_fp8[j * 2 + 1], odd, score);
+    }
+}
+
 // Keep consecutive 16-token denominator updates in the original accumulation order.
 __device__ __forceinline__ float region_window_denominator(sparse_attention_detail::mmac::Float4 p, float alpha,
                                                            float prior) {
@@ -543,7 +579,7 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
     constexpr bool UniformMeta = (Opt & kFp8UniformRegions) != 0;
     constexpr bool PrefetchMeta = !UniformMeta && FastRegion8 && (Opt & kFp8PrefetchMeta) != 0;
     constexpr bool Offset32 = FastRegion8 && InLaneV && (Opt & kFp8Offset32) != 0;
-    constexpr int D = 192;
+    constexpr int D = kRegionHeadDim;
     using namespace sparse_attention_detail::mmac;
     const int lane = threadIdx.x, r = lane % 16, g = lane / 16;
     constexpr bool ClusterDecode = Decode && UniformMeta;
@@ -573,7 +609,6 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
     const int64_t kv_len = Decode ? int64_t(a.seqlens[row]) : 0;
     const Vec8 zero = {{0, 0, 0, 0}, {0, 0, 0, 0}};
     const RegionK8<Fp8KV> zero_key{};
-    const RegionV4<Fp8KV> zero_value{};
     Vec8 query[D / 32];
     Float4 pv[D / 16];
 #pragma unroll
@@ -633,7 +668,7 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
         const int first=a.bounds[0], last=a.bounds[1];
         if (first>=0 && first<=last && last-first<a.regions) {
             full_origin=first*8;
-            full_ks=full_vs=192;
+            full_ks = full_vs = D;
             const int64_t group_offset=group*a.regions*1536;
             full_k_base=a.packed_k+group_offset;
             full_v_group=a.packed_v+group_offset;
@@ -649,18 +684,33 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
     if constexpr (AdaptiveDirect) {
         static_assert(!Decode && !Internal && FastRegion8 && Native && Offset32 && InLaneV);
         const int first_region = a.bounds[0], last_region = a.bounds[1];
-        // The ordered, bounded route consumes K and V in native MMAC fragment order.
+        // The bounded window consumes K and V in native MMAC fragment order.
         // The four KV groups share two equal scratch allocations. Each region stores K then V.
         const int groups_per_buffer = 2;
         const auto *window = group < groups_per_buffer ? a.packed_k : a.packed_v;
         const auto packed_group_k = window + (group % groups_per_buffer) * a.regions * 3072;
         const auto packed_group_v = packed_group_k + 1536;
-        const int64_t paired_slots = end & ~int64_t{1};
+        // Paired PV is dispatched only for at most 513 region slots.
+        constexpr bool paired = (Opt & kFp8PairedPv) != 0;
+        using IndexType = std::conditional_t<paired, int, int64_t>;
+        const IndexType paired_slots = IndexType(end) & ~IndexType{1};
         const int64_t capacity_regions = a.kv_capacity_tokens / 8;
-        for (int64_t chunk_slot = 0; chunk_slot < paired_slots; chunk_slot += 64) {
-            const int64_t member = chunk_slot + lane;
+        // Prefetch one 64-slot chunk. Validate the words before using any packed address.
+        int next_slot = -1;
+        if constexpr (paired) {
+            if (lane < paired_slots) next_slot = load_region_word<false>(a, meta_row, lane);
+        }
+        for (IndexType chunk_slot = 0; chunk_slot < paired_slots; chunk_slot += 64) {
+            const IndexType member = chunk_slot + lane;
             int word = -1;
-            if (member < paired_slots) word = load_region_word<false>(a, meta_row, member);
+            if constexpr (paired) {
+                word = next_slot;
+                next_slot = -1;
+                if (member + 64 < paired_slots)
+                    next_slot = load_region_word<false>(a, meta_row, member + 64);
+            } else if (member < paired_slots) {
+                word = load_region_word<false>(a, meta_row, member);
+            }
             // Word validity and the last physical token of an entire R8 must both be proved.
             constexpr bool use_packed = (Opt & kFp8MmacWindow) != 0;
             const unsigned id = unsigned(word) & 0x00ffffffu;
@@ -670,27 +720,21 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
                  (use_packed ? int(id) < first_region || int(id) > last_region : id >= capacity_regions));
             const uint64_t invalid_slots = __ballot(invalid);
             const int complete_slots = invalid_slots ? __builtin_ctzll(invalid_slots)
-                                                     : int(min(int64_t{64}, paired_slots - chunk_slot));
+                                                     : int(min(IndexType{64}, paired_slots - chunk_slot));
             const int tile_count = complete_slots >> 1;
 
             int t = 0;
             if constexpr (use_packed && (Opt & kFp8PairedPv) != 0) {
-                // Pair two QK tiles and preserve the FP8 probability scale of each 16-token tile.
+                // Compute each slot address once. K takes 8 lanes per region, V a half-wave.
+                const uint32_t relative = (id - uint32_t(first_region)) * 3072;
                 for (; t + 1 < tile_count; t += 2) {
                     Float4 scores[2] = {};
                     uint32_t k_off[2], v_off[2];
 #pragma unroll
                     for (int u = 0; u < 2; ++u) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx938__)
-                        const int w0 = __builtin_amdgcn_readlane(word, (t + u) * 2);
-                        const int w1 = __builtin_amdgcn_readlane(word, (t + u) * 2 + 1);
-#else
-                        const int w0 = __shfl(word, (t + u) * 2, 64), w1 = __shfl(word, (t + u) * 2 + 1, 64);
-#endif
-                        const uint32_t x0 = uint32_t((w0 & 0x00ffffff) - first_region) * 3072;
-                        const uint32_t x1 = uint32_t((w1 & 0x00ffffff) - first_region) * 3072;
-                        k_off[u] = (r < 8 ? x0 : x1) + g * 128 + (r & 7) * 16;
-                        v_off[u] = (g < 2 ? x0 : x1) + (lane & 31) * 16;
+                        const int slot = (t + u) * 2;
+                        k_off[u] = __shfl(relative, slot + (r >> 3), 64) + g * 128 + (r & 7) * 16;
+                        v_off[u] = __shfl(relative, slot + (g >> 1), 64) + (lane & 31) * 16;
                     }
 #pragma unroll
                     for (int j = 0; j < 3; ++j) {
@@ -703,24 +747,41 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
                             region_dot_fp8(query_fp8[2 * j + 1], Words2{key[2], key[3]}, scores[u]);
                         }
                     }
-                    float running_max[2], shift[2], alpha[2];
+
+                    // Load both V tiles ahead of the softmax and reuse them across the PV update.
+                    uint32_t v0[3][4], v1[3][4];
+#pragma unroll
+                    for (int j = 0; j < 3; ++j) {
+                        __builtin_memcpy(v0[j], __builtin_assume_aligned(packed_group_v + v_off[0] + j * 512, 16), 16);
+                        __builtin_memcpy(v1[j], __builtin_assume_aligned(packed_group_v + v_off[1] + j * 512, 16), 16);
+                    }
+                    float shift[2] = {maximum, maximum}, alpha[2] = {1.f, 1.f};
+                    float tile_max[2];
 #pragma unroll
                     for (int u = 0; u < 2; ++u) {
                         scores[u] *= score_scale;
                         const auto &s = scores[u];
-                        float m = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
-                        m = fmaxf(m, __shfl_xor(m, 16, 64));
-                        m = fmaxf(m, __shfl_xor(m, 32, 64));
-                        const float old = u == 0 ? maximum : running_max[0];
-                        m = fmaxf(m, old);
-                        running_max[u] = m;
-                        shift[u] = m == -INFINITY ? 0.f : m;
-                        alpha[u] = m == -INFINITY ? 1.f : region_exp2(old - shift[u]);
+                        tile_max[u] = fmaxf(fmaxf(s[0], s[1]), fmaxf(s[2], s[3]));
                     }
-                    if (__ballot(!(running_max[1] < INFINITY)))
-                        break;
-                    // A higher second maximum requires rescaling the first 16-token PV before adding the second.
-                    const bool rescale_between = __ballot(alpha[1] != 1.0f || running_max[0] != running_max[1]);
+                    // Skip cross-lane maxima and rescaling only if both tiles keep the previous maximum.
+                    float running_max[2] = {maximum, maximum};
+                    bool rescale_between = false, rescale_first = false;
+                    const bool unchanged = maximum >= tile_max[0] && maximum >= tile_max[1] && maximum > -INFINITY;
+                    if (__ballot(!unchanged)) {
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            float m = fmaxf(tile_max[u], __shfl_xor(tile_max[u], 16, 64));
+                            m = fmaxf(m, __shfl_xor(m, 32, 64));
+                            const float old = u == 0 ? maximum : running_max[0];
+                            m = fmaxf(m, old);
+                            running_max[u] = m;
+                            shift[u] = m == -INFINITY ? 0.f : m;
+                            alpha[u] = m == -INFINITY ? 1.f : region_exp2(old - shift[u]);
+                        }
+                        if (__ballot(!(running_max[1] < INFINITY))) break;
+                        rescale_between = __ballot(alpha[1] != 1.f || running_max[0] != running_max[1]);
+                        rescale_first = __ballot(alpha[0] != 1.f);
+                    }
                     Words2 p32;
 
 #pragma unroll
@@ -734,31 +795,23 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
                         p32[u] = region_window_probability(p, g);
                     }
                     maximum = running_max[1];
-                    if (__ballot(alpha[0] != 1.0f)) {
+                    if (rescale_first) {
 #pragma unroll
                         for (int n = 0; n < 12; ++n)
                             pv[n] *= alpha[0];
                     }
-                    // Share the final K32 instruction across both cases, four output columns at a time.
+                    // Handle all 12 accumulators under one wave-uniform rescaling branch.
+                    if (rescale_between) {
+#pragma unroll
+                        for (int n = 0; n < 12; ++n) {
+                            region_dot_fp8(Words2{p32[0], 0}, Words2{v0[n / 4][n % 4], 0}, pv[n]);
+                            pv[n] *= alpha[1];
+                        }
+                    }
                     const Words2 final_p{rescale_between ? 0u : p32[0], p32[1]};
 #pragma unroll
-                    for (int j = 0; j < 3; ++j) {
-                        uint32_t v0[4], v1[4];
-                        __builtin_memcpy(v0, __builtin_assume_aligned(packed_group_v + v_off[0] + j * 512, 16),
-                                         16);
-                        __builtin_memcpy(v1, __builtin_assume_aligned(packed_group_v + v_off[1] + j * 512, 16),
-                                         16);
-                        if (rescale_between) {
-#pragma unroll
-                            for (int n = 0; n < 4; ++n) {
-                                region_dot_fp8(Words2{p32[0], 0}, Words2{v0[n], 0}, pv[4 * j + n]);
-                                pv[4 * j + n] *= alpha[1];
-                            }
-                        }
-#pragma unroll
-                        for (int n = 0; n < 4; ++n)
-                            region_dot_fp8(final_p, Words2{v0[n], v1[n]}, pv[4 * j + n]);
-                    }
+                    for (int n = 0; n < 12; ++n)
+                        region_dot_fp8(final_p, Words2{v0[n / 4][n % 4], v1[n / 4][n % 4]}, pv[n]);
                 }
             }
             for (; t < tile_count; ++t) {
@@ -807,30 +860,8 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
                         region_dot_fp8(query_fp8[2 * j + 1], Words2{key[2], key[3]}, score);
                     }
                 } else {
-                    region_fp8_load_lane_values32<false>(v_group, lane_tokens, uint32_t(a.vs0), r, values);
-                    const uint32_t offset = __umul24(uint32_t(natural_token), uint32_t(a.ks0)) +
-                                            uint32_t(((lane & 1) << 1) + ((lane & 3) >> 1)) * 16u;
-                    uint32_t block[3][4];
-#pragma unroll
-                    for (int j = 0; j < 3; ++j) {
-                        const uint8_t *ptr =
-                            static_cast<const uint8_t *>(k_base) + uint64_t(offset + uint32_t(64 * j));
-                        __builtin_memcpy(block[j], __builtin_assume_aligned(ptr, 8), 16);
-                    }
-#pragma unroll
-                    for (int j = 0; j < 3; ++j) {
-                        Words2 even{}, odd{};
-#pragma unroll
-                        for (int w = 0; w < 2; ++w) {
-                            const uint32_t low = block[j][w], high = block[j][w + 2];
-                            const uint32_t share = (lane & 1) ? low : high;
-                            const uint32_t peer = __builtin_amdgcn_mov_dpp(share, 0xb1, 0xf, 0xf, false);
-                            even[w] = __shfl((lane & 1) ? peer : low, r * 4 + g, 64);
-                            odd[w] = __shfl((lane & 1) ? high : peer, r * 4 + g, 64);
-                        }
-                        region_dot_fp8(query_fp8[j * 2], even, score);
-                        region_dot_fp8(query_fp8[j * 2 + 1], odd, score);
-                    }
+                    region_load_lane_values32<false>(v_group, lane_tokens, uint32_t(a.vs0), r, values);
+                    region_fp8_wide_qk(k_base, uint32_t(natural_token), uint32_t(a.ks0), lane, r, g, query_fp8, score);
                 }
                 score *= score_scale;
                 float m = fmaxf(fmaxf(score[0], score[1]), fmaxf(score[2], score[3]));
@@ -974,107 +1005,46 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
             const int64_t kb = Offset32 ? int64_t(__umul24(uint32_t(natural_token - full_origin), full_ks) + uint32_t((lane % 4) * 8))
                                         : natural_token * a.ks0 + group * a.ks1;
             const int64_t vb = natural_token * a.vs0 + group * a.vs1;
-            if constexpr (EarlyV) {
-                if constexpr (Offset32) {
-                    region_fp8_load_lane_values32<false>(full_v_group, rebased_tokens, full_vs, r, values);
-                } else if constexpr (InLaneV) {
-                    region_fp8_load_lane_values<false>(a, lane_tokens, group, r, values);
-                } else {
+            if constexpr (EarlyV) region_tile_values<Fp8KV, false, Offset32, InLaneV>(
+                a, full_v_group, (Offset32 ? rebased_tokens : lane_tokens), full_vs, group, r, lane, vb, live, values);
+            if constexpr ((Opt & kFp8PermuteNativeV) != 0 && Offset32 && !Decode) {
+                region_fp8_wide_qk(full_k_base, uint32_t(natural_token - full_origin), full_ks,
+                                   lane, r, g, query_fp8, score);
+            } else {
+                RegionK8<Fp8KV> window_k[4];
 #pragma unroll
-                for (int d = 0; d < D / 16; ++d)
-                    values[d] = region_load_v4<Fp8KV>(a.v, vb + d * 16 + (lane % 4) * 4);
+                for (int i = 0; i < 4; ++i)
+                    window_k[i] = region_load_k8<Fp8KV>(k_base, kb + i * 32 + (lane % 4) * k_column_scale);
+#pragma unroll
+                for (int i = 0; i < D / 32; ++i) {
+                    const auto natural = window_k[i % 4];
+                    if (i + 4 < D / 32)
+                        window_k[i % 4] = region_load_k8<Fp8KV>(k_base, kb + (i + 4) * 32 + (lane % 4) * k_column_scale);
+                    region_accumulate_score<Native, Fp8KV, Opt>(query[i], natural, r * 4 + g, query_fp8[i], score);
                 }
             }
-            if constexpr ((Opt & kFp8PermuteNativeV) != 0 && Offset32 && !Decode) {
-                const uint32_t offset = __umul24(uint32_t(natural_token - full_origin), full_ks) + uint32_t(((lane & 1) << 1) + ((lane & 3) >> 1)) * 16u;
-                uint32_t block[3][4];
-#pragma unroll
-                for (int j = 0; j < 3; ++j) {
-                    const uint8_t *ptr = static_cast<const uint8_t *>(full_k_base) + uint64_t(offset + uint32_t(64 * j));
-                    __builtin_memcpy(block[j], __builtin_assume_aligned(ptr, 8), 16);
-                }
-#pragma unroll
-                for (int j = 0; j < 3; ++j) {
-                    Words2 even{}, odd{};
-#pragma unroll
-                    for (int w = 0; w < 2; ++w) {
-                        const uint32_t low = block[j][w], high = block[j][w + 2];
-                        const uint32_t share = (lane & 1) ? low : high;
-                        const uint32_t peer = __builtin_amdgcn_mov_dpp(share, 0xb1, 0xf, 0xf, false);
-                        even[w] = __shfl((lane & 1) ? peer : low, r * 4 + g, 64);
-                        odd[w] = __shfl((lane & 1) ? high : peer, r * 4 + g, 64);
-                    }
-                    region_dot_fp8(query_fp8[j * 2], even, score);
-                    region_dot_fp8(query_fp8[j * 2 + 1], odd, score);
-                }
-            } else {
+            if constexpr (!EarlyV) region_tile_values<Fp8KV, false, Offset32, InLaneV>(
+                a, full_v_group, (Offset32 ? rebased_tokens : lane_tokens), full_vs, group, r, lane, vb, live, values);
+        } else {
+            // Offset32 loads stay under live, so dead lanes need no zero offset.
+            const int64_t kb = Offset32 ? int64_t(__umul24(uint32_t(natural_token), uint32_t(a.ks0)) + uint32_t((lane % 4) * 8))
+                             : live ? natural_token * a.ks0 + group * a.ks1 : 0;
+            const int64_t vb = live ? natural_token * a.vs0 + group * a.vs1 : 0;
+            if constexpr (EarlyV) region_tile_values<Fp8KV, true, Offset32, InLaneV>(
+                a, v_group, lane_tokens, uint32_t(a.vs0), group, r, lane, vb, live, values);
             RegionK8<Fp8KV> window_k[4];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                // Compile-time bound, folded away for the fixed head_dim=192.
-                if (i < D / 32)
-                    window_k[i] = region_load_k8<Fp8KV>(k_base, kb + i * 32 + (lane % 4) * k_column_scale);
-                else
-                    window_k[i] = zero_key;
-            }
+            for (int i = 0; i < 4; ++i)
+                window_k[i] = live ? region_load_k8<Fp8KV>(k_base, kb + i * 32 + (lane % 4) * k_column_scale) : zero_key;
 #pragma unroll
             for (int i = 0; i < D / 32; ++i) {
                 const auto natural = window_k[i % 4];
                 if (i + 4 < D / 32)
-                    window_k[i % 4] = region_load_k8<Fp8KV>(k_base, kb + (i + 4) * 32 + (lane % 4) * k_column_scale);
+                    window_k[i % 4] = live ? region_load_k8<Fp8KV>(k_base, kb + (i + 4) * 32 + (lane % 4) * k_column_scale) : zero_key;
                 region_accumulate_score<Native, Fp8KV, Opt>(query[i], natural, r * 4 + g, query_fp8[i], score);
             }
-            }
-            if constexpr (!EarlyV) {
-                if constexpr (Offset32) {
-                    region_fp8_load_lane_values32<false>(full_v_group, rebased_tokens, full_vs, r, values);
-                } else if constexpr (InLaneV) {
-                    region_fp8_load_lane_values<false>(a, lane_tokens, group, r, values);
-                } else {
-#pragma unroll
-                for (int d = 0; d < D / 16; ++d)
-                    values[d] = region_load_v4<Fp8KV>(a.v, vb + d * 16 + (lane % 4) * 4);
-                }
-            }
-        } else {
-        // Offset32 loads stay under live, so dead lanes need no zero offset.
-        const int64_t kb = Offset32 ? int64_t(__umul24(uint32_t(natural_token), uint32_t(a.ks0)) + uint32_t((lane % 4) * 8))
-                         : live ? natural_token * a.ks0 + group * a.ks1 : 0;
-        const int64_t vb = live ? natural_token * a.vs0 + group * a.vs1 : 0;
-        if constexpr (EarlyV) {
-            if constexpr (Offset32) {
-                region_fp8_load_lane_values32<true>(v_group, lane_tokens, uint32_t(a.vs0), r, values);
-            } else if constexpr (InLaneV) {
-                region_fp8_load_lane_values<true>(a, lane_tokens, group, r, values);
-            } else {
-#pragma unroll
-        for (int d = 0; d < D / 16; ++d)
-            values[d] = live ? region_load_v4<Fp8KV>(a.v, vb + d * 16 + (lane % 4) * 4) : zero_value;
-            }
-        }
-        RegionK8<Fp8KV> window_k[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-            window_k[i] = live && i < D / 32 ? region_load_k8<Fp8KV>(k_base, kb + i * 32 + (lane % 4) * k_column_scale) : zero_key;
-#pragma unroll
-        for (int i = 0; i < D / 32; ++i) {
-            const auto natural = window_k[i % 4];
-            if (i + 4 < D / 32)
-                window_k[i % 4] = live ? region_load_k8<Fp8KV>(k_base, kb + (i + 4) * 32 + (lane % 4) * k_column_scale) : zero_key;
-            region_accumulate_score<Native, Fp8KV, Opt>(query[i], natural, r * 4 + g, query_fp8[i], score);
-        }
-        // The launch policy selects early V loads only on validated paths.
-        if constexpr (!EarlyV) {
-            if constexpr (Offset32) {
-                region_fp8_load_lane_values32<true>(v_group, lane_tokens, uint32_t(a.vs0), r, values);
-            } else if constexpr (InLaneV) {
-                region_fp8_load_lane_values<true>(a, lane_tokens, group, r, values);
-            } else {
-#pragma unroll
-            for (int d = 0; d < D / 16; ++d)
-                values[d] = live ? region_load_v4<Fp8KV>(a.v, vb + d * 16 + (lane % 4) * 4) : zero_value;
-            }
-        }
+            if constexpr (!EarlyV) region_tile_values<Fp8KV, true, Offset32, InLaneV>(
+                a, v_group, lane_tokens, uint32_t(a.vs0), group, r, lane, vb, live, values);
         }
         if constexpr (Fp8KV && FastRegion8 && (Opt & kFp8FullTileScore) != 0) {
             if (live_mask == ~uint64_t{0}) score *= score_scale;
@@ -1205,7 +1175,8 @@ __device__ __forceinline__ void region_attention_tile(Args a) {
 template<bool Decode, bool Internal, bool FastRegion8, bool Fp8KV, int OptIn = 0, typename Args = RegionArgs>
 __global__ __launch_bounds__(64) void sparse_region_attention_kernel(Args a) {
     if constexpr ((OptIn & kFp8AdaptiveDirect) != 0) {
-        const int route = a.bounds[3];
+        // Keep the shared route switch for both PV layouts to avoid extra VGPR pressure.
+        const int route = a.bounds[2];
         if (route == 2) {
             region_attention_tile<Decode, Internal, FastRegion8, Fp8KV, OptIn | kFp8MmacWindow>(a);
             return;
@@ -1220,10 +1191,9 @@ __global__ __launch_bounds__(64) void sparse_region_attention_kernel(Args a) {
 }
 
 template<bool Decode, bool Fp8KV, int Opt = 0>
-void launch_region_kernel(RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
-    TORCH_CHECK(dim == 192, "sparse region attention requires head_dim == 192");
+void launch_region_kernel(RegionArgs a, dim3 grid, hipStream_t stream) {
     if (a.region == 8 && a.heads_per_group == 16 && a.kv_capacity_tokens <= INT32_MAX) {
-        if (parts > 1) {
+        if (a.num_internal_splits > 1) {
             sparse_region_attention_kernel<Decode, true, true, Fp8KV, Opt><<<grid, 64, 0, stream>>>(a);
         } else {
             sparse_region_attention_kernel<Decode, false, true, Fp8KV, Opt><<<grid, 64, 0, stream>>>(a);
@@ -1232,7 +1202,7 @@ void launch_region_kernel(RegionArgs a, dim3 grid, hipStream_t stream, int parts
         // Offset32 and these scheduling options apply only to R8/G16.
         constexpr int GenericOpt = Opt & ~(kFp8Offset32 | kFp8PrefetchMeta |
                                            kFp8FullTileScore | kFp8EarlyV);
-        if (parts > 1) {
+        if (a.num_internal_splits > 1) {
             sparse_region_attention_kernel<Decode, true, false, Fp8KV, GenericOpt><<<grid, 64, 0, stream>>>(a);
         } else {
             sparse_region_attention_kernel<Decode, false, false, Fp8KV, GenericOpt><<<grid, 64, 0, stream>>>(a);

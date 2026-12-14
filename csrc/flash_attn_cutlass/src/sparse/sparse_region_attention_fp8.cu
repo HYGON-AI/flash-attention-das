@@ -6,7 +6,6 @@
 // E4M3FN KV support for both sparse-region public attention interfaces.
 #include "sparse_region_attention.h"
 #include <rocprim/block/block_radix_sort.hpp>
-#include <cstdlib>
 #include <cstring>
 
 namespace sparse_region_detail {
@@ -104,39 +103,6 @@ __device__ sparse_attention_detail::mmac::Vec8 region_fp8_key(sparse_attention_d
     return {region_decode_fp8x4_opt<Opt>(value[0]), region_decode_fp8x4_opt<Opt>(value[1])};
 }
 
-// InLaneV value rows: 12 bytes at tokens[j] * vs0 + group * vs1 + 12r.
-template<bool Masked, class Token>
-__device__ __forceinline__ void region_fp8_load_lane_values(const RegionArgs &a, const Token (&tokens)[4],
-    int64_t group, int r, uint32_t (&words)[12]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const bool live = !Masked || tokens[j] >= 0;
-        const int64_t offset = live ? int64_t(tokens[j]) * a.vs0 + group * a.vs1 + r * 12 : 0;
-        uint32_t row[3] = {0, 0, 0};
-        if (live)
-            __builtin_memcpy(row, __builtin_assume_aligned(static_cast<const uint8_t*>(a.v) + offset, 4), 12);
-        words[3 * j] = row[0];
-        words[3 * j + 1] = row[1];
-        words[3 * j + 2] = row[2];
-    }
-}
-
-// Offset32 form: 32-bit offsets from an SGPR group base.
-template<bool Masked, class Token>
-__device__ __forceinline__ void region_fp8_load_lane_values32(const uint8_t *base, const Token (&tokens)[4],
-    uint32_t stride, int r, uint32_t (&words)[12]) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const bool live = !Masked || tokens[j] >= 0;
-        const uint32_t offset = __umul24(uint32_t(tokens[j]), stride) + uint32_t(r * 12);
-        uint32_t row[3] = {0, 0, 0};
-        if (live) __builtin_memcpy(row, __builtin_assume_aligned(base + uint64_t(offset), 4), 12);
-        words[3 * j] = row[0];
-        words[3 * j + 1] = row[1];
-        words[3 * j + 2] = row[2];
-    }
-}
-
 // Element j of each operand is tile token g+4j. Pair skips the byte perm by
 // pairing the converted tokens directly.
 template<int K, bool Pair>
@@ -220,15 +186,22 @@ static bool region_fp8_offset32_fits(const sparse_region_detail::RegionArgs &a) 
            a.kv_capacity_tokens * a.ks0 + 256 <= kU32 && a.kv_capacity_tokens * a.vs0 + 256 <= kU32;
 }
 
+static bool is_interleaved_prefill(const sparse_region_detail::RegionArgs &a) {
+    return a.num_internal_splits == 1 && a.region == 8 && a.heads_per_group == 16 &&
+           a.rows >= 4096 && a.max_region_slots >= 256 && a.num_kv_heads == 4 &&
+           a.ks1 == 2 * sparse_region_detail::kRegionHeadDim && a.vs1 == a.ks1 &&
+           a.ks0 == a.num_kv_heads * a.ks1 && a.vs0 == a.ks0;
+}
+
 template<bool Decode>
-static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
+static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStream_t stream) {
     using namespace sparse_region_detail;
     const auto *properties = at::cuda::getCurrentDeviceProperties();
     const bool native_fp8_arch = std::strncmp(properties->gcnArchName, "gfx938", 6) == 0 ||
                                  std::strncmp(properties->gcnArchName, "gfx92a", 6) == 0;
 #if !defined(__HIP_DEVICE_COMPILE__) || (!defined(__gfx936__) && !defined(__gfx938__) && !defined(__gfx92a__))
     if (!native_fp8_arch && std::strncmp(properties->gcnArchName, "gfx936", 6) != 0) {
-        launch_region_kernel<Decode, true>(a, grid, stream, parts, dim);
+        launch_region_kernel<Decode, true>(a, grid, stream);
         return;
     }
 #endif
@@ -241,11 +214,7 @@ static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStr
         if (region_native_fp8_enabled()) {
             constexpr int NativeOpt = Opt | kFp8NativeMmac;
             if constexpr (!Decode) {
-                // Four KV groups with space for both K and V between neighboring heads.
-                if (parts == 1 && offset32 && a.region == 8 && a.heads_per_group == 16 &&
-                    a.rows >= 4096 && a.max_region_slots >= 256 && a.num_kv_heads == 4 &&
-                    a.ks1 == 2 * dim && a.vs1 == a.ks1 &&
-                    a.ks0 == a.num_kv_heads * a.ks1 && a.vs0 == a.ks0 &&
+                if (offset32 && is_interleaved_prefill(a) &&
                     std::strncmp(properties->gcnArchName, "gfx938", 6) == 0) {
                     constexpr int PrefillOpt = NativeOpt | kFp8UniformRegions | kFp8PermuteNativeV;
                     sparse_region_attention_kernel<false, false, true, true, PrefillOpt>
@@ -254,7 +223,7 @@ static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStr
                 }
             }
             if constexpr (Decode) {
-                if (parts > 1 && offset32 && a.region == 8 && a.heads_per_group == 16 && a.rows <= 65535 &&
+                if (a.num_internal_splits > 1 && offset32 && a.region == 8 && a.heads_per_group == 16 && a.rows <= 65535 &&
                     std::strncmp(properties->gcnArchName, "gfx938", 6) == 0) {
                     const dim3 clustered(grid.y, grid.z, grid.x);
                     sparse_region_attention_kernel<true, true, true, true, NativeOpt | kFp8UniformRegions>
@@ -263,9 +232,9 @@ static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStr
                 }
             }
             if (offset32)
-                launch_region_kernel<Decode, true, NativeOpt>(a, grid, stream, parts, dim);
+                launch_region_kernel<Decode, true, NativeOpt>(a, grid, stream);
             else
-                launch_region_kernel<Decode, true, NativeOpt & ~kFp8Offset32>(a, grid, stream, parts, dim);
+                launch_region_kernel<Decode, true, NativeOpt & ~kFp8Offset32>(a, grid, stream);
             return;
         }
         if constexpr (Decode) {
@@ -273,7 +242,7 @@ static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStr
             // for tiny parts, where the extra branch is not amortized.
             const int64_t max_tiles = (a.max_region_slots * a.region + 15) / 16;
             if (a.region == 8 && a.heads_per_group == 16 && a.kv_capacity_tokens <= INT32_MAX &&
-                parts > 1 && max_tiles <= int64_t(parts) * 4) {
+                a.num_internal_splits > 1 && max_tiles <= int64_t(a.num_internal_splits) * 4) {
                 constexpr int TinyOpt = Opt & ~kFp8FullTileScore;
                 if (offset32)
                     sparse_region_attention_kernel<true, true, true, true, TinyOpt><<<grid, 64, 0, stream>>>(a);
@@ -285,14 +254,15 @@ static void launch_fp8_opt(sparse_region_detail::RegionArgs a, dim3 grid, hipStr
     }
 #endif
     if (offset32)
-        launch_region_kernel<Decode, true, Opt>(a, grid, stream, parts, dim);
+        launch_region_kernel<Decode, true, Opt>(a, grid, stream);
     else
-        launch_region_kernel<Decode, true, Opt & ~kFp8Offset32>(a, grid, stream, parts, dim);
+        launch_region_kernel<Decode, true, Opt & ~kFp8Offset32>(a, grid, stream);
 #endif
 }
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx92a__)
 // ---- Per-call group-major layout and its performance/safety eligibility ----
+using sparse_region_detail::kRegionHeadDim;
 // Exact E4M3FN byte transpose, rebuilt on every public invocation.
 // Input alignment remains 8 bytes; memcpy avoids imposing a 16-byte contract.
 __global__ void region_pack_group_major(const uint8_t* k, const uint8_t* v,
@@ -303,14 +273,20 @@ __global__ void region_pack_group_major(const uint8_t* k, const uint8_t* v,
     const int64_t token_group = chunk / 12;
     const int64_t token = token_group % tokens;
     const int64_t group = token_group / tokens;
-    const int64_t src = (token * groups + group) * 192 + col;
+    const int64_t src = (token * groups + group) * kRegionHeadDim + col;
     uint4 a,b;
     __builtin_memcpy(&a, __builtin_assume_aligned(k+src, 8), 16);
     __builtin_memcpy(&b, __builtin_assume_aligned(v+src, 8), 16);
     *reinterpret_cast<uint4*>(ko+chunk*16)=a;
     *reinterpret_cast<uint4*>(vo+chunk*16)=b;
 }
-__global__ void region_window_init(sparse_region_detail::RegionArgs a, int *bounds, int capacity) {
+
+// Each bit covers a band of 512 regions. The 192 MiB budget bounds the window to 32 bands.
+__device__ __forceinline__ unsigned region_window_band(unsigned relative_id) {
+    return 1u << ((relative_id >> 9) & 31u);
+}
+
+__global__ void region_window_init(sparse_region_detail::RegionArgs a, int *bounds, int capacity, bool paired_pv) {
     // A wide pair is sufficient proof that this invocation cannot use this window.
     // The device recomputes the bound for every graph replay.
     const int lane=threadIdx.x & 63, group=threadIdx.x >> 6;
@@ -346,14 +322,15 @@ __global__ void region_window_init(sparse_region_detail::RegionArgs a, int *boun
 #pragma unroll
         for (int i=0; i<4; ++i) {first=min(first,span_min[i]);last=max(last,span_max[i]);sampled+=pairs[i];increasing+=ordered[i];}
         const bool wide=first<=last && last-first>=capacity;
-        // Insufficient data keeps the direct path; this decision affects layout only.
-        const bool direct=wide || sampled<128 || increasing*16>=sampled*15;
-        // Random indices use the exact live-region map. Ordered samples select a bounded
-        // MMAC layout. Every complete tile must still validate its own indices against that window.
+        // Paired PV can also reuse bounded, unordered windows. Slot order is never changed.
+        // Other unordered inputs retain the exact live-region map.
+        const bool mostly_ordered = increasing * 16 >= sampled * 15;
+        const bool direct = wide || sampled < 128 || mostly_ordered || paired_pv;
         bounds[0] = direct ? 0 : 0x7fffffff;
         bounds[1] = -1;
+        // One 32-bit band mask per KV group, reset on each replay.
+        bounds[3] = bounds[4] = bounds[5] = bounds[6] = 0;
         bounds[2] = direct ? 1 : 0;
-        bounds[3] = direct ? 1 : 0;
         if (direct && !wide && first <= last && sampled >= 128) {
             const int padding = min(128, (capacity - (last - first + 1)) / 2);
             const int lo = max(0, first - padding);
@@ -361,7 +338,7 @@ __global__ void region_window_init(sparse_region_detail::RegionArgs a, int *boun
             if (lo <= hi) {
                 bounds[0] = lo;
                 bounds[1] = hi;
-                bounds[3] = 2;
+                bounds[2] = 2;
             }
         }
     }
@@ -369,7 +346,32 @@ __global__ void region_window_init(sparse_region_detail::RegionArgs a, int *boun
 
 __global__ void region_window_bounds(sparse_region_detail::RegionArgs a, int *bounds,
     unsigned int *live, int words_per_group) {
-    if (bounds[2]) return;
+    if (bounds[2] == 2) {
+        // Scan all slots. Inactive slots can add work but cannot hide a live region.
+        // For strided or large metadata, avoid a full scan and pack the whole bounded window.
+        const int group = blockIdx.x & 3;
+        const auto *src = static_cast<const int32_t *>(a.packed) + int64_t(group) * a.rows * a.ps0;
+        const int64_t count = a.rows * a.max_region_slots;
+        constexpr int64_t kMaxScanWords = (32LL << 20) / sizeof(int32_t);
+        unsigned used = 0xffffffffu;
+        if (a.ps0 == a.max_region_slots && count <= kMaxScanWords && !(count & 3) && !(uintptr_t(src) & 15)) {
+            const unsigned first = bounds[0];
+            const unsigned start = (blockIdx.x >> 2) * blockDim.x + threadIdx.x;
+            const unsigned step = (gridDim.x >> 2) * blockDim.x;
+            used = 0;
+            for (int64_t i = start; i < count / 4; i += step) {
+                uint32_t words[4];
+                __builtin_memcpy(words, __builtin_assume_aligned(src + 4 * i, 16), 16);
+#pragma unroll
+                for (int k = 0; k < 4; ++k)
+                    used |= region_window_band((words[k] & 0x00ffffffu) - first);
+            }
+        }
+        for (int step = 32; step > 0; step /= 2) used |= __shfl_down(used, step, 64);
+        if ((threadIdx.x & 63) == 0) atomicOr(reinterpret_cast<unsigned *>(bounds + 3 + group), used);
+        return;
+    }
+    if (bounds[2] != 0) return;
     const auto *words = static_cast<const int32_t*>(a.packed);
     int first = 0x7fffffff, last = -1;
     for (int64_t row = blockIdx.x; row < a.rows * a.num_kv_heads; row += gridDim.x) {
@@ -396,7 +398,8 @@ __global__ void region_window_bounds(sparse_region_detail::RegionArgs a, int *bo
 
 template <bool PairedPv>
 __device__ __forceinline__ void region_pack_mmac_window(sparse_region_detail::RegionArgs a, const int *bounds,
-                                                        uint8_t *out_k, uint8_t *out_v, int regions) {
+                                                        uint8_t *out_k, uint8_t *out_v, int regions,
+                                                        unsigned schedule_blocks) {
 
     const int first = bounds[0], last = bounds[1];
     if (first > last) return;
@@ -404,9 +407,10 @@ __device__ __forceinline__ void region_pack_mmac_window(sparse_region_detail::Re
     const int lane = threadIdx.x & 63;
     const auto *k = static_cast<const uint8_t *>(a.k);
     const auto *v = static_cast<const uint8_t *>(a.v);
-    for (int x = (blockIdx.x * blockDim.x + threadIdx.x) / 64; x < a.num_kv_heads * span;
-         x += gridDim.x * (blockDim.x / 64)) {
+    for (int x = ((blockIdx.x - schedule_blocks) * blockDim.x + threadIdx.x) / 64; x < a.num_kv_heads * span;
+         x += (gridDim.x - schedule_blocks) * (blockDim.x / 64)) {
         const int group = x / span, region = x - group * span, id = first + region;
+        if ((unsigned(bounds[3 + group]) & region_window_band(region)) == 0) continue;
         const int groups_per_buffer = 2;
         uint8_t *window = group < groups_per_buffer ? out_k : out_v;
         const int dest = ((group % groups_per_buffer) * regions + region) * 3072;
@@ -471,14 +475,63 @@ __device__ __forceinline__ void region_pack_mmac_window(sparse_region_detail::Re
     }
 }
 
+// Sort whole queries by the early and middle slots. The dense tail already has high reuse.
+// The per-row slot and reduction order is unchanged.
+__device__ __forceinline__ void region_schedule_prefill_rows(sparse_region_detail::RegionArgs a,
+                                                             int *offsets, int block, int group) {
+    constexpr int threads = 256, items = 4;
+    using Sort = rocprim::block_radix_sort<uint32_t, threads, items, int>;
+    __shared__ typename Sort::storage_type scratch;
+    uint32_t keys[items];
+    int values[items];
+    const int64_t base = int64_t(block) * threads * items;
+    const int64_t group_base = int64_t(group) * a.rows;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int offset = threadIdx.x + j * threads;
+        const int64_t row = base + offset;
+        values[j] = offset;
+        keys[j] = 0xffffffffu;
+        if (row >= a.rows) continue;
+        const int64_t meta_row = group_base + row;
+        const int64_t n = min(a.max_region_slots, max(int64_t{0}, int64_t(a.counts[meta_row])));
+        uint32_t key = 0;
+        if (n > 0) {
+            const auto *words = static_cast<const int32_t *>(a.packed) + meta_row * a.ps0;
+#pragma unroll
+            for (int k = 2; k <= 9; ++k) {
+                const uint32_t region = uint32_t(words[n * k / 16]) & 0xffffffu;
+                key += (region >> 4) * k;
+            }
+        }
+        // The weighted sum fits in 26 bits, leaving UINT32_MAX for padding.
+        keys[j] = key;
+    }
+    Sort().sort(keys, values, scratch);
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int64_t row = base + threadIdx.x * items + j;
+        if (row < a.rows) offsets[group_base + row] = values[j];
+    }
+}
+
 template <bool PairedPv>
-__global__ void region_pack_window(sparse_region_detail::RegionArgs a, const int *bounds, const unsigned int *live,
-                                   int words_per_group, uint8_t *out_k, uint8_t *out_v, int regions) {
-    if (bounds[3] != 0) {
-        if (bounds[3] == 2)
-            region_pack_mmac_window<PairedPv>(a, bounds, out_k, out_v, regions);
+__global__ void region_pack_window(sparse_region_detail::RegionArgs a, const int *bounds, unsigned int *live,
+                                   int words_per_group, uint8_t *out_k, uint8_t *out_v, int regions,
+                                   unsigned schedule_blocks) {
+    if (bounds[2] != 0) {
+        if (bounds[2] == 2) {
+            // The MMAC route stores its band masks in bounds, leaving the live map free
+            // for row offsets. Disjoint blocks sort queries and pack the KV window concurrently.
+            if (blockIdx.x < schedule_blocks) {
+                region_schedule_prefill_rows(a, reinterpret_cast<int *>(live), blockIdx.x / 4, blockIdx.x % 4);
+            } else {
+                region_pack_mmac_window<PairedPv>(a, bounds, out_k, out_v, regions, schedule_blocks);
+            }
+        }
         return;
     }
+    if constexpr (PairedPv) return;
     const int first=bounds[0], last=bounds[1];
     if (first > last || last-first >= regions) return;
     const int span=last-first+1;
@@ -508,97 +561,46 @@ __global__ void region_pack_window(sparse_region_detail::RegionArgs a, const int
     }
 }
 
-// Sort four physical-region quantiles to bring queries with nearby KV reads together.
-// The map permutes whole rows; every row retains its original slot and reduction order.
-__device__ __forceinline__ uint32_t region_interleave_bits(uint32_t x) {
-    x &= 255u;
-    x = (x | (x << 12)) & 0x000f000fu;
-    x = (x | (x << 6)) & 0x03030303u;
-    return (x | (x << 3)) & 0x11111111u;
-}
-__global__ void region_schedule_prefill_rows(sparse_region_detail::RegionArgs a,
-                                            const int *bounds, int *offsets) {
-    if (bounds[3] != 2) return;
-    constexpr int threads = 256, items = 4;
-    using Sort = rocprim::block_radix_sort<uint32_t, threads, items, int>;
-    __shared__ typename Sort::storage_type scratch;
-    uint32_t keys[items];
-    int values[items];
-    const int64_t base = int64_t(blockIdx.x) * threads * items;
-    const int64_t group_base = int64_t(blockIdx.y) * a.rows;
-#pragma unroll
-    for (int j = 0; j < items; ++j) {
-        const int offset = threadIdx.x + j * threads;
-        const int64_t row = base + offset;
-        values[j] = offset;
-        keys[j] = 0xffffffffu;
-        if (row >= a.rows) continue;
-        const int64_t meta_row = group_base + row;
-        const int64_t n = min(a.max_region_slots, max(int64_t{0}, int64_t(a.counts[meta_row])));
-        uint32_t key = 0;
-        if (n > 0) {
-            const auto *words = static_cast<const int32_t *>(a.packed) + meta_row * a.ps0;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t region = uint32_t(words[n * (2*k+1) / 8]) & 0xffffffu;
-                key |= region_interleave_bits(region >> 7) << k;
-            }
-        }
-        // The largest key belongs exclusively to padding in a short last block.
-        keys[j] = min(key, 0xfffffffeu);
-    }
-    Sort().sort(keys, values, scratch);
-#pragma unroll
-    for (int j = 0; j < items; ++j) {
-        const int64_t row = base + threadIdx.x * items + j;
-        if (row < a.rows) offsets[group_base + row] = values[j];
-    }
-}
-
 static bool try_launch_window_prefill(sparse_region_detail::RegionArgs a, dim3 grid,
-    hipStream_t stream, int parts, int dim) {
+    hipStream_t stream) {
     using namespace sparse_region_detail;
-    if (dim!=192 || parts!=1 || a.region!=8 || a.heads_per_group!=16 || a.rows<4096 ||
-        a.max_region_slots<256 || a.num_kv_heads!=4 ||
-        a.ks1!=384 || a.vs1!=384 || a.ks0!=a.num_kv_heads*384 || a.vs0!=a.ks0 ||
-        !region_fp8_offset32_fits(a) || !region_native_fp8_enabled() ||
+    if (!is_interleaved_prefill(a) || !region_fp8_offset32_fits(a) || !region_native_fp8_enabled() ||
         std::strncmp(at::cuda::getCurrentDeviceProperties()->gcnArchName,"gfx938",6)!=0)
         return false;
     constexpr int64_t budget = 192LL<<20;
-    const int capacity = std::min((a.kv_capacity_tokens+7)/8,budget/(2*a.num_kv_heads*8*192));
+    const int capacity = std::min((a.kv_capacity_tokens + 7) / 8, budget / (2 * a.num_kv_heads * 8 * kRegionHeadDim));
     if (capacity<=0) return false;
-    const int words_per_group=(a.kv_capacity_tokens+255)/256;
-    const int64_t map_words=a.num_kv_heads*words_per_group;
+    constexpr int kMaxPairedRegionSlots = 512 + 1;
+    const bool paired_pv = a.v_scale == 1.0f && a.max_region_slots <= kMaxPairedRegionSlots;
+    // Paired PV needs row offsets, but never the live-region bitmap.
+    const int words_per_group = paired_pv ? 0 : (a.kv_capacity_tokens + 255) / 256;
+    const int64_t map_words = a.num_kv_heads * words_per_group;
     at::Tensor k, v, bounds, map;
     try {
         const auto opts=at::TensorOptions().dtype(at::kByte).device(at::kCUDA);
-        k=at::empty({a.num_kv_heads,capacity*8,192},opts);
+        k = at::empty({a.num_kv_heads, capacity * 8, kRegionHeadDim}, opts);
         v=at::empty_like(k);
-        bounds=at::empty({4},opts.dtype(at::kInt));
+        // Inclusive bounds, route, and one band mask per KV group.
+        bounds = at::empty({3 + a.num_kv_heads}, opts.dtype(at::kInt));
         map=at::empty({std::max(map_words, a.num_kv_heads * a.rows)},opts.dtype(at::kInt));
     } catch (const c10::OutOfMemoryError&) { return false; }
     auto *range=bounds.data_ptr<int>();
     auto *live=reinterpret_cast<unsigned int*>(map.data_ptr<int>());
-    C10_HIP_CHECK(hipMemsetAsync(live,0,map_words*sizeof(unsigned int),stream));
-    region_window_init<<<1,256,0,stream>>>(a,range,capacity);
-    region_window_bounds<<<1024,256,0,stream>>>(a,range,live,words_per_group);
-    // Preserve 16-token rounding for long reductions and for scaled values under cancellation.
-    constexpr int kMaxPairedRegionSlots = 512 + 1;
-    const bool paired_pv = a.v_scale == 1.0f && a.max_region_slots <= kMaxPairedRegionSlots;
+    if (map_words) C10_HIP_CHECK(hipMemsetAsync(live, 0, map_words * sizeof(unsigned int), stream));
+    region_window_init<<<1, 256, 0, stream>>>(a, range, capacity, paired_pv);
+    region_window_bounds<<<1024, 256, 0, stream>>>(a, range, live, words_per_group);
+    const unsigned schedule_blocks = a.num_kv_heads * ((a.rows + 1023) / 1024);
     if (paired_pv) {
-        region_pack_window<true><<<4096, 256, 0, stream>>>(a, range, live, words_per_group, k.data_ptr<uint8_t>(),
-                                                           v.data_ptr<uint8_t>(), capacity);
+        region_pack_window<true><<<4096 + schedule_blocks, 256, 0, stream>>>(
+            a, range, live, words_per_group, k.data_ptr<uint8_t>(), v.data_ptr<uint8_t>(), capacity, schedule_blocks);
     } else {
-        region_pack_window<false><<<1024, 256, 0, stream>>>(a, range, live, words_per_group, k.data_ptr<uint8_t>(),
-                                                            v.data_ptr<uint8_t>(), capacity);
+        region_pack_window<false><<<1024 + schedule_blocks, 256, 0, stream>>>(
+            a, range, live, words_per_group, k.data_ptr<uint8_t>(), v.data_ptr<uint8_t>(), capacity, schedule_blocks);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    // The window pack has finished using its bitmap on this stream; reuse the storage.
-    const dim3 row_blocks((a.rows + 1023) / 1024, a.num_kv_heads);
-    region_schedule_prefill_rows<<<row_blocks,256,0,stream>>>(a,range,map.data_ptr<int>());
     RegionWindowArgs window{a,range,k.data_ptr<uint8_t>(),v.data_ptr<uint8_t>(),capacity,map.data_ptr<int>()};
-    constexpr int Opt=kFp8Opt|kFp8EarlyV|kFp8NativeMmac|kFp8UniformRegions|kFp8PermuteNativeV|kFp8PackedRegular;
-    constexpr int Direct = (Opt & ~kFp8PackedRegular) | kFp8AdaptiveDirect;
+    constexpr int Direct = kFp8Opt | kFp8EarlyV | kFp8NativeMmac | kFp8UniformRegions |
+                           kFp8PermuteNativeV | kFp8AdaptiveDirect;
     if (paired_pv) {
         sparse_region_attention_kernel<false, false, true, true, Direct | kFp8PairedPv>
             <<<grid, 64, 0, stream>>>(window);
@@ -609,17 +611,17 @@ static bool try_launch_window_prefill(sparse_region_detail::RegionArgs a, dim3 g
 }
 
 static bool try_launch_group_major_prefill(sparse_region_detail::RegionArgs a, dim3 grid,
-    hipStream_t stream, int parts, int dim) {
+    hipStream_t stream) {
     // A temporary exact byte layout is worthwhile once the interleaved
     // working set exceeds the small-cache regime. This bounded policy was
     // validated on G16/R8 prefill; all other layouts keep the direct path.
-    if (parts != 1 || a.rows < 4096 || a.num_kv_heads != 2 || dim != 192 ||
+    if (a.num_internal_splits != 1 || a.rows < 4096 || a.num_kv_heads != 2 ||
         a.heads_per_group != 16 || a.region != 8 || a.max_region_slots < 256 ||
         a.kv_capacity_tokens < ((32LL << 20) + 767) / 768 || a.kv_capacity_tokens > (256LL << 20) / 768 ||
-        a.ks0 != a.num_kv_heads * 192 || a.vs0 != a.num_kv_heads * 192 || a.ks1 != 192 || a.vs1 != 192)
+        a.ks0 != a.num_kv_heads * kRegionHeadDim || a.vs0 != a.ks0 ||
+        a.ks1 != kRegionHeadDim || a.vs1 != a.ks1)
         return false;
-    if (double(a.rows) * std::min(double(a.kv_capacity_tokens), double(a.max_region_slots) * a.region) <
-        double(a.kv_capacity_tokens) * 16.0) return false;
+    // The shape and capacity bounds imply a reuse estimate of at least 24.
     int device=0;
     C10_HIP_CHECK(hipGetDevice(&device));
     hipDeviceProp_t properties{};
@@ -629,38 +631,36 @@ static bool try_launch_group_major_prefill(sparse_region_detail::RegionArgs a, d
     at::Tensor kb,vb;
     try {
         const auto options=at::TensorOptions().dtype(at::kByte).device(at::kCUDA);
-        kb=at::empty({a.num_kv_heads,a.kv_capacity_tokens,192},options);
-        vb=at::empty({a.num_kv_heads,a.kv_capacity_tokens,192},options);
+        kb = at::empty({a.num_kv_heads, a.kv_capacity_tokens, kRegionHeadDim}, options);
+        vb = at::empty_like(kb);
     } catch (const c10::OutOfMemoryError&) { return false; }
     const int64_t chunks=a.num_kv_heads*a.kv_capacity_tokens*12;
     region_pack_group_major<<<sparse_attention_detail::checked_grid_extent((chunks+255)/256),256,0,stream>>>(
         static_cast<const uint8_t*>(a.k),static_cast<const uint8_t*>(a.v),
         kb.data_ptr<uint8_t>(),vb.data_ptr<uint8_t>(),a.kv_capacity_tokens,a.num_kv_heads,chunks);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    a.k=kb.data_ptr();a.v=vb.data_ptr();a.ks0=a.vs0=192;a.ks1=a.vs1=a.kv_capacity_tokens*192;
+    a.k = kb.data_ptr();
+    a.v = vb.data_ptr();
+    a.ks0 = a.vs0 = kRegionHeadDim;
+    a.ks1 = a.vs1 = a.kv_capacity_tokens * kRegionHeadDim;
     if (std::strncmp(properties.gcnArchName, "gfx938", 6) == 0 && sparse_region_detail::region_native_fp8_enabled()) {
         using namespace sparse_region_detail;
         constexpr int Opt = kFp8Opt | kFp8EarlyV | kFp8NativeMmac | kFp8UniformRegions;
         sparse_region_attention_kernel<false, false, true, true, Opt><<<grid, 64, 0, stream>>>(a);
     } else {
-        launch_fp8_opt<false>(a, grid, stream, parts, dim);
+        launch_fp8_opt<false>(a, grid, stream);
     }
     return true;
 }
 #endif
 
 static void launch_prefill_fp8(
-    sparse_region_detail::RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
+    sparse_region_detail::RegionArgs a, dim3 grid, hipStream_t stream) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx92a__)
-    if (try_launch_window_prefill(a, grid, stream, parts, dim)) return;
-    if (try_launch_group_major_prefill(a, grid, stream, parts, dim)) return;
+    if (try_launch_window_prefill(a, grid, stream)) return;
+    if (try_launch_group_major_prefill(a, grid, stream)) return;
 #endif
-    launch_fp8_opt<false>(a, grid, stream, parts, dim);
-}
-
-static void launch_decode_fp8(
-    sparse_region_detail::RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
-    launch_fp8_opt<true>(a, grid, stream, parts, dim);
+    launch_fp8_opt<false>(a, grid, stream);
 }
 
 // ---- Public FP8 entries: preserve validation, scales and temporary owner lifetime ----
@@ -678,7 +678,7 @@ std::vector<at::Tensor> fa_sparse_attention_prefill_fp8(
         q.device() == k.device() && q.device() == v.device() &&
         q.dim() == 3 && k.dim() == 3 && v.dim() == 3 && packed.dim() == 2 &&
         q.size(0) >= 4096 &&
-        q.scalar_type() == at::kBFloat16 && q.size(2) == 192 &&
+        q.scalar_type() == at::kBFloat16 && q.size(2) == kRegionHeadDim &&
         k.sizes() == v.sizes() && k.is_contiguous() && v.is_contiguous() &&
         k.numel() > 0 && k.numel() % 4 == 0 &&
         k.numel() <= (64LL << 20) / 4 &&
@@ -703,7 +703,6 @@ std::vector<at::Tensor> fa_sparse_attention_prefill_fp8(
         scale, k_scale, v_scale, launch_prefill_fp8, region_default_parts);
 }
 
-
 std::vector<at::Tensor> fa_sparse_attention_decode_fp8(
     const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
     const at::Tensor &packed, const at::Tensor &counts, const at::Tensor &seqlens,
@@ -712,7 +711,7 @@ std::vector<at::Tensor> fa_sparse_attention_decode_fp8(
     using namespace sparse_region_detail;
     // Run inside the validated launcher so a temporary BF16 cache cannot hide
     // an invalid original dtype, shape, alignment, scale or metadata layout.
-    const auto launch = [&](RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
+    const auto launch = [&](RegionArgs a, dim3 grid, hipStream_t stream) {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
         // gfx936's software E4 decoder can dominate a heavily reused cache.
         // Use only static shape information; never read device metadata on host.
@@ -733,13 +732,13 @@ std::vector<at::Tensor> fa_sparse_attention_decode_fp8(
                     // widening preserve the attention math and split plan.
                     a.k = decoded_k.data_ptr();
                     a.v = decoded_v.data_ptr();
-                    launch_decode_bf16(a, grid, stream, parts, dim);
+                    launch_decode_bf16(a, grid, stream);
                     return;
                 }
             }
         }
 #endif
-        launch_decode_fp8(a, grid, stream, parts, dim);
+        launch_fp8_opt<true>(a, grid, stream);
     };
     return run_region_attention<true>(q, k, v, packed, counts, seqlens, groups, region,
         scale, k_scale, v_scale, launch, region_decode_parts);

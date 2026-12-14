@@ -19,6 +19,7 @@ if torch.cuda.is_available():
         sparse_gqa_attn_func,
         sparse_gqa_attn_fp8_func,
         qsa_paged_select_tokens_func,
+        sparse_gqa_attention_backward,
         sparse_gqa_paged_attn_func,
         sparse_gqa_paged_attn_fp8_func,
         fa_sparse_attention_prefill,

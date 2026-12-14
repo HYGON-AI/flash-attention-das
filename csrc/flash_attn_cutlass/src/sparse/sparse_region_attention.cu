@@ -15,17 +15,19 @@ using namespace sparse_region_detail;
 template<int Parts>
 __global__ __launch_bounds__(64) void region_internal_merge_small_kernel(
     const float *partial, const float *partial_lse, at::BFloat16 *out, float *lse,
-    int64_t state_rows, int dim) {
+    int64_t state_rows) {
     const int lane=threadIdx.x;
     const int64_t row=blockIdx.x;
-    float logs[Parts], values[Parts][4];
+    static_assert(kRegionHeadDim % 64 == 0);
+    constexpr int columns = kRegionHeadDim / 64;
+    float logs[Parts], values[Parts][columns];
 #pragma unroll
     for (int s=0;s<Parts;++s) {
         logs[s]=partial_lse[int64_t(s)*state_rows+row];
 #pragma unroll
-        for (int c=0;c<4;++c) {
+        for (int c=0;c<columns;++c) {
             const int d=lane+c*64;
-            values[s][c]=d<dim ? partial[(int64_t(s)*state_rows+row)*dim+d] : 0;
+            values[s][c] = partial[(int64_t(s) * state_rows + row) * kRegionHeadDim + d];
         }
     }
     float peak=-INFINITY;
@@ -39,12 +41,12 @@ __global__ __launch_bounds__(64) void region_internal_merge_small_kernel(
     }
     const float inverse=total>0 ? 1.0f/total : 0;
 #pragma unroll
-    for (int c=0;c<4;++c) {
+    for (int c=0;c<columns;++c) {
         float acc=0;
 #pragma unroll
         for (int s=0;s<Parts;++s) acc+=values[s][c]*logs[s];
         const int d=lane+c*64;
-        if (d<dim) out[row*dim+d]=at::BFloat16(acc*inverse);
+        out[row * kRegionHeadDim + d] = at::BFloat16(acc * inverse);
     }
     if (lane==0) lse[row]=total>0 ? (peak+log2f(total))*kLn2 : -INFINITY;
 }
@@ -52,6 +54,7 @@ __global__ __launch_bounds__(64) void region_internal_merge_small_kernel(
 // Parallelize both output dimensions and split reduction for small state grids.
 // Reuse each log weight across Columns/16 output values. Keep four independent
 // split accumulators and the original FP32 reduction order for every column.
+// Keep a runtime row stride here to limit register pressure for large split counts.
 template<int Parts, int Columns, bool VectorMerge>
 __global__ __launch_bounds__(64) void region_internal_merge_tiled_kernel(
     const float *partial, const float *partial_lse, at::BFloat16 *out, float *lse,
@@ -106,7 +109,7 @@ __global__ __launch_bounds__(64) void region_internal_merge_tiled_kernel(
 
 template<int Parts, bool VectorMerge>
 void launch_tiled_merge(const at::Tensor &workspace, const at::Tensor &workspace_lse,
-    at::Tensor &out, at::Tensor &lse, int64_t state_rows, int dim, hipStream_t stream) {
+    at::Tensor &out, at::Tensor &lse, int64_t state_rows, hipStream_t stream) {
     // Small grids need enough CTAs; large Parts also limit register headroom.
     // This selects only the merge tile, never the attention split count.
     int columns=16;
@@ -117,9 +120,9 @@ void launch_tiled_merge(const at::Tensor &workspace, const at::Tensor &workspace
         if (state_rows>=32 && state_rows<256) columns=32;
     }
 #define TILED_MERGE(C, V) region_internal_merge_tiled_kernel<Parts, C, V><<< \
-        dim3(sparse_attention_detail::checked_grid_extent(state_rows),(dim+C-1)/C),64,0,stream>>>( \
+        dim3(sparse_attention_detail::checked_grid_extent(state_rows),kRegionHeadDim / C),64,0,stream>>>( \
         workspace.data_ptr<float>(),workspace_lse.data_ptr<float>(),out.data_ptr<at::BFloat16>(), \
-        lse.data_ptr<float>(),state_rows,dim)
+        lse.data_ptr<float>(),state_rows,kRegionHeadDim)
     if constexpr (VectorMerge && Parts >= 64) {
         if (state_rows >= 128) { TILED_MERGE(64, true); return; }
     }
@@ -143,41 +146,41 @@ bool region_bf16_offset32_fits(const RegionArgs &a) {
 }
 
 template<bool Decode>
-void launch_bf16_opt(RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
+void launch_bf16_opt(RegionArgs a, dim3 grid, hipStream_t stream) {
 #if !defined(__HIP_DEVICE_COMPILE__) || (!defined(__gfx936__) && !defined(__gfx938__) && !defined(__gfx92a__))
     const auto *properties = at::cuda::getCurrentDeviceProperties();
     if (std::strncmp(properties->gcnArchName, "gfx936", 6) != 0 &&
         std::strncmp(properties->gcnArchName, "gfx938", 6) != 0 &&
         std::strncmp(properties->gcnArchName, "gfx92a", 6) != 0) {
-        launch_region_kernel<Decode, false>(a, grid, stream, parts, dim);
+        launch_region_kernel<Decode, false>(a, grid, stream);
         return;
     }
 #endif
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
     // Out-of-range strides fall back to the same options without Offset32.
     if (!region_bf16_offset32_fits(a)) {
-        launch_region_kernel<Decode, false, kBf16Opt & ~kFp8Offset32>(a, grid, stream, parts, dim);
+        launch_region_kernel<Decode, false, kBf16Opt & ~kFp8Offset32>(a, grid, stream);
         return;
     }
-    launch_region_kernel<Decode, false, kBf16Opt>(a, grid, stream, parts, dim);
+    launch_region_kernel<Decode, false, kBf16Opt>(a, grid, stream);
 #endif
 }
 
 } // namespace
 
-void sparse_region_detail::launch_decode_bf16(RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
-    launch_bf16_opt<true>(a, grid, stream, parts, dim);
+void sparse_region_detail::launch_decode_bf16(RegionArgs a, dim3 grid, hipStream_t stream) {
+    launch_bf16_opt<true>(a, grid, stream);
 }
 
 // ---- Shared merge definition: both public precision paths use this function ----
 void sparse_region_detail::merge_internal_states(
     const at::Tensor &workspace, const at::Tensor &workspace_lse,
-    at::Tensor &out, at::Tensor &lse, int64_t state_rows, int dim, int parts, hipStream_t stream, bool vector_merge) {
+    at::Tensor &out, at::Tensor &lse, int64_t state_rows, int parts, hipStream_t stream, bool vector_merge) {
     using namespace sparse_attention_detail;
     if (parts>=16) {
 #define MERGE(P) do { \
-    if (vector_merge) launch_tiled_merge<P, true>(workspace,workspace_lse,out,lse,state_rows,dim,stream); \
-    else launch_tiled_merge<P, false>(workspace,workspace_lse,out,lse,state_rows,dim,stream); \
+    if (vector_merge) launch_tiled_merge<P, true>(workspace,workspace_lse,out,lse,state_rows,stream); \
+    else launch_tiled_merge<P, false>(workspace,workspace_lse,out,lse,state_rows,stream); \
 } while (false)
         switch(parts) {
             case 16: { MERGE(16);break; }
@@ -189,7 +192,7 @@ void sparse_region_detail::merge_internal_states(
     } else {
 #define SMALL_MERGE(P) region_internal_merge_small_kernel<P><<<checked_grid_extent(state_rows),64,0,stream>>>( \
             workspace.data_ptr<float>(),workspace_lse.data_ptr<float>(),out.data_ptr<at::BFloat16>(), \
-            lse.data_ptr<float>(),state_rows,dim)
+            lse.data_ptr<float>(),state_rows)
         switch(parts) {
             case 2: { SMALL_MERGE(2);break; }
             case 4: { SMALL_MERGE(4);break; }
@@ -212,8 +215,8 @@ std::vector<at::Tensor> fa_sparse_attention_decode(
 }
 
 void sparse_region_detail::launch_prefill_bf16(
-    RegionArgs a, dim3 grid, hipStream_t stream, int parts, int dim) {
-    launch_bf16_opt<false>(a, grid, stream, parts, dim);
+    RegionArgs a, dim3 grid, hipStream_t stream) {
+    launch_bf16_opt<false>(a, grid, stream);
 }
 
 std::vector<at::Tensor> fa_sparse_attention_prefill(
