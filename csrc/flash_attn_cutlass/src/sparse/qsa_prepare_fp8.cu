@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 // Adapted from the framework's QSA/DMTP HIP kernels.
 #include "qsa_kv.h"
+#include "static_switch.h"
 
 namespace {
 using namespace qsa_kv;
 
-struct __align__(4) bf16x2 {
-    uint16_t v[2];
+struct MainParams {
+    const uint16_t *qkv, *q_norm, *k_norm;
+    int64_t qkv_stride;
+    float eps;
+    uint16_t *q_out, *gate_out;
+    void *k_cache, *v_cache;
+    PageStrides k_strides, v_strides;
+    const int64_t* slots;
+    const float *k_scale, *v_scale;
+    float inv_k, inv_v;
+    int hq, hk, page_size;
+    int64_t capacity;
 };
 
-struct MainKvStrides {
-    int64_t k_blk;
-    int64_t k_tok;
-    int64_t k_head;
-    int64_t v_blk;
-    int64_t v_tok;
-    int64_t v_head;
+struct __align__(4) bf16x2 {
+    uint16_t v[2];
 };
 
 __device__ __forceinline__ float wave64_reduce_sum(float val) {
@@ -41,10 +47,6 @@ __device__ __forceinline__ float load_cs_val(const void* cs_ptr, int64_t idx) {
     } else {
         return static_cast<const float*>(cs_ptr)[idx];
     }
-}
-
-__device__ __forceinline__ float load_inv_scale(const float* scale_ptr, float fallback_inv_scale) {
-    return (scale_ptr != nullptr) ? (1.0f / (*scale_ptr)) : fallback_inv_scale;
 }
 
 // Wave64 helper for D=128 (2 elements/lane) GemmaRMSNorm + Partial Interleaved 3D/1D NeoX RoPE (rotary_dim=64):
@@ -113,22 +115,7 @@ __device__ __forceinline__ bf16x2 wave64_norm_mrope_d128(
     return out_p;
 }
 
-// ============================================================================
-// SINGLE-LAUNCH FUSED QSA PREPARE FOR BW gfx936 (FP8_E5M2 & BF16 KV CACHE):
-//   Replaces ALL ~10 unfused QSA Indexer + Main Attention preparation kernels
-//   when `self.use_fused_qsa_prepare` is disabled on `gfx936` FP8_E5M2!
-//
-//   Grid = (num_k_work + num_q_work + num_main_work,), Block = 64 (1 Wave64/CTA):
-//     [0 .. num_k_work-1]:
-//       Indexer K 4-to-1 group mean pooling (across chunk + circular raw state ring)
-//       + GemmaRMSNorm + 3D/1D mRoPE + compressed_cache write
-//       + raw state ring & RoPE position tail commit (on work_in_request == 0)
-//     [num_k_work .. num_k_work + num_q_work - 1]:
-//       Indexer Q GemmaRMSNorm + 3D/1D mRoPE -> q_out [T, 4, 128]
-//     [num_k_work + num_q_work .. end]:
-//       Main Attention Q/Gate/K/V split + Q/K GemmaRMSNorm + 3D/1D mRoPE
-//       + Stride-Aware Interleaved FP8_E5M2 (or BF16 draft) KV Cache write!
-// ============================================================================
+// One wave per job. Grid ranges cover compressed K, indexer Q and main Q/KV.
 template <bool MAIN_KV_FP8_E5M2, bool IS_2D_POS, bool IS_K_MROPE, bool CACHE_HAS_ROPE_POS, bool COS_SIN_BF16>
 __launch_bounds__(64, 8)
 __global__ void qsa_prepare_fp8_e5m2_kernel(
@@ -171,25 +158,9 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
     int comp_page_size,
     int mrope_sec1,
     int mrope_sec2,
-    // Main attention inputs/outputs
-    const uint16_t* __restrict__ main_qkv,
-    int64_t main_qkv_stride_tok,
-    const uint16_t* __restrict__ main_q_norm_w,
-    const uint16_t* __restrict__ main_k_norm_w,
-    float main_eps,
-    uint16_t* __restrict__ main_q_out,
-    uint16_t* __restrict__ main_gate_out,
-    void* __restrict__ main_k_cache,
-    void* __restrict__ main_v_cache,
-    MainKvStrides main_kv_strides,
-    const int64_t* __restrict__ main_slot_mapping,
-    const float* __restrict__ main_k_scale_ptr,
-    const float* __restrict__ main_v_scale_ptr,
-    float fallback_inv_k_scale,
-    float fallback_inv_v_scale,
-    int main_hq,
-    int main_hk,
-    int main_page_size, int64_t main_slots, int num_requests) {
+    // Keep state and indexer pointers restrict-qualified. Only the main branch
+    // reads this group, including the independent K and V strides.
+    MainParams main, int num_requests) {
     constexpr int D = 128;
     constexpr int MAIN_D = 256;
 
@@ -203,24 +174,24 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
     // ------------------------------------------------------------------------
     if (pid >= num_index_work) {
         const int main_pid = pid - num_index_work;
-        const int total_pairs = main_hq + main_hk;
+        const int total_pairs = main.hq + main.hk;
         const int t = main_pid / total_pairs;
         const int pair_idx = main_pid % total_pairs;
-        const bool is_kv = (pair_idx >= main_hq);
-        const int h_local = is_kv ? (pair_idx - main_hq) : pair_idx;
+        const bool is_kv = (pair_idx >= main.hq);
+        const int h_local = is_kv ? (pair_idx - main.hq) : pair_idx;
 
-        const uint16_t* row_ptr = main_qkv + static_cast<int64_t>(t) * main_qkv_stride_tok;
+        const uint16_t* row_ptr = main.qkv + static_cast<int64_t>(t) * main.qkv_stride;
         const uint16_t* qk_src;
         if (!is_kv) {
             qk_src = row_ptr + static_cast<int64_t>(2 * h_local) * MAIN_D;
             const bf16x4 gpack = reinterpret_cast<const bf16x4*>(qk_src + MAIN_D)[lane];
-            reinterpret_cast<bf16x4*>(main_gate_out + (static_cast<int64_t>(t) * main_hq + h_local) * MAIN_D)[lane] = gpack;
+            reinterpret_cast<bf16x4*>(main.gate_out + (static_cast<int64_t>(t) * main.hq + h_local) * MAIN_D)[lane] = gpack;
         } else {
-            qk_src = row_ptr + static_cast<int64_t>(2 * main_hq + h_local) * MAIN_D;
+            qk_src = row_ptr + static_cast<int64_t>(2 * main.hq + h_local) * MAIN_D;
         }
 
         const bf16x4 xpack = reinterpret_cast<const bf16x4*>(qk_src)[lane];
-        const bf16x4 wpack = reinterpret_cast<const bf16x4*>(is_kv ? main_k_norm_w : main_q_norm_w)[lane];
+        const bf16x4 wpack = reinterpret_cast<const bf16x4*>(is_kv ? main.k_norm : main.q_norm)[lane];
 
         float v[4];
         float sq = 0.0f;
@@ -231,7 +202,7 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
         }
         sq = wave64_reduce_sum(sq);
         sq = __shfl(sq, 0, 64);
-        const float rrms = rsqrtf(sq * (1.0f / static_cast<float>(MAIN_D)) + main_eps);
+        const float rrms = rsqrtf(sq * (1.0f / static_cast<float>(MAIN_D)) + main.eps);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float y = v[j] * rrms * (1.0f + bf16_bits_to_float(wpack.v[j]));
@@ -272,37 +243,30 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             bf16x4 out_pack;
             #pragma unroll
             for (int j = 0; j < 4; ++j) out_pack.v[j] = float_to_bf16_bits_rne(v[j]);
-            reinterpret_cast<bf16x4*>(main_q_out + (static_cast<int64_t>(t) * main_hq + h_local) * MAIN_D)[lane] = out_pack;
+            reinterpret_cast<bf16x4*>(main.q_out + (static_cast<int64_t>(t) * main.hq + h_local) * MAIN_D)[lane] = out_pack;
         } else {
-            const int64_t slot = main_slot_mapping[t];
-            if (slot >= 0 && slot < main_slots) {
-                const uint16_t* v_src = row_ptr + static_cast<int64_t>(2 * main_hq + main_hk + h_local) * MAIN_D;
+            const int64_t slot = main.slots[t];
+            if (slot >= 0 && slot < main.capacity) {
+                const uint16_t* v_src = row_ptr + static_cast<int64_t>(2 * main.hq + main.hk + h_local) * MAIN_D;
                 const bf16x4 vpack = reinterpret_cast<const bf16x4*>(v_src)[lane];
-                const int64_t blk = slot / main_page_size;
-                const int64_t off = slot % main_page_size;
-                const int64_t k_base = blk * main_kv_strides.k_blk + off * main_kv_strides.k_tok + h_local * main_kv_strides.k_head;
-                const int64_t v_base = blk * main_kv_strides.v_blk + off * main_kv_strides.v_tok + h_local * main_kv_strides.v_head;
+                const int64_t blk = slot / main.page_size;
+                const int64_t off = slot % main.page_size;
+                const int64_t k_base = main.k_strides.offset(blk, off, h_local);
+                const int64_t v_base = main.v_strides.offset(blk, off, h_local);
+                // K must round to BF16 before FP8 quantization, just like standalone store.
+                bf16x4 k_bf16;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) k_bf16.v[j] = float_to_bf16_bits_rne(v[j]);
                 if constexpr (MAIN_KV_FP8_E5M2) {
-                    const float inv_ks = load_inv_scale(main_k_scale_ptr, fallback_inv_k_scale);
-                    const float inv_vs = load_inv_scale(main_v_scale_ptr, fallback_inv_v_scale);
-                    uint32_t k_packed =
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(float_to_bf16_bits_rne(v[0])) * inv_ks))) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(float_to_bf16_bits_rne(v[1])) * inv_ks)) << 8) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(float_to_bf16_bits_rne(v[2])) * inv_ks)) << 16) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(float_to_bf16_bits_rne(v[3])) * inv_ks)) << 24);
-                    uint32_t v_packed =
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(vpack.v[0]) * inv_vs))) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(vpack.v[1]) * inv_vs)) << 8) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(vpack.v[2]) * inv_vs)) << 16) |
-                        (static_cast<uint32_t>(float_to_fp8_e5m2_rne(bf16_bits_to_float(vpack.v[3]) * inv_vs)) << 24);
-                    reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(main_k_cache) + k_base)[lane] = k_packed;
-                    reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(main_v_cache) + v_base)[lane] = v_packed;
+                    const float inv_ks = main.k_scale ? inv_scale(*main.k_scale) : main.inv_k;
+                    const float inv_vs = main.v_scale ? inv_scale(*main.v_scale) : main.inv_v;
+                    auto* kp = static_cast<uint8_t*>(main.k_cache) + k_base;
+                    auto* vp = static_cast<uint8_t*>(main.v_cache) + v_base;
+                    reinterpret_cast<uint32_t*>(kp)[lane] = pack_e5m2x4(k_bf16, inv_ks);
+                    reinterpret_cast<uint32_t*>(vp)[lane] = pack_e5m2x4(vpack, inv_vs);
                 } else {
-                    bf16x4 k_bf16;
-                    #pragma unroll
-                    for (int j = 0; j < 4; ++j) k_bf16.v[j] = float_to_bf16_bits_rne(v[j]);
-                    reinterpret_cast<bf16x4*>(reinterpret_cast<uint16_t*>(main_k_cache) + k_base)[lane] = k_bf16;
-                    reinterpret_cast<bf16x4*>(reinterpret_cast<uint16_t*>(main_v_cache) + v_base)[lane] = vpack;
+                    reinterpret_cast<bf16x4*>(reinterpret_cast<uint16_t*>(main.k_cache) + k_base)[lane] = k_bf16;
+                    reinterpret_cast<bf16x4*>(reinterpret_cast<uint16_t*>(main.v_cache) + v_base)[lane] = vpack;
                 }
             }
         }
@@ -557,83 +521,43 @@ void qsa_prepare_fp8(
                 positions.size(-1) >= num_tokens && cos_sin_cache.dim() == 2 &&
                 cos_sin_cache.size(1) == 64 && (cs_bf16 || cos_sin_cache.scalar_type() == at::kFloat),
                 "expected positions [T] or [3,T] and BF16/FP32 rotary cache [L,64]");
-    const MainKvStrides kv_strides{
-        main_k_cache.stride(0), main_k_cache.stride(1), main_k_cache.stride(2),
-        main_v_cache.stride(0), main_v_cache.stride(1), main_v_cache.stride(2),
+
+    const auto* ks = main_k_scale_t ? main_k_scale_t->data_ptr<float>() : nullptr;
+    const auto* vs = main_v_scale_t ? main_v_scale_t->data_ptr<float>() : nullptr;
+    auto bf16 = [](const at::Tensor& t) { return static_cast<uint16_t*>(t.data_ptr()); };
+    const MainParams main{
+        bf16(main_qkv), bf16(main_q_norm_w), bf16(main_k_norm_w), main_qkv.stride(0), float(main_eps),
+        bf16(main_q_out), bf16(main_gate_out), main_k_cache.data_ptr(), main_v_cache.data_ptr(),
+        qsa_kv::strides(main_k_cache), qsa_kv::strides(main_v_cache), main_slot_mapping.data_ptr<int64_t>(),
+        ks, vs, qsa_kv::inv_scale(float(main_k_scale)), qsa_kv::inv_scale(float(main_v_scale)),
+        main_hq, main_hk, main_page_size, main_k_cache.size(0) * main_page_size
     };
-
-    const float* ks_ptr = main_k_scale_t ? main_k_scale_t->data_ptr<float>() : nullptr;
-    const float* vs_ptr = main_v_scale_t ? main_v_scale_t->data_ptr<float>() : nullptr;
-    const float inv_ks = 1.0f / static_cast<float>(main_k_scale);
-    const float inv_vs = 1.0f / static_cast<float>(main_v_scale);
-
-    const int total_blocks = num_k_work + num_tokens * idx_hq + num_tokens * (main_hq + main_hk);
+    const int blocks = num_k_work + num_tokens * (idx_hq + main_hq + main_hk);
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-
-#define LAUNCH_QSA_PREP(FP8, P2D, KM, CPOS, CSBF)                                                \
-    hipLaunchKernelGGL(                                                                          \
-        (qsa_prepare_fp8_e5m2_kernel<FP8, P2D, KM, CPOS, CSBF>),                                 \
-        dim3(total_blocks), dim3(64), 0, stream,                                                 \
-        reinterpret_cast<const uint16_t*>(idx_q.data_ptr()), idx_q.stride(0),                    \
-        reinterpret_cast<const uint16_t*>(idx_k.data_ptr()), idx_k.stride(0),                    \
-        positions.data_ptr<int64_t>(), pos_stride_axis, pos_stride_tok,                          \
-        cos_sin_cache.data_ptr(),                                                                \
-        reinterpret_cast<const uint16_t*>(idx_q_norm_w.data_ptr()),                              \
-        reinterpret_cast<const uint16_t*>(idx_k_norm_w.data_ptr()),                              \
-        static_cast<float>(idx_eps),                                                             \
-        reinterpret_cast<uint16_t*>(idx_q_out.data_ptr()),                                       \
-        idx_q_out.stride(0), idx_q_out.stride(1),                                                \
-        reinterpret_cast<uint16_t*>(state_cache.data_ptr()),                                     \
-        state_cache.stride(0), state_cache.stride(1),                                            \
-        state_slots.data_ptr<int64_t>(),                                                         \
-        state_block_table.data_ptr<int32_t>(), state_block_table.stride(0),                      \
-        query_start_loc.data_ptr<int32_t>(),                                                     \
-        logical_positions.data_ptr<int32_t>(),                                                   \
-        compressed_slots.data_ptr<int64_t>(),                                                    \
-        k_work_metadata.data_ptr<int32_t>(),                                                     \
-        reinterpret_cast<uint16_t*>(compressed_cache.data_ptr()),                                \
-        compressed_cache.stride(0), compressed_cache.stride(1),                                  \
-        num_tokens, static_cast<int>(state_cache.size(0)),                                       \
-        static_cast<int>(compressed_cache.size(0)), num_k_work, idx_hq,                          \
-        static_cast<int>(compress_ratio), static_cast<int>(state_cache.size(1)),                 \
-        static_cast<int>(compressed_cache.size(1)),                                              \
-        static_cast<int>(mrope_sec1), static_cast<int>(mrope_sec2),                              \
-        reinterpret_cast<const uint16_t*>(main_qkv.data_ptr()), main_qkv.stride(0),              \
-        reinterpret_cast<const uint16_t*>(main_q_norm_w.data_ptr()),                             \
-        reinterpret_cast<const uint16_t*>(main_k_norm_w.data_ptr()),                             \
-        static_cast<float>(main_eps),                                                            \
-        reinterpret_cast<uint16_t*>(main_q_out.data_ptr()),                                      \
-        reinterpret_cast<uint16_t*>(main_gate_out.data_ptr()),                                   \
-        main_k_cache.data_ptr(), main_v_cache.data_ptr(), kv_strides,                            \
-        main_slot_mapping.data_ptr<int64_t>(), ks_ptr, vs_ptr, inv_ks, inv_vs,                   \
-        main_hq, main_hk, main_page_size, main_k_cache.size(0) * main_page_size,         \
-        static_cast<int>(query_start_loc.numel() - 1))
-
-#define DISPATCH_CS(FP8, P2D, KM, CPOS)                                                          \
-    do {                                                                                         \
-        if (cs_bf16) { LAUNCH_QSA_PREP(FP8, P2D, KM, CPOS, true); }                              \
-        else         { LAUNCH_QSA_PREP(FP8, P2D, KM, CPOS, false); }                             \
-    } while (0)
-
-#define DISPATCH_CPOS(FP8, P2D, KM)                                                              \
-    do {                                                                                         \
-        if (cache_has_rope_pos) { DISPATCH_CS(FP8, P2D, KM, true); }                             \
-        else                    { DISPATCH_CS(FP8, P2D, KM, false); }                            \
-    } while (0)
-
-#define DISPATCH_POS(FP8)                                                                        \
-    do {                                                                                         \
-        if (is_2d_pos) { DISPATCH_CPOS(FP8, true, true); }                                       \
-        else if (is_k_mrope) { DISPATCH_CPOS(FP8, false, true); }                                \
-        else { DISPATCH_CPOS(FP8, false, false); }                                               \
-    } while (0)
-
-    if (main_kv_fp8_e5m2) { DISPATCH_POS(true); }
-    else                  { DISPATCH_POS(false); }
-
-#undef DISPATCH_POS
-#undef DISPATCH_CPOS
-#undef DISPATCH_CS
-#undef LAUNCH_QSA_PREP
+    auto launch = [&](auto kernel) {
+        hipLaunchKernelGGL(kernel, dim3(blocks), dim3(64), 0, stream,
+            bf16(idx_q), idx_q.stride(0), bf16(idx_k), idx_k.stride(0),
+            positions.data_ptr<int64_t>(), pos_stride_axis, pos_stride_tok, cos_sin_cache.data_ptr(),
+            bf16(idx_q_norm_w), bf16(idx_k_norm_w), float(idx_eps),
+            bf16(idx_q_out), idx_q_out.stride(0), idx_q_out.stride(1),
+            bf16(state_cache), state_cache.stride(0), state_cache.stride(1),
+            state_slots.data_ptr<int64_t>(), state_block_table.data_ptr<int32_t>(), state_block_table.stride(0),
+            query_start_loc.data_ptr<int32_t>(), logical_positions.data_ptr<int32_t>(),
+            compressed_slots.data_ptr<int64_t>(), k_work_metadata.data_ptr<int32_t>(),
+            bf16(compressed_cache), compressed_cache.stride(0), compressed_cache.stride(1),
+            num_tokens, int(state_cache.size(0)), int(compressed_cache.size(0)), num_k_work, idx_hq,
+            int(compress_ratio), int(state_cache.size(1)), int(compressed_cache.size(1)),
+            int(mrope_sec1), int(mrope_sec2), main,
+            int(query_start_loc.numel() - 1));
+    };
+    BOOL_SWITCH(main_kv_fp8_e5m2, FP8, [&] {
+        BOOL_SWITCH(cache_has_rope_pos, CachePos, [&] {
+            BOOL_SWITCH(cs_bf16, CS, [&] {
+                if (is_2d_pos) launch(qsa_prepare_fp8_e5m2_kernel<FP8, true, true, CachePos, CS>);
+                else if (is_k_mrope) launch(qsa_prepare_fp8_e5m2_kernel<FP8, false, true, CachePos, CS>);
+                else launch(qsa_prepare_fp8_e5m2_kernel<FP8, false, false, CachePos, CS>);
+            });
+        });
+    });
     C10_HIP_CHECK(hipGetLastError());
 }

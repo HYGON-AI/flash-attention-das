@@ -53,4 +53,31 @@ __device__ __forceinline__ uint8_t float_to_fp8_e5m2_rne(float f) {
     return sign | static_cast<uint8_t>(abs_u < 0x38800000u ? sub : normal);
 }
 
+// Host scalars and device tensors follow the same FP32 reciprocal convention.
+__host__ __device__ __forceinline__ float inv_scale(float scale) {
+    return 1.0f / scale;
+}
+
+struct PageStrides {
+    int64_t page, token, head;
+
+    __device__ __forceinline__ int64_t offset(int64_t p, int64_t t, int h) const {
+        return p * page + t * token + h * head;
+    }
+};
+
+inline PageStrides strides(const at::Tensor& cache) {
+    return {cache.stride(0), cache.stride(1), cache.stride(2)};
+}
+
+__device__ __forceinline__ uint32_t pack_e5m2x4(bf16x4 x, float inv) {
+    uint32_t packed = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const auto byte = float_to_fp8_e5m2_rne(bf16_bits_to_float(x.v[i]) * inv);
+        packed |= uint32_t(byte) << (8 * i);
+    }
+    return packed;
+}
+
 }  // namespace qsa_kv

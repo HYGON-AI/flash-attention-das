@@ -3,11 +3,12 @@
 #pragma once
 
 #include "sparse_attention.h"
+#include <algorithm>
 
 namespace qsa_paged_decode {
 
-using shortx4 = short __attribute__((ext_vector_type(4)));
-using floatx4 = float __attribute__((ext_vector_type(4)));
+using sparse_attention_detail::mmac::Half4;
+using sparse_attention_detail::mmac::Float4;
 
 static constexpr int MAX_ROWS = 96;
 static constexpr int BLOCK_TOPK = 512;
@@ -16,17 +17,6 @@ static constexpr int OUTPUT_WIDTH = BLOCK_TOPK * COMPRESS_RATIO + (COMPRESS_RATI
 static constexpr int HIST1_BINS = 512;
 static constexpr int HIST2_BINS = 2048;
 static constexpr int CAND_CAP = 16384;
-
-static __device__ __forceinline__ floatx4 mmac_bf16_16x16x16(
-    shortx4 a, shortx4 b, floatx4 c) {
-#if defined(__gfx936__) || defined(__gfx928__)
-    return __builtin_amdgcn_mmac_f32_16x16x16bf16(a, b, c);
-#elif defined(__gfx938__)
-    return __builtin_hcu_mmac_f32_16x16x16_bf16_lit_lts(a, b, c, false, false);
-#else
-    return c;
-#endif
-}
 
 static __device__ __forceinline__ uint32_t score_to_bucket1(uint32_t bits) {
     // Keys 0 and 1 have dedicated bins for missing pages and ReLU zeros.
@@ -246,10 +236,10 @@ void qsa_score_vmmac_kernel(
     __syncthreads();
 
     // One query fragment is reused across the complete split.
-    shortx4 q_frag[8];
+    Half4 q_frag[8];
     #pragma unroll
     for (int ks = 0; ks < 8; ++ks)
-        q_frag[ks] = *reinterpret_cast<const shortx4*>(&sQ[l_lo][ks * 16 + l_hi * 4]);
+        q_frag[ks] = *reinterpret_cast<const Half4*>(&sQ[l_lo][ks * 16 + l_hi * 4]);
 
     const int32_t* pt_row = page_table_ptr + (int64_t)req_id * pt_row_stride;
     const int64_t page_stride_u16 = k_page_stride_u16;
@@ -316,13 +306,12 @@ void qsa_score_vmmac_kernel(
             }
         }
 
-        floatx4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+        Float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const int k_lds = ks * 16 + l_hi * 4;
-            shortx4 qf = q_frag[ks];
-            shortx4 kf = *reinterpret_cast<const shortx4*>(&sK[wave_id][l_lo][k_lds]);
-            acc = mmac_bf16_16x16x16(qf, kf, acc);
+            const auto kf = *reinterpret_cast<const Half4*>(&sK[wave_id][l_lo][k_lds]);
+            sparse_attention_detail::mmac::dot(q_frag[ks], kf, acc);
         }
 
         #pragma unroll
@@ -426,12 +415,9 @@ void qsa_hist_splitk_kernel(
     uint64_t same_mask = __ballot(run_bkt == first_bkt);
     if (same_mask == ~0ull) {
         uint32_t total = run_cnt;
-        total += __shfl_xor(total, 1, 64);
-        total += __shfl_xor(total, 2, 64);
-        total += __shfl_xor(total, 4, 64);
-        total += __shfl_xor(total, 8, 64);
-        total += __shfl_xor(total, 16, 64);
-        total += __shfl_xor(total, 32, 64);
+        #pragma unroll
+        for (int mask = 1; mask < 64; mask <<= 1)
+            total += __shfl_xor(total, mask, 64);
         if ((tid & 63) == 0 && total > 0u) atomicAdd(&sHist[first_bkt], total);
     } else if (run_cnt > 0u) {
         atomicAdd(&sHist[run_bkt], run_cnt);
@@ -543,6 +529,21 @@ static __device__ __forceinline__ void find_thresh_in_hist(
     }
 }
 
+// The same aligned scan is used for each radix pass, including the 0..3 item tail.
+template <class Visit>
+__device__ __forceinline__ void scan_scores(const uint32_t* scores, int count, Visit visit) {
+    const int end = count & ~3;
+    for (int base = threadIdx.x * 4; base < end; base += 512 * 4) {
+        const uint4 v = *reinterpret_cast<const uint4*>(scores + base);
+        visit(base, v.x);
+        visit(base + 1, v.y);
+        visit(base + 2, v.z);
+        visit(base + 3, v.w);
+    }
+    const int tail = end + threadIdx.x;
+    if (tail < count) visit(tail, scores[tail]);
+}
+
 __global__ __launch_bounds__(512, 1)
 void qsa_select_and_expand_kernel(
     const uint32_t* __restrict__ scores_u32,
@@ -594,23 +595,13 @@ void qsa_select_and_expand_kernel(
     const uint32_t* srow = scores_u32 + (int64_t)r * scores_stride;
     const int vis = rm.visible;
 
+    auto append_top = [&](int col, bool keep) {
+        const uint32_t pos = warp_atomic_alloc(keep, &sMeta[4]);
+        if (keep && pos < BLOCK_TOPK) sTopIdx[pos] = col;
+    };
+
     if (b1 <= 1u) {
-        const int vis_vec = vis & ~3;
-        for (int base = tid * 4; base < vis_vec; base += 512 * 4) {
-            uint4 v = *reinterpret_cast<const uint4*>(srow + base);
-            uint32_t vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                bool gt = (vals[k] > b1);
-                uint32_t p = warp_atomic_alloc(gt, &sMeta[4]);
-                if (gt && p < (uint32_t)BLOCK_TOPK) sTopIdx[p] = base + k;
-            }
-        }
-        for (int c = vis_vec + tid; c < vis; c += 512) {
-            bool gt = (srow[c] > b1);
-            uint32_t p = warp_atomic_alloc(gt, &sMeta[4]);
-            if (gt && p < (uint32_t)BLOCK_TOPK) sTopIdx[p] = c;
-        }
+        scan_scores(srow, vis, [&](int col, uint32_t bits) { append_top(col, bits > b1); });
         __syncthreads();
         for (int base = vis - 1; base >= 0; base -= 512) {
             if (__syncthreads_or(sMeta[5] >= need1)) break;
@@ -624,45 +615,25 @@ void qsa_select_and_expand_kernel(
         return;
     }
 
-    const bool use_cand_buf = (cnt_eq1 <= (uint32_t)CAND_CAP);
-    int32_t* c_idx = cand_idx_buf + (int64_t)r * CAND_CAP;
-    uint32_t* c_val = cand_val_buf + (int64_t)r * CAND_CAP;
+    const int capacity = min(CAND_CAP, scores_stride);
+    const bool use_cand_buf = cnt_eq1 <= uint32_t(capacity);
+    int32_t* c_idx = cand_idx_buf + int64_t(r) * capacity;
+    uint32_t* c_val = cand_val_buf + int64_t(r) * capacity;
 
-    // Fast path for huge non-zero tied buckets (e.g. constant/clustered scores where
-    // cnt_eq1 > CAND_CAP): check exact min==max in one atomic-free pass; if all items
-    // in b1 share the exact same 32-bit score, take the last `need1` in reverse index
-    // order (avoids histogram contention).
+    // An oversized bucket with identical keys can skip both lower radix passes.
     if (!use_cand_buf) {
         uint32_t t_min = 0xFFFFFFFFu;
         uint32_t t_max = 0u;
-        const int vis_vec_f = vis & ~3;
-        for (int base = tid * 4; base < vis_vec_f; base += 512 * 4) {
-            uint4 v = *reinterpret_cast<const uint4*>(srow + base);
-            uint32_t vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                uint32_t bits = vals[k];
-                uint32_t bkt = score_to_bucket1(bits);
-                if (bkt > b1) {
-                    uint32_t pos = atomicAdd(&sMeta[4], 1u);
-                    if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = base + k;
-                } else if (bkt == b1) {
-                    if (bits < t_min) t_min = bits;
-                    if (bits > t_max) t_max = bits;
-                }
+        scan_scores(srow, vis, [&](int col, uint32_t bits) {
+            const uint32_t bucket = score_to_bucket1(bits);
+            if (bucket > b1) {
+                const auto pos = atomicAdd(&sMeta[4], 1u);
+                if (pos < BLOCK_TOPK) sTopIdx[pos] = col;
+            } else if (bucket == b1) {
+                t_min = min(t_min, bits);
+                t_max = max(t_max, bits);
             }
-        }
-        for (int c = vis_vec_f + tid; c < vis; c += 512) {
-            uint32_t bits = srow[c];
-            uint32_t bkt = score_to_bucket1(bits);
-            if (bkt > b1) {
-                uint32_t pos = atomicAdd(&sMeta[4], 1u);
-                if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
-            } else if (bkt == b1) {
-                if (bits < t_min) t_min = bits;
-                if (bits > t_max) t_max = bits;
-            }
-        }
+        });
         #pragma unroll
         for (int off = 32; off > 0; off >>= 1) {
             uint32_t om = __shfl_xor(t_min, off, 64);
@@ -713,45 +684,18 @@ void qsa_select_and_expand_kernel(
     for (int i = tid; i < HIST2_BINS; i += 512) sHist2[i] = 0u;
     __syncthreads();
 
-    const int vis_vec = vis & ~3;
-    for (int base = tid * 4; base < vis_vec; base += 512 * 4) {
-        uint4 v = *reinterpret_cast<const uint4*>(srow + base);
-        uint32_t vals[4] = {v.x, v.y, v.z, v.w};
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            uint32_t bits = vals[k];
-            uint32_t bkt = score_to_bucket1(bits);
-            bool is_gt = (bkt > b1);
-            bool is_eq = (bkt == b1);
-            uint32_t pos = warp_atomic_alloc(is_gt, &sMeta[4]);
-            if (is_gt && pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = base + k;
-            if (is_eq) atomicAdd(&sHist2[score_to_bucket2(bits)], 1u);
-            if (use_cand_buf) {
-                uint32_t cp = warp_atomic_alloc(is_eq, &sMeta[5]);
-                if (is_eq && cp < (uint32_t)CAND_CAP) {
-                    c_idx[cp] = base + k;
-                    c_val[cp] = bits;
-                }
+    scan_scores(srow, vis, [&](int col, uint32_t bits) {
+        const auto bucket = score_to_bucket1(bits);
+        append_top(col, bucket > b1);
+        if (bucket == b1) atomicAdd(&sHist2[score_to_bucket2(bits)], 1u);
+        if (use_cand_buf) {
+            const auto pos = warp_atomic_alloc(bucket == b1, &sMeta[5]);
+            if (bucket == b1 && pos < capacity) {
+                c_idx[pos] = col;
+                c_val[pos] = bits;
             }
         }
-    }
-    for (int c = vis_vec + tid; c < vis; c += 512) {
-        uint32_t bits = srow[c];
-        uint32_t bkt = score_to_bucket1(bits);
-        if (bkt > b1) {
-            uint32_t pos = atomicAdd(&sMeta[4], 1u);
-            if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
-        } else if (bkt == b1) {
-            atomicAdd(&sHist2[score_to_bucket2(bits)], 1u);
-            if (use_cand_buf) {
-                uint32_t cp = atomicAdd(&sMeta[5], 1u);
-                if (cp < (uint32_t)CAND_CAP) {
-                    c_idx[cp] = c;
-                    c_val[cp] = bits;
-                }
-            }
-        }
-    }
+    });
     __syncthreads();
 
     __shared__ uint32_t sMeta2[4];
@@ -778,32 +722,12 @@ void qsa_select_and_expand_kernel(
             if (bk2 == b2) atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
         }
     } else {
-        for (int base = tid * 4; base < vis_vec; base += 512 * 4) {
-            uint4 v = *reinterpret_cast<const uint4*>(srow + base);
-            uint32_t vals[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                uint32_t bits = vals[k];
-                bool in_b1 = (score_to_bucket1(bits) == b1);
-                uint32_t bk2 = score_to_bucket2(bits);
-                bool is_gt = in_b1 && (bk2 > b2);
-                uint32_t pos = warp_atomic_alloc(is_gt, &sMeta[4]);
-                if (is_gt && pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = base + k;
-                if (in_b1 && bk2 == b2) atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
-            }
-        }
-        for (int c = vis_vec + tid; c < vis; c += 512) {
-            uint32_t bits = srow[c];
-            if (score_to_bucket1(bits) == b1) {
-                uint32_t bk2 = score_to_bucket2(bits);
-                if (bk2 > b2) {
-                    uint32_t pos = atomicAdd(&sMeta[4], 1u);
-                    if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
-                } else if (bk2 == b2) {
-                    atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
-                }
-            }
-        }
+        scan_scores(srow, vis, [&](int col, uint32_t bits) {
+            const bool in_bucket = score_to_bucket1(bits) == b1;
+            const auto lower = score_to_bucket2(bits);
+            append_top(col, in_bucket && lower > b2);
+            if (in_bucket && lower == b2) atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
+        });
     }
     __syncthreads();
 
@@ -883,14 +807,15 @@ inline bool try_launch(
         num_rows * scores_stride * 4 > budget) return false;
 
     // One stream-local allocation, including the histograms and radix candidates.
+    const int64_t capacity = std::min<int64_t>(CAND_CAP, scores_stride);
     constexpr int metadata = (sizeof(RowMeta) + sizeof(ReqGroup)) / sizeof(int32_t);
-    const int64_t words = scores_stride + HIST1_BINS + 2 * CAND_CAP + metadata;
+    const int64_t words = scores_stride + HIST1_BINS + 2 * capacity + metadata;
     auto scratch = at::empty({num_rows * words + 1}, out.options());
     auto* scores = reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>());
     auto* hist = scores + scores_stride * num_rows;
     auto* indices = reinterpret_cast<int32_t*>(hist + HIST1_BINS * num_rows);
-    auto* values = reinterpret_cast<uint32_t*>(indices + CAND_CAP * num_rows);
-    auto* rows = reinterpret_cast<RowMeta*>(values + CAND_CAP * num_rows);
+    auto* values = reinterpret_cast<uint32_t*>(indices + capacity * num_rows);
+    auto* rows = reinterpret_cast<RowMeta*>(values + capacity * num_rows);
     auto* groups = reinterpret_cast<ReqGroup*>(rows + num_rows);
     auto* count = reinterpret_cast<int32_t*>(groups + num_rows);
 

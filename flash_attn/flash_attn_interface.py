@@ -3108,7 +3108,9 @@ def qsa_paged_select_tokens_func(
     in original tokens. It must cover all requests, including every replay
     when used with a graph. Omitting it uses the compressed page table capacity.
     workspace_mib budgets the FP32 logits per row chunk; a single row can
-    exceed this budget. score_scale is the positive divisor of the summed
+    exceed this budget. Grouped decode also uses per-row histogram, metadata
+    and candidate storage (up to 130 KiB plus metadata per row).
+    score_scale is the positive divisor of the summed
     rectified head scores, defaulting to sqrt(dim).
     """
     selector = flash_attn_cuda.qsa_paged_select_tokens
@@ -3133,7 +3135,7 @@ def _kv_page_views(k_cache, v_cache, kv_layout, block_size):
 
 
 def _dmtp_splits(batch, window_size, kv_heads):
-    # Target the measured 80-CU occupancy with two KV heads, scaling for other GQA layouts.
+    # Measured on gfx936 (80 CU, two KV heads). num_splits overrides this default.
     profile = ((1, 16), (4, 10), (16, 5), (32, 2)) if window_size > 0 else (
         (1, 80), (4, 40), (8, 20), (16, 10), (32, 5), (64, 3))
     for limit, splits in profile:
@@ -3179,6 +3181,8 @@ def dmtp_paged_attn_fp8_func(
 
     Q is [B,L,Hq,256] or [B*L,Hq,256]. All L queries use the same visible KV
     prefix per request, restricted to its last window_size tokens if positive.
+    Invalid physical pages inside the window are masked. An empty window
+    returns zeros. The block table and per-request lengths use int32.
     Optional FP32 workspace (partial_o, partial_lse) needs B*L*Hq*num_splits
     slots of 256 and 1 elements respectively. No per-device shared scratch.
     """
@@ -3225,6 +3229,8 @@ def store_kv_fp8_func(
 ) -> None:
     """Write BF16 K/V [T,Hkv,256] divided by their scales into E5M2 cache slots.
     Negative slots skip padding. Cache tensors are updated in place.
+    Scales are positive FP32 values. Both KV writers multiply BF16 by the
+    FP32 reciprocal before rounding to E5M2.
     """
     k_cache, v_cache = _kv_page_views(k_cache, v_cache, kv_layout, block_size)
     _store_kv_fp8(k, v, k_cache, v_cache, slot_mapping, k_scale, v_scale)
@@ -3297,6 +3303,11 @@ def _qsa_inplace_fake(*args, **kwargs):
     return None
 
 
+def _qsa_scale_args(scale):
+    # Keep tensor scales on device so graph replays observe updated values.
+    return (scale, 1.0) if isinstance(scale, torch.Tensor) else (None, float(scale))
+
+
 def qsa_prepare_fp8_func(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -3335,6 +3346,10 @@ def qsa_prepare_fp8_func(
     The indexer uses 128 channels and the main attention uses 256. Positions
     are [T] or [3,T] with 64 rotary channels. Writes q_out, state, compressed K
     and both paged caches in place. Returns main Q and its unactivated gate.
+    Main KV uses [pages, page_size, heads, 256] views. For FP8, pass positive
+    scales as numbers or scalar FP32 tensors on the same device.
+    k_work_metadata contains (request, group) rows, including group 0 for
+    a request that only updates its history and emits no compressed key.
     """
     T = q.size(0)
     q, k = q.flatten(1), k.flatten(1)
@@ -3349,10 +3364,8 @@ def qsa_prepare_fp8_func(
         return main_q_out, main_gate_out
 
     sec = mrope_section if mrope_section is not None else (0, 0, 0)
-    ks_t = main_k_scale if isinstance(main_k_scale, torch.Tensor) else None
-    vs_t = main_v_scale if isinstance(main_v_scale, torch.Tensor) else None
-    ks_f = 1.0 if ks_t is not None else float(main_k_scale)
-    vs_f = 1.0 if vs_t is not None else float(main_v_scale)
+    ks_t, ks_f = _qsa_scale_args(main_k_scale)
+    vs_t, vs_f = _qsa_scale_args(main_v_scale)
 
     _qsa_prepare_fp8(
         maybe_contiguous(q), maybe_contiguous(k), positions.to(torch.int64),
