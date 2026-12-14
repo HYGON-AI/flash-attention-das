@@ -338,3 +338,22 @@ def test_deterministic_graph_and_batch(select):
         single = select(q[:1], keys.flip(0), table.flip(1), owner[:1],
                         positions[:1], lengths, deterministic=True)
         torch.testing.assert_close(single[0].cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("rows,blocks,tied", [
+    (7, 8192, False), (8, 8191, False), (8, 8192, False), (9, 8193, False),
+    (64, 16385, True), (96, 17003, False), (97, 17003, False),
+])
+def test_grouped_decode_boundaries(select, rows, blocks, tied):
+    # Grouped decode covers 8..96 rows and >=8192 columns on gfx936.
+    # Mix short and long prefixes, interleave requests and reverse the physical pages.
+    lengths = [blocks * 4, blocks * 4 - 5]
+    requests = [i % 2 for i in range(rows)]
+    positions = [lengths[r] - 1 - i % 19 for i, r in enumerate(requests)]
+    positions[0] = 16
+    args = inputs((blocks + 1) // 2, [[0, 1], [1, 0]], requests, positions, lengths)
+    if tied:
+        # More than 16K identical candidates must still give distinct, visible groups.
+        args[0].zero_()
+    result = select(*args, max_seq_len=max(lengths))
+    check_indices(result, args, 2048, 4, unique_scores=not tied)
