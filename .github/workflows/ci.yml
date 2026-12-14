@@ -21,6 +21,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
 
 concurrency:
   # Fork pull_request events and unrelated labels must not cancel an approved run.
@@ -46,7 +48,7 @@ jobs:
        github.event.pull_request.head.repo.full_name != github.repository &&
        github.event.label.name == 'run-hygon-ci')
     runs-on: hygon-cpu
-    timeout-minutes: 5
+    timeout-minutes: 20
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}
     steps:
@@ -94,7 +96,7 @@ jobs:
     name: Build (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     needs: authorize
     runs-on: hygon-build
-    timeout-minutes: 180
+    timeout-minutes: 360
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: --volume /opt/hyhal:/opt/hyhal:ro
@@ -370,7 +372,7 @@ jobs:
     needs: [authorize, build, test]
     if: ${{ !cancelled() && needs.authorize.result != 'skipped' }}
     runs-on: hygon-cpu
-    timeout-minutes: 5
+    timeout-minutes: 20
     steps:
       - name: Require authorization, builds and tests to pass
         shell: bash
@@ -418,7 +420,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.pipeline == 'nightly'))
     runs-on: hygon-build
-    timeout-minutes: 180
+    timeout-minutes: 360
     container:
       image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: --volume /opt/hyhal:/opt/hyhal:ro
