@@ -1112,7 +1112,20 @@ if not SKIP_CUDA_BUILD:
         """Link gcc-toolset libstdc++_nonshared.a privately when present (e.g. Rocky 8 CI)
         so standalone extensions do not depend on libflash_attention_c.so for symbols like
         std::__cxx11::basic_string::_M_replace_cold on older/newer glibc/libstdc++ hosts."""
-        for compiler in (os.environ.get("CXX", "hipcc"), "g++"):
+        def _gcc_ver_key(path):
+            m = re.search(r"/gcc/[^/]+/(\d+(?:\.\d+)*)/", path) or re.search(r"gcc-toolset-(\d+)", path)
+            return tuple(int(part) for part in m.group(1).split(".")) if m else ()
+
+        candidates = []
+        seen = set()
+        for priority, compiler in enumerate((
+            os.environ.get("PYTORCH_NVCC", "aicc"),
+            "g++",
+            os.environ.get("CXX", "hipcc"),
+        )):
+            if not compiler or compiler in seen:
+                continue
+            seen.add(compiler)
             try:
                 out = subprocess.check_output(
                     [compiler, "-print-file-name=libstdc++_nonshared.a"],
@@ -1122,10 +1135,14 @@ if not SKIP_CUDA_BUILD:
             except Exception:
                 out = ""
             if out and os.path.isfile(out):
-                return [
-                    f"-Wl,--whole-archive,{out},--no-whole-archive",
-                    "-Wl,--exclude-libs,libstdc++_nonshared.a",
-                ]
+                norm = os.path.normpath(out)
+                candidates.append((_gcc_ver_key(norm), -priority, norm))
+        if candidates:
+            _, _, best = max(candidates)
+            return [
+                f"-Wl,--whole-archive,{best},--no-whole-archive",
+                "-Wl,--exclude-libs,libstdc++_nonshared.a",
+            ]
         return []
 
     _sparse_gqa4_ext = CUDAExtension(
