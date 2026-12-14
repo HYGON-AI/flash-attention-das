@@ -3187,21 +3187,26 @@ def sparse_gqa_attention_backward(
     kv_blocks: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     q_blocks: Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
     mask: torch.Tensor,
+    scale: float = 0.0625,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """BF16 G8/D256 backward with FlexAttention's 64-token block metadata.
+    """BF16 sparse GQA backward with shared or per-sample FlexAttention masks.
 
-    Q/K/out/dout use contiguous [1, H, S, 256]. V has the same logical
-    shape as K and token-major strides. LSE is FP32 in the log2 domain.
-    Each directional metadata tuple is (count, index, full_count, full_index)
-    with Int32 arrays. The reverse tuple is the transpose of the forward
-    tuple. Partial and full block lists must be unique and disjoint.
-    S must be a multiple of 64 up to 16384. The contiguous mask applies
-    only to partial blocks. Pass S*S bool entries or uint8 [1, S, S//8],
-    where bit (k % 8) in byte (k // 8) selects key k, low bit first.
-    Supply the raw forward output and zero dout for dummy-only queries.
+    Q/out/dout are contiguous [B, Hq, Sq, 256]. K is contiguous
+    [B, Hkv, Sk, 256]. V has the same shape as K, with contiguous or
+    token-major storage. Hq = 8 * Hkv. Sq and Sk independently range
+    from 1 to 16384. Use the forward scale, raw output, FP32 log2 LSE
+    [B, Hq, Sq] and zero dout for dummy-only queries.
+
+    For R = ceil(Sq/64), C = ceil(Sk/64), kv_blocks has int32 partial
+    counts [N, 1, R] and indices [N, 1, R, C] followed by full counts
+    and indices. q_blocks lists the transposed relations, swapping R/C.
+    Lists must be unique and disjoint. N is B or 1 for shared lists.
+    All heads share the contiguous partial mask, bool [B or 1, Sq, Sk]
+    (or flattened) or uint8 [B or 1, Sq, ceil(Sk/8)], low bit first.
+    Full blocks include only in-range tokens.
     """
     return tuple(flash_attn_cuda.sparse_gqa_attention_backward(
-        q, k, v, out, lse, dout, kv_blocks, q_blocks, mask
+        q, k, v, out, lse, dout, kv_blocks, q_blocks, mask, scale
     ))
 
 
