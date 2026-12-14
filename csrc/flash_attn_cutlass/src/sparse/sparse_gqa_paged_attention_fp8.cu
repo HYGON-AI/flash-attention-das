@@ -415,7 +415,7 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     const at::Tensor &logical_indices, const at::Tensor &block_table,
     const at::Tensor &token_to_req, c10::optional<at::Tensor> out,
     c10::optional<at::Tensor> k_scale, c10::optional<at::Tensor> v_scale,
-    c10::optional<std::string> kv_cache_dtype) {
+    c10::optional<std::string> kv_cache_dtype, c10::optional<at::Tensor> gate) {
     using namespace sparse_gqa_paged_detail;
     TORCH_CHECK(q.is_cuda(), "Q must be on the accelerator");
     TORCH_CHECK(k_cache.scalar_type() == v_cache.scalar_type(), "K/V must have the same dtype");
@@ -447,13 +447,13 @@ at::Tensor sparse_gqa_paged_attention_fp8(
                 k_cache.stride(2) == v_cache.stride(2);
             if (shared_offsets)
                 return run_paged_attention<Fp8CacheViaHalf<true, true, true>>(q, k_cache, v_cache, logical_indices,
-                                                            block_table, token_to_req, out, ks, vs, &props);
+                                                            block_table, token_to_req, out, gate, ks, vs, &props);
             return run_paged_attention<Fp8CacheViaHalf<true, true>>(q, k_cache, v_cache, logical_indices,
-                                                  block_table, token_to_req, out, ks, vs, &props);
+                                                  block_table, token_to_req, out, gate, ks, vs, &props);
         }
 #endif
         return run_paged_attention<Fp8CacheViaHalf<true>>(q, k_cache, v_cache, logical_indices,
-                                         block_table, token_to_req, out, ks, vs, &props);
+                                         block_table, token_to_req, out, gate, ks, vs, &props);
     }
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     // E4 half conversion helps populated grids; tiny grids retain the decoder.
@@ -461,8 +461,8 @@ at::Tensor sparse_gqa_paged_attention_fp8(
         q.dim() == 3 && k_cache.dim() == 4 && k_cache.size(2) > 0 &&
         q.size(0) >= 1 + 127 / k_cache.size(2))
         return run_paged_attention<Fp8CacheViaHalf<false>>(q, k_cache, v_cache, logical_indices,
-                                          block_table, token_to_req, out, ks, vs, &props);
+                                          block_table, token_to_req, out, gate, ks, vs, &props);
 #endif
     return run_paged_attention<Fp8Cache<false>>(q, k_cache, v_cache, logical_indices,
-                               block_table, token_to_req, out, ks, vs, &props);
+                               block_table, token_to_req, out, gate, ks, vs, &props);
 }

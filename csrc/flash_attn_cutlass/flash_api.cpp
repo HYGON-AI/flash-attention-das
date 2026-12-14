@@ -3052,6 +3052,32 @@ std::vector<at::Tensor> sparse_gqa_attention_backward(
     const std::vector<at::Tensor>& kv_blocks,
     const std::vector<at::Tensor>& q_blocks, const at::Tensor& mask, double scale);
 
+void dmtp_paged_attention_fp8(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& block_table, const at::Tensor& seq_lens, const at::Tensor& out,
+    c10::optional<at::Tensor> partial_o_opt, c10::optional<at::Tensor> partial_lse_opt,
+    int64_t q_len, int64_t window_size, double softmax_scale, int64_t num_splits,
+    double k_scale, double v_scale);
+
+void store_kv_fp8(
+    const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& k_cache, const at::Tensor& v_cache,
+    const at::Tensor& slot_mapping, double k_scale, double v_scale);
+
+void qsa_prepare_fp8(
+    const at::Tensor& idx_q, const at::Tensor& idx_k, const at::Tensor& positions,
+    const at::Tensor& cos_sin_cache, const at::Tensor& idx_q_norm_w, const at::Tensor& idx_k_norm_w,
+    double idx_eps, const at::Tensor& idx_q_out, const at::Tensor& state_cache,
+    const at::Tensor& state_slots, const at::Tensor& state_block_table, const at::Tensor& query_start_loc,
+    const at::Tensor& logical_positions, const at::Tensor& compressed_cache, const at::Tensor& compressed_slots,
+    const at::Tensor& k_work_metadata, int64_t compress_ratio, int64_t mrope_sec1,
+    int64_t mrope_sec2, bool is_k_mrope, bool cache_has_rope_pos,
+    const at::Tensor& main_qkv, const at::Tensor& main_q_norm_w, const at::Tensor& main_k_norm_w,
+    double main_eps, const at::Tensor& main_q_out, const at::Tensor& main_gate_out,
+    const at::Tensor& main_k_cache, const at::Tensor& main_v_cache, const at::Tensor& main_slot_mapping,
+    c10::optional<at::Tensor> main_k_scale_t, c10::optional<at::Tensor> main_v_scale_t, double main_k_scale,
+    double main_v_scale);
+
 at::Tensor qsa_paged_select_tokens(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &page_table,
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
@@ -3062,12 +3088,13 @@ at::Tensor qsa_paged_select_tokens(
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
     const at::Tensor &logical_indices, const at::Tensor &block_table,
-    const at::Tensor &token_to_req, c10::optional<at::Tensor> out);
+    const at::Tensor &token_to_req, c10::optional<at::Tensor> out, c10::optional<at::Tensor> gate);
 
 at::Tensor sparse_gqa_paged_attention_fp8(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, c10::optional<at::Tensor>,
-    c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<std::string>);
+    c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<std::string>,
+    c10::optional<at::Tensor>);
 
 std::vector<at::Tensor> fa_sparse_attention_prefill(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -3118,6 +3145,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("out"),
           pybind11::arg("lse"), pybind11::arg("dout"), pybind11::arg("kv_blocks"),
           pybind11::arg("q_blocks"), pybind11::arg("mask"), pybind11::arg("scale") = 0.0625);
+    m.def("dmtp_paged_attention_fp8", &dmtp_paged_attention_fp8);
+    m.def("store_kv_fp8", &store_kv_fp8);
+    m.def("qsa_prepare_fp8", &qsa_prepare_fp8);
     m.def("qsa_paged_select_tokens", &qsa_paged_select_tokens,
           "Select request-relative tokens from paged compressed index keys",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("page_table"),
@@ -3128,9 +3158,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,
-          "Sparse GQA forward directly over paged BF16 KV");
+          "Sparse GQA forward directly over paged BF16 KV",
+          pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+          pybind11::arg("logical_indices"), pybind11::arg("block_table"),
+          pybind11::arg("token_to_req"), pybind11::arg("out"),
+          pybind11::arg("gate") = pybind11::none());
     m.def("sparse_gqa_paged_attention_fp8", &sparse_gqa_paged_attention_fp8,
-          "Paged FP8 KV sparse GQA with BF16 Q/output and device FP32 scales");
+          "Paged FP8 KV sparse GQA with BF16 Q/output and device FP32 scales",
+          pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
+          pybind11::arg("logical_indices"), pybind11::arg("block_table"),
+          pybind11::arg("token_to_req"), pybind11::arg("out"),
+          pybind11::arg("k_scale"), pybind11::arg("v_scale"), pybind11::arg("kv_cache_dtype"),
+          pybind11::arg("gate") = pybind11::none());
     m.def("fa_sparse_attention_prefill", &fa_sparse_attention_prefill,
           "BF16 sparse prefill with natural-log LSE");
     m.def("fa_sparse_attention_decode", &fa_sparse_attention_decode,
