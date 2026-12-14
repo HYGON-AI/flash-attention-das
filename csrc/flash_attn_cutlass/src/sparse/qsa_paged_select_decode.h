@@ -1,0 +1,839 @@
+// SPDX-License-Identifier: Apache-2.0
+// Request-grouped selector for short decode batches. See try_launch for eligibility.
+#pragma once
+
+#include "sparse_attention.h"
+#include <algorithm>
+
+namespace qsa_paged_decode {
+
+using sparse_attention_detail::mmac::Half4;
+using sparse_attention_detail::mmac::Float4;
+
+static constexpr int MAX_ROWS = 96;
+static constexpr int BLOCK_TOPK = 512;
+static constexpr int COMPRESS_RATIO = 4;
+static constexpr int OUTPUT_WIDTH = BLOCK_TOPK * COMPRESS_RATIO + (COMPRESS_RATIO - 1);  // 2051
+static constexpr int HIST1_BINS = 512;
+static constexpr int HIST2_BINS = 2048;
+static constexpr int CAND_CAP = 16384;
+
+static __device__ __forceinline__ uint32_t score_to_bucket1(uint32_t bits) {
+    // Keys 0 and 1 have dedicated bins for missing pages and ReLU zeros.
+    return bits <= 1u ? bits : bits >> 22;
+}
+
+static __device__ __forceinline__ uint32_t score_to_bucket2(uint32_t bits) {
+    return (bits >> 11) & 0x7FFu;
+}
+
+static __device__ __forceinline__ uint32_t score_to_bucket3(uint32_t bits) {
+    return bits & 0x7FFu;
+}
+
+struct ReqGroup {
+    int32_t req_id;
+    int32_t n_tok;
+    int32_t r0, r1, r2, r3;
+    int32_t v0, v1, v2, v3;
+    int32_t max_vis;
+};
+
+struct RowMeta {
+    int32_t req_id;
+    int32_t seq_len;
+    int32_t visible;
+    int32_t tail_start;
+    int32_t tail_count;
+};
+
+// ============================================================================
+// Stage 1: Parallel Prep (RowMeta + Wave64 LDS ReqGroups + Clear Hist)
+// ============================================================================
+__global__ __launch_bounds__(256)
+void qsa_prep_groups_and_clear_kernel(
+    const int32_t* __restrict__ token_to_req,
+    const int64_t* __restrict__ query_positions,
+    const int32_t* __restrict__ sequence_lengths,
+    RowMeta* __restrict__ row_meta,
+    ReqGroup* __restrict__ req_groups,
+    int32_t* __restrict__ num_groups_out,
+    uint32_t* __restrict__ global_hist,
+    int num_rows,
+    int num_requests,
+    int max_cap_blocks
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    if (b < num_rows) {
+        uint32_t* h_row = global_hist + (int64_t)b * HIST1_BINS;
+        h_row[tid] = 0u;
+        h_row[tid + 256] = 0u;
+        return;
+    }
+
+    __shared__ int32_t sReq[MAX_ROWS];
+    __shared__ int32_t sVis[MAX_ROWS];
+
+    if (tid < num_rows) {
+        int32_t req = token_to_req[tid];
+        int32_t seq_len = 0;
+        int32_t vis = 0;
+        int32_t tail_start = 0;
+        int32_t tail_count = 0;
+        if (req >= 0 && req < num_requests) {
+            seq_len = sequence_lengths[req];
+            int64_t qpos = query_positions[tid];
+            if (qpos >= 0 && seq_len > 0) {
+                int64_t qb = (min(qpos, int64_t(seq_len) - 1) + 1) >> 2;
+                int64_t sb = (int64_t)seq_len >> 2;
+                int64_t v = (qb < sb) ? qb : sb;
+                if (v > max_cap_blocks) v = max_cap_blocks;
+                if (v < 0) v = 0;
+                vis = (int32_t)v;
+                if ((qpos >> 2) <= (seq_len >> 2)) {
+                    tail_start = int32_t(qpos & ~int64_t(3));
+                    tail_count = (int(qpos & 3) + 1) & 3;
+                }
+            }
+        }
+        row_meta[tid] = {req, seq_len, vis, tail_start, tail_count};
+        sReq[tid] = (vis > BLOCK_TOPK) ? req : -1;
+        sVis[tid] = vis;
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        int32_t req0 = (tid < num_rows) ? sReq[tid] : -1;
+        int32_t req1 = (tid + 64 < num_rows) ? sReq[tid + 64] : -1;
+        uint64_t act0 = __ballot(req0 >= 0);
+        uint64_t act1 = __ballot(req1 >= 0);
+        int32_t g_cnt = 0;
+
+        while (act0 != 0ull || act1 != 0ull) {
+            int first = (act0 != 0ull)
+                ? (__ffsll((unsigned long long)act0) - 1)
+                : (64 + __ffsll((unsigned long long)act1) - 1);
+            int32_t target_req = sReq[first];
+            uint64_t m0 = __ballot(req0 == target_req) & act0;
+            uint64_t m1 = __ballot(req1 == target_req) & act1;
+
+            int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+            int32_t n_tok = 0;
+            while (m0 != 0ull && n_tok < 4) {
+                int idx = __ffsll((unsigned long long)m0) - 1;
+                m0 &= (m0 - 1ull);
+                act0 &= ~(1ull << idx);
+                if (n_tok == 0) r0 = idx;
+                else if (n_tok == 1) r1 = idx;
+                else if (n_tok == 2) r2 = idx;
+                else r3 = idx;
+                ++n_tok;
+            }
+            while (m1 != 0ull && n_tok < 4) {
+                int bit = __ffsll((unsigned long long)m1) - 1;
+                m1 &= (m1 - 1ull);
+                act1 &= ~(1ull << bit);
+                int idx = 64 + bit;
+                if (n_tok == 0) r0 = idx;
+                else if (n_tok == 1) r1 = idx;
+                else if (n_tok == 2) r2 = idx;
+                else r3 = idx;
+                ++n_tok;
+            }
+
+            if (tid == 0) {
+                ReqGroup grp;
+                grp.req_id = target_req;
+                grp.n_tok = n_tok;
+                grp.r0 = r0; grp.r1 = r1; grp.r2 = r2; grp.r3 = r3;
+                grp.v0 = sVis[r0];
+                grp.v1 = (n_tok > 1) ? sVis[r1] : 0;
+                grp.v2 = (n_tok > 2) ? sVis[r2] : 0;
+                grp.v3 = (n_tok > 3) ? sVis[r3] : 0;
+                int32_t mv = grp.v0;
+                if (grp.v1 > mv) mv = grp.v1;
+                if (grp.v2 > mv) mv = grp.v2;
+                if (grp.v3 > mv) mv = grp.v3;
+                grp.max_vis = mv;
+                req_groups[g_cnt] = grp;
+            }
+            ++g_cnt;
+        }
+        if (tid == 0) {
+            *num_groups_out = g_cnt;
+        }
+    }
+}
+
+// ============================================================================
+// Stage 2: Request-grouped MMAC scoring
+// Grid = (num_splits, max_groups).
+// ============================================================================
+__global__ __launch_bounds__(256, 2)
+void qsa_score_vmmac_kernel(
+    const uint16_t* __restrict__ q_ptr,
+    const uint16_t* __restrict__ k_cache_ptr,
+    const int32_t* __restrict__ page_table_ptr,
+    const ReqGroup* __restrict__ req_groups,
+    const int32_t* __restrict__ num_groups_ptr,
+    uint32_t* __restrict__ scores_u32,
+    int num_pages,
+    int comp_page_size,
+    int64_t k_page_stride_u16,
+    int page_table_width,
+    int64_t pt_row_stride,
+    int scores_stride,
+    int num_splits,
+    float score_inv_scale
+) {
+    const int split_id = blockIdx.x;
+    const int g_idx = blockIdx.y;
+    if (g_idx >= *num_groups_ptr) return;
+
+    const ReqGroup* gptr = req_groups + g_idx;
+    const int32_t req_id  = gptr->req_id;
+    const int32_t n_tok   = gptr->n_tok;
+    const int32_t r0 = gptr->r0, r1 = gptr->r1, r2 = gptr->r2, r3 = gptr->r3;
+    const int32_t v0 = gptr->v0, v1 = gptr->v1, v2 = gptr->v2, v3 = gptr->v3;
+    const int32_t max_vis = gptr->max_vis;
+    if (max_vis <= BLOCK_TOPK) return;
+
+    const int total_chunks64 = (max_vis + 63) >> 6;
+    const int c64_start = (split_id * total_chunks64) / num_splits;
+    const int c64_end   = ((split_id + 1) * total_chunks64) / num_splits;
+    if (c64_start >= c64_end) return;
+
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 6;
+    const int lane_id = tid & 63;
+    const int l_lo = lane_id & 15;
+    const int l_hi = lane_id >> 4;
+    const int load_k_off = (lane_id & 15) * 8;
+    const int load_key_sub = lane_id >> 4;
+
+    constexpr int K_DIM = 128;
+    constexpr int LDS_STRIDE = K_DIM + 8;
+
+    __shared__ uint16_t sQ[16][LDS_STRIDE];
+    __shared__ uint16_t sK[4][16][LDS_STRIDE];
+    __shared__ uint32_t sSc[4][4][16];
+
+    {
+        const int q_m = tid >> 4;
+        const int q_k = (tid & 15) * 8;
+        const int qt = q_m >> 2;
+        const int qh = q_m & 3;
+        uint4 qv = {0, 0, 0, 0};
+        if (qt < n_tok) {
+            int32_t row_id = (qt == 0) ? r0 : ((qt == 1) ? r1 : ((qt == 2) ? r2 : r3));
+            qv = *reinterpret_cast<const uint4*>(
+                q_ptr + ((int64_t)row_id * 4 + qh) * K_DIM + q_k);
+        }
+        *reinterpret_cast<uint4*>(&sQ[q_m][q_k]) = qv;
+    }
+    __syncthreads();
+
+    // One query fragment is reused across the complete split.
+    Half4 q_frag[8];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks)
+        q_frag[ks] = *reinterpret_cast<const Half4*>(&sQ[l_lo][ks * 16 + l_hi * 4]);
+
+    const int32_t* pt_row = page_table_ptr + (int64_t)req_id * pt_row_stride;
+    const int64_t page_stride_u16 = k_page_stride_u16;
+
+    uint32_t* rp0 = scores_u32 + (int64_t)r0 * scores_stride;
+    uint32_t* rp1 = (n_tok > 1) ? (scores_u32 + (int64_t)r1 * scores_stride) : rp0;
+    uint32_t* rp2 = (n_tok > 2) ? (scores_u32 + (int64_t)r2 * scores_stride) : rp0;
+    uint32_t* rp3 = (n_tok > 3) ? (scores_u32 + (int64_t)r3 * scores_stride) : rp0;
+
+    const bool is_head0 = ((l_lo & 3) == 0);
+    const int tok_idx = l_lo >> 2;
+    const bool active_tok_lane = is_head0 && (tok_idx < n_tok);
+
+    int cur_c = (c64_start << 6) + (wave_id << 4);
+    int cur_lp = cur_c / comp_page_size;
+    int cur_off = cur_c - cur_lp * comp_page_size;
+
+    for (int c64 = c64_start; c64 < c64_end; ++c64) {
+        if (cur_c >= max_vis) break;
+
+        // Subgroup l_hi loads keys 4*p + l_hi, exactly its four MMAC outputs.
+        unsigned valid_keys = 0;
+        const bool same_page = (cur_off + 16 <= comp_page_size) && (cur_c + 16 <= max_vis);
+        if (same_page && cur_lp < page_table_width) {
+            const int32_t pp = pt_row[cur_lp];
+            valid_keys = (pp >= 0 && pp < num_pages) ? 0xfu : 0u;
+            if (pp >= 0 && pp < num_pages) {
+                const uint16_t* k_base = k_cache_ptr + (int64_t)pp * page_stride_u16 + (int64_t)cur_off * K_DIM;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int kl = p * 4 + load_key_sub;
+                    uint4 v = *reinterpret_cast<const uint4*>(k_base + (int64_t)kl * K_DIM + load_k_off);
+                    *reinterpret_cast<uint4*>(&sK[wave_id][kl][load_k_off]) = v;
+                }
+            } else {
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int kl = p * 4 + load_key_sub;
+                    *reinterpret_cast<uint4*>(&sK[wave_id][kl][load_k_off]) = {0, 0, 0, 0};
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int kl = p * 4 + load_key_sub;
+                const int gc = cur_c + kl;
+                uint4 v = {0, 0, 0, 0};
+                bool valid = false;
+                if (gc < max_vis) {
+                    int lp = cur_lp;
+                    int po = cur_off + kl;
+                    while (po >= comp_page_size) { po -= comp_page_size; ++lp; }
+                    if (lp < page_table_width) {
+                        const int32_t pp = pt_row[lp];
+                        if (pp >= 0 && pp < num_pages) {
+                            valid = true;
+                            v = *reinterpret_cast<const uint4*>(
+                                k_cache_ptr + (int64_t)pp * page_stride_u16 + (int64_t)po * K_DIM + load_k_off);
+                        }
+                    }
+                }
+                valid_keys |= unsigned(valid) << p;
+                *reinterpret_cast<uint4*>(&sK[wave_id][kl][load_k_off]) = v;
+            }
+        }
+
+        Float4 acc = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const int k_lds = ks * 16 + l_hi * 4;
+            const auto kf = *reinterpret_cast<const Half4*>(&sK[wave_id][l_lo][k_lds]);
+            sparse_attention_detail::mmac::dot(q_frag[ks], kf, acc);
+        }
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float s = fmaxf(acc[j], 0.0f);
+            s += __shfl_xor(s, 1, 64);
+            s += __shfl_xor(s, 2, 64);
+            if (active_tok_lane) {
+                s *= score_inv_scale;
+                // Shift positive finite keys by two radix bins, retaining all mantissa bits.
+                uint32_t bits = s > 0.0f ? min(__float_as_uint(s) + 0x800000u, 0x7fffffffu) : 1u;
+                if (!(valid_keys & (1u << j))) bits = 0u;
+                sSc[wave_id][tok_idx][l_hi + j * 4] = bits;
+            }
+        }
+
+        if (lane_id < 16) {
+            const int gc = cur_c + lane_id;
+            if (gc < v0) rp0[gc] = sSc[wave_id][0][lane_id];
+            if (n_tok > 1 && gc < v1) rp1[gc] = sSc[wave_id][1][lane_id];
+            if (n_tok > 2 && gc < v2) rp2[gc] = sSc[wave_id][2][lane_id];
+            if (n_tok > 3 && gc < v3) rp3[gc] = sSc[wave_id][3][lane_id];
+        }
+
+        cur_c += 64;
+        cur_off += 64;
+        while (cur_off >= comp_page_size) {
+            cur_off -= comp_page_size;
+            ++cur_lp;
+        }
+    }
+}
+
+// ============================================================================
+// Stage 3: Split-K histogram with wave reduction for tied scores
+// Grid = (hist_splits, num_rows), Block = 256
+// ============================================================================
+__global__ __launch_bounds__(256, 4)
+void qsa_hist_splitk_kernel(
+    const uint32_t* __restrict__ scores_u32,
+    const RowMeta* __restrict__ row_meta,
+    uint32_t* __restrict__ global_hist,
+    int scores_stride,
+    int hist_splits
+) {
+    const int sp = blockIdx.x;
+    const int r = blockIdx.y;
+    const int vis = row_meta[r].visible;
+    if (vis <= BLOCK_TOPK) return;
+
+    const int total_v4 = vis >> 2;
+    const int v4_start = (int64_t(sp) * total_v4) / hist_splits;
+    const int v4_end   = (int64_t(sp + 1) * total_v4) / hist_splits;
+
+    const int tid = threadIdx.x;
+    __shared__ uint32_t sHist[HIST1_BINS];
+    sHist[tid] = 0u;
+    sHist[tid + 256] = 0u;
+    __syncthreads();
+
+    const uint32_t* srow = scores_u32 + (int64_t)r * scores_stride;
+
+    // Combine consecutive updates to the same bucket before issuing LDS atomics.
+    uint32_t run_bkt = 0u;
+    uint32_t run_cnt = 0u;
+    auto push_bkt = [&](uint32_t bkt, uint32_t cnt) {
+        if (bkt == run_bkt) {
+            run_cnt += cnt;
+        } else {
+            if (run_cnt > 0u) atomicAdd(&sHist[run_bkt], run_cnt);
+            run_bkt = bkt;
+            run_cnt = cnt;
+        }
+    };
+
+    for (int idx = v4_start + tid; idx < v4_end; idx += 256) {
+        uint4 v = reinterpret_cast<const uint4*>(srow)[idx];
+        uint32_t b0 = score_to_bucket1(v.x);
+        uint32_t b1 = score_to_bucket1(v.y);
+        uint32_t b2 = score_to_bucket1(v.z);
+        uint32_t b3 = score_to_bucket1(v.w);
+        if (b0 == b1 && b0 == b2 && b0 == b3) {
+            push_bkt(b0, 4u);
+        } else {
+            push_bkt(b0, 1u);
+            push_bkt(b1, 1u);
+            push_bkt(b2, 1u);
+            push_bkt(b3, 1u);
+        }
+    }
+    if (sp == hist_splits - 1) {
+        int tail_start = total_v4 << 2;
+        for (int c = tail_start + tid; c < vis; c += 256) {
+            push_bkt(score_to_bucket1(srow[c]), 1u);
+        }
+    }
+
+    // Wave-reduce when all lanes in a wave hold the same bucket (e.g. zeros / const),
+    // otherwise flush directly.
+    uint32_t first_bkt = __shfl(run_bkt, 0, 64);
+    uint64_t same_mask = __ballot(run_bkt == first_bkt);
+    if (same_mask == ~0ull) {
+        uint32_t total = run_cnt;
+        #pragma unroll
+        for (int mask = 1; mask < 64; mask <<= 1)
+            total += __shfl_xor(total, mask, 64);
+        if ((tid & 63) == 0 && total > 0u) atomicAdd(&sHist[first_bkt], total);
+    } else if (run_cnt > 0u) {
+        atomicAdd(&sHist[run_bkt], run_cnt);
+    }
+    __syncthreads();
+
+    uint32_t* gh = global_hist + (int64_t)r * HIST1_BINS;
+    uint32_t c0 = sHist[tid];
+    if (c0 != 0u) atomicAdd(&gh[tid], c0);
+    uint32_t c1 = sHist[tid + 256];
+    if (c1 != 0u) atomicAdd(&gh[tid + 256], c1);
+}
+
+// ============================================================================
+// Stage 4: Exact 3-Level Radix Top-512 Extraction + 4x Token Expansion
+// ============================================================================
+static __device__ __forceinline__ uint32_t warp_atomic_alloc(bool pred, uint32_t* counter) {
+    uint64_t mask = __ballot(pred);
+    if (mask == 0ull) return 0u;
+    int lane = threadIdx.x & 63;
+    int first = __ffsll((unsigned long long)mask) - 1;
+    uint32_t base = 0u;
+    if (lane == first) {
+        base = atomicAdd(counter, (uint32_t)__popcll(mask));
+    }
+    base = __shfl(base, first, 64);
+    uint64_t lower = mask & ((1ull << lane) - 1ull);
+    return base + (uint32_t)__popcll(lower);
+}
+
+static __device__ __forceinline__ void expand_blocks_to_output(
+    const int32_t* __restrict__ top_blocks,
+    int complete_blocks,
+    const RowMeta& rm,
+    int32_t* __restrict__ out_row,
+    int tid
+) {
+    const int expanded_count = complete_blocks * COMPRESS_RATIO;
+    for (int col = tid; col < OUTPUT_WIDTH; col += 512) {
+        int32_t val = -1;
+        if (col < expanded_count) {
+            const int br = col >> 2;
+            const int off = col & 3;
+            const int32_t blk = top_blocks[br];
+            const int32_t tok = blk * COMPRESS_RATIO + off;
+            if (blk >= 0 && tok < rm.seq_len) val = tok;
+        } else {
+            const int tail_off = col - expanded_count;
+            if (tail_off < rm.tail_count) {
+                const int32_t tok = rm.tail_start + tail_off;
+                if (tok >= 0 && tok < rm.seq_len) val = tok;
+            }
+        }
+        out_row[col] = val;
+    }
+}
+
+template <int N_BINS>
+static __device__ __forceinline__ void find_thresh_in_hist(
+    const uint32_t* sHist,
+    uint32_t target_k,
+    uint32_t* sWarpSums,
+    uint32_t* out_meta,
+    int tid
+) {
+    constexpr int PER_T = N_BINS / 512;
+    const int base_rev = tid * PER_T;
+    uint32_t local_sum = 0u;
+    #pragma unroll
+    for (int k = 0; k < PER_T; ++k) {
+        local_sum += sHist[N_BINS - 1 - (base_rev + k)];
+    }
+    const int lane = tid & 63;
+    const int wid = tid >> 6;
+    uint32_t v = local_sum;
+    #pragma unroll
+    for (int off = 1; off < 64; off <<= 1) {
+        uint32_t up = __shfl_up(v, off, 64);
+        if (lane >= off) v += up;
+    }
+    if (lane == 63) sWarpSums[wid] = v;
+    __syncthreads();
+    if (tid < 8) {
+        uint32_t ws = sWarpSums[tid];
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            uint32_t up = __shfl_up(ws, off, 64);
+            if (tid >= off) ws += up;
+        }
+        sWarpSums[tid] = ws;
+    }
+    __syncthreads();
+    uint32_t pre = (wid > 0 ? sWarpSums[wid - 1] : 0u) + (v - local_sum);
+    uint32_t aft = pre + local_sum;
+    if (pre < target_k && aft >= target_k) {
+        uint32_t run = pre;
+        for (int k = 0; k < PER_T; ++k) {
+            int b = N_BINS - 1 - (base_rev + k);
+            uint32_t c = sHist[b];
+            if (run + c >= target_k) {
+                out_meta[0] = (uint32_t)b;
+                out_meta[1] = run;
+                out_meta[2] = target_k - run;
+                out_meta[3] = c;
+                break;
+            }
+            run += c;
+        }
+    }
+}
+
+// The same aligned scan is used for each radix pass, including the 0..3 item tail.
+template <class Visit>
+__device__ __forceinline__ void scan_scores(const uint32_t* scores, int count, Visit visit) {
+    const int end = count & ~3;
+    for (int base = threadIdx.x * 4; base < end; base += 512 * 4) {
+        const uint4 v = *reinterpret_cast<const uint4*>(scores + base);
+        visit(base, v.x);
+        visit(base + 1, v.y);
+        visit(base + 2, v.z);
+        visit(base + 3, v.w);
+    }
+    const int tail = end + threadIdx.x;
+    if (tail < count) visit(tail, scores[tail]);
+}
+
+__global__ __launch_bounds__(512, 1)
+void qsa_select_and_expand_kernel(
+    const uint32_t* __restrict__ scores_u32,
+    const uint32_t* __restrict__ global_hist,
+    const RowMeta* __restrict__ row_meta,
+    int32_t* __restrict__ cand_idx_buf,
+    uint32_t* __restrict__ cand_val_buf,
+    int32_t* __restrict__ out_ptr,
+    int scores_stride
+) {
+    const int r = blockIdx.x;
+    const int tid = threadIdx.x;
+    const RowMeta rm = row_meta[r];
+    int32_t* out_row = out_ptr + (int64_t)r * OUTPUT_WIDTH;
+
+    __shared__ int32_t sTopIdx[BLOCK_TOPK];
+
+    if (rm.visible <= BLOCK_TOPK) {
+        if (tid < rm.visible) sTopIdx[tid] = tid;
+        __syncthreads();
+        expand_blocks_to_output(sTopIdx, rm.visible, rm, out_row, tid);
+        return;
+    }
+
+    __shared__ uint32_t sHist1[HIST1_BINS];
+    __shared__ uint32_t sHist2[HIST2_BINS];
+    __shared__ uint32_t sWarpSums[8];
+    __shared__ uint32_t sMeta[8];
+
+    sHist1[tid] = global_hist[(int64_t)r * HIST1_BINS + tid];
+    if (tid < 8) sMeta[tid] = 0u;
+    __syncthreads();
+
+    find_thresh_in_hist<HIST1_BINS>(sHist1, BLOCK_TOPK, sWarpSums, sMeta, tid);
+    __syncthreads();
+
+    const uint32_t b1 = sMeta[0];
+    const uint32_t cnt_gt1 = sMeta[1];
+    const uint32_t need1 = sMeta[2];
+    const uint32_t cnt_eq1 = sMeta[3];
+
+    if (b1 <= 1u && cnt_eq1 == uint32_t(rm.visible)) {
+        sTopIdx[tid] = rm.visible - 1 - tid;
+        __syncthreads();
+        expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+        return;
+    }
+
+    const uint32_t* srow = scores_u32 + (int64_t)r * scores_stride;
+    const int vis = rm.visible;
+
+    auto append_top = [&](int col, bool keep) {
+        const uint32_t pos = warp_atomic_alloc(keep, &sMeta[4]);
+        if (keep && pos < BLOCK_TOPK) sTopIdx[pos] = col;
+    };
+
+    if (b1 <= 1u) {
+        scan_scores(srow, vis, [&](int col, uint32_t bits) { append_top(col, bits > b1); });
+        __syncthreads();
+        for (int base = vis - 1; base >= 0; base -= 512) {
+            if (__syncthreads_or(sMeta[5] >= need1)) break;
+            int c = base - tid;
+            bool iz = (c >= 0 && srow[c] == b1);
+            uint32_t eqp = warp_atomic_alloc(iz, &sMeta[5]);
+            if (iz && eqp < need1) sTopIdx[cnt_gt1 + eqp] = c;
+            __syncthreads();
+        }
+        expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+        return;
+    }
+
+    const int capacity = min(CAND_CAP, scores_stride);
+    const bool use_cand_buf = cnt_eq1 <= uint32_t(capacity);
+    int32_t* c_idx = cand_idx_buf + int64_t(r) * capacity;
+    uint32_t* c_val = cand_val_buf + int64_t(r) * capacity;
+
+    // An oversized bucket with identical keys can skip both lower radix passes.
+    if (!use_cand_buf) {
+        uint32_t t_min = 0xFFFFFFFFu;
+        uint32_t t_max = 0u;
+        scan_scores(srow, vis, [&](int col, uint32_t bits) {
+            const uint32_t bucket = score_to_bucket1(bits);
+            if (bucket > b1) {
+                const auto pos = atomicAdd(&sMeta[4], 1u);
+                if (pos < BLOCK_TOPK) sTopIdx[pos] = col;
+            } else if (bucket == b1) {
+                t_min = min(t_min, bits);
+                t_max = max(t_max, bits);
+            }
+        });
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            uint32_t om = __shfl_xor(t_min, off, 64);
+            uint32_t ox = __shfl_xor(t_max, off, 64);
+            if (om < t_min) t_min = om;
+            if (ox > t_max) t_max = ox;
+        }
+        __shared__ uint32_t sMinW[8], sMaxW[8];
+        if ((tid & 63) == 0) {
+            sMinW[tid >> 6] = t_min;
+            sMaxW[tid >> 6] = t_max;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t gmin = sMinW[0], gmax = sMaxW[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (sMinW[w] < gmin) gmin = sMinW[w];
+                if (sMaxW[w] > gmax) gmax = sMaxW[w];
+            }
+            sMeta[6] = gmin;
+            sMeta[7] = gmax;
+        }
+        __syncthreads();
+        if (sMeta[6] == sMeta[7]) {
+            if (cnt_gt1 == 0u && cnt_eq1 == (uint32_t)vis) {
+                sTopIdx[tid] = vis - 1 - tid;
+                __syncthreads();
+                expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+                return;
+            }
+            for (int base = vis - 1; base >= 0; base -= 512) {
+                if (__syncthreads_or(sMeta[5] >= need1)) break;
+                int c = base - tid;
+                bool ie = (c >= 0 && score_to_bucket1(srow[c]) == b1);
+                uint32_t eqp = warp_atomic_alloc(ie, &sMeta[5]);
+                if (ie && eqp < need1) sTopIdx[cnt_gt1 + eqp] = c;
+                __syncthreads();
+            }
+            expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+            return;
+        }
+        if (tid == 0) sMeta[4] = 0u;
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = tid; i < HIST2_BINS; i += 512) sHist2[i] = 0u;
+    __syncthreads();
+
+    scan_scores(srow, vis, [&](int col, uint32_t bits) {
+        const auto bucket = score_to_bucket1(bits);
+        append_top(col, bucket > b1);
+        if (bucket == b1) atomicAdd(&sHist2[score_to_bucket2(bits)], 1u);
+        if (use_cand_buf) {
+            const auto pos = warp_atomic_alloc(bucket == b1, &sMeta[5]);
+            if (bucket == b1 && pos < capacity) {
+                c_idx[pos] = col;
+                c_val[pos] = bits;
+            }
+        }
+    });
+    __syncthreads();
+
+    __shared__ uint32_t sMeta2[4];
+    if (tid < 4) sMeta2[tid] = 0u;
+    __syncthreads();
+    find_thresh_in_hist<HIST2_BINS>(sHist2, need1, sWarpSums, sMeta2, tid);
+    __syncthreads();
+
+    const uint32_t b2 = sMeta2[0];
+    const uint32_t need2 = sMeta2[2];
+
+    #pragma unroll
+    for (int i = tid; i < HIST2_BINS; i += 512) sHist2[i] = 0u;
+    __syncthreads();
+
+    if (use_cand_buf) {
+        const uint32_t n_cand = sMeta[5];
+        for (uint32_t i = tid; i < n_cand; i += 512) {
+            uint32_t bits = c_val[i];
+            uint32_t bk2 = score_to_bucket2(bits);
+            bool is_gt = (bk2 > b2);
+            uint32_t pos = warp_atomic_alloc(is_gt, &sMeta[4]);
+            if (is_gt && pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c_idx[i];
+            if (bk2 == b2) atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
+        }
+    } else {
+        scan_scores(srow, vis, [&](int col, uint32_t bits) {
+            const bool in_bucket = score_to_bucket1(bits) == b1;
+            const auto lower = score_to_bucket2(bits);
+            append_top(col, in_bucket && lower > b2);
+            if (in_bucket && lower == b2) atomicAdd(&sHist2[score_to_bucket3(bits)], 1u);
+        });
+    }
+    __syncthreads();
+
+    __shared__ uint32_t sMeta3[4];
+    if (tid < 4) sMeta3[tid] = 0u;
+    __syncthreads();
+    find_thresh_in_hist<HIST2_BINS>(sHist2, need2, sWarpSums, sMeta3, tid);
+    __syncthreads();
+
+    const uint32_t b3 = sMeta3[0];
+    const uint32_t need3 = sMeta3[2];
+    const uint32_t exact_thresh_bits = (b1 << 22) | (b2 << 11) | b3;
+    if (tid == 0) sMeta3[3] = 0u;
+    __syncthreads();
+
+    if (use_cand_buf) {
+        const uint32_t n_cand = sMeta[5];
+        for (uint32_t i = tid; i < n_cand; i += 512) {
+            uint32_t bits = c_val[i];
+            if (score_to_bucket2(bits) == b2 && score_to_bucket3(bits) > b3) {
+                uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c_idx[i];
+            }
+        }
+        __syncthreads();
+        for (uint32_t i = tid; i < n_cand; i += 512) {
+            if (sMeta3[3] >= need3) break;
+            if (c_val[i] == exact_thresh_bits) {
+                uint32_t eqp = atomicAdd(&sMeta3[3], 1u);
+                if (eqp < need3) {
+                    uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                    if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c_idx[i];
+                }
+            }
+        }
+    } else {
+        for (int c = tid; c < vis; c += 512) {
+            uint32_t bits = srow[c];
+            if (score_to_bucket1(bits) == b1 && score_to_bucket2(bits) == b2 && score_to_bucket3(bits) > b3) {
+                uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
+            }
+        }
+        __syncthreads();
+        for (int base = vis - 1; base >= 0; base -= 512) {
+            if (__syncthreads_or(sMeta3[3] >= need3)) break;
+            int c = base - tid;
+            if (c >= 0 && srow[c] == exact_thresh_bits) {
+                uint32_t eqp = atomicAdd(&sMeta3[3], 1u);
+                if (eqp < need3) {
+                    uint32_t pos = atomicAdd(&sMeta[4], 1u);
+                    if (pos < (uint32_t)BLOCK_TOPK) sTopIdx[pos] = c;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    expand_blocks_to_output(sTopIdx, BLOCK_TOPK, rm, out_row, tid);
+}
+
+inline bool try_launch(
+        const at::Tensor& q, const at::Tensor& k, const at::Tensor& table,
+        const at::Tensor& req, const at::Tensor& pos, const at::Tensor& lens,
+        const at::Tensor& out, int64_t columns, int64_t budget, float score_inv_scale,
+        hipStream_t stream) {
+    const int num_rows = q.size(0);
+    const int64_t scores_stride = (columns + 63) & ~int64_t(63);
+    const auto addr = reinterpret_cast<uintptr_t>(q.data_ptr()) | reinterpret_cast<uintptr_t>(k.data_ptr());
+    // The extra grouping and histogram launches pay off on long, batched decode.
+    // Smaller jobs stay with the existing selector, including its single-row kernel.
+    if (num_rows < 8 || num_rows > MAX_ROWS || columns < 8192 ||
+        q.size(1) != 4 || q.size(2) != 128 ||
+        !q.is_contiguous() || k.stride(3) != 1 || k.stride(1) != 128 ||
+        k.stride(0) % 8 || (addr & 15) || table.stride(1) != 1 ||
+        num_rows * scores_stride * 4 > budget) return false;
+
+    // One stream-local allocation, including the histograms and radix candidates.
+    const int64_t capacity = std::min<int64_t>(CAND_CAP, scores_stride);
+    constexpr int metadata = (sizeof(RowMeta) + sizeof(ReqGroup)) / sizeof(int32_t);
+    const int64_t words = scores_stride + HIST1_BINS + 2 * capacity + metadata;
+    auto scratch = at::empty({num_rows * words + 1}, out.options());
+    auto* scores = reinterpret_cast<uint32_t*>(scratch.data_ptr<int32_t>());
+    auto* hist = scores + scores_stride * num_rows;
+    auto* indices = reinterpret_cast<int32_t*>(hist + HIST1_BINS * num_rows);
+    auto* values = reinterpret_cast<uint32_t*>(indices + capacity * num_rows);
+    auto* rows = reinterpret_cast<RowMeta*>(values + capacity * num_rows);
+    auto* groups = reinterpret_cast<ReqGroup*>(rows + num_rows);
+    auto* count = reinterpret_cast<int32_t*>(groups + num_rows);
+
+    hipLaunchKernelGGL(qsa_prep_groups_and_clear_kernel, dim3(num_rows + 1), dim3(256), 0, stream,
+        req.data_ptr<int32_t>(), pos.data_ptr<int64_t>(), lens.data_ptr<int32_t>(),
+        rows, groups, count, hist, num_rows, int(lens.numel()), int(columns));
+    const int splits = num_rows <= 8 ? 80 : num_rows <= 20 ? 40 : num_rows <= 40 ? 20 : 10;
+    hipLaunchKernelGGL(qsa_score_vmmac_kernel, dim3(splits, num_rows), dim3(256), 0, stream,
+        static_cast<const uint16_t*>(q.data_ptr()), static_cast<const uint16_t*>(k.data_ptr()),
+        table.data_ptr<int32_t>(), groups, count, scores, int(k.size(0)), int(k.size(1)),
+        k.stride(0), int(table.size(1)), table.stride(0), int(scores_stride), splits, score_inv_scale);
+    const int hist_splits = splits / 2;
+    hipLaunchKernelGGL(qsa_hist_splitk_kernel, dim3(hist_splits, num_rows), dim3(256), 0, stream,
+        scores, rows, hist, int(scores_stride), hist_splits);
+    hipLaunchKernelGGL(qsa_select_and_expand_kernel, dim3(num_rows), dim3(512), 0, stream,
+        scores, hist, rows, indices, values, out.data_ptr<int32_t>(), int(scores_stride));
+    C10_HIP_CHECK(hipGetLastError());
+    return true;
+}
+
+}  // namespace qsa_paged_decode

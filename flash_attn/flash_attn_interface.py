@@ -3108,7 +3108,9 @@ def qsa_paged_select_tokens_func(
     in original tokens. It must cover all requests, including every replay
     when used with a graph. Omitting it uses the compressed page table capacity.
     workspace_mib budgets the FP32 logits per row chunk; a single row can
-    exceed this budget. score_scale is the positive divisor of the summed
+    exceed this budget. Grouped decode also uses per-row histogram, metadata
+    and candidate storage (up to 130 KiB plus metadata per row).
+    score_scale is the positive divisor of the summed
     rectified head scores, defaulting to sqrt(dim).
     """
     selector = flash_attn_cuda.qsa_paged_select_tokens
@@ -3120,6 +3122,288 @@ def qsa_paged_select_tokens_func(
     return result if out is None else out
 
 
+def _kv_page_views(k_cache, v_cache, kv_layout, block_size):
+    # BLHNC is a per-layer NHD view with non-standard outer strides.
+    layout = kv_layout.upper()
+    if layout == "HND":
+        k_cache, v_cache = k_cache.transpose(1, 2), v_cache.transpose(1, 2)
+    elif layout not in ("NHD", "BLHNC"):
+        raise ValueError("expected NHD, HND or BLHNC KV views")
+    if block_size is not None and block_size != k_cache.shape[1]:
+        raise ValueError("block_size must match the page dimension")
+    return k_cache, v_cache
+
+
+def _dmtp_splits(batch, window_size, kv_heads):
+    # Measured on gfx936 (80 CU, two KV heads). num_splits overrides this default.
+    profile = ((1, 16), (4, 10), (16, 5), (32, 2)) if window_size > 0 else (
+        (1, 80), (4, 40), (8, 20), (16, 10), (32, 5), (64, 3))
+    for limit, splits in profile:
+        if batch <= limit:
+            return max(1, (2 * splits + kv_heads - 1) // kv_heads)
+    return 1
+
+
+@_torch_custom_op_wrapper("flash_attn::_dmtp_paged_attention_fp8",
+                          mutates_args=("out", "partial_o", "partial_lse"), device_types="cuda")
+def _dmtp_paged_attention_fp8(
+    q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+    block_table: torch.Tensor, seq_lens: torch.Tensor, out: torch.Tensor,
+    partial_o: Optional[torch.Tensor], partial_lse: Optional[torch.Tensor],
+    q_len: int, window_size: int, softmax_scale: float, num_splits: int,
+    k_scale: float, v_scale: float,
+) -> None:
+    flash_attn_cuda.dmtp_paged_attention_fp8(
+        q, k_cache, v_cache, block_table, seq_lens, out, partial_o, partial_lse,
+        q_len, window_size, softmax_scale, num_splits, k_scale, v_scale,
+    )
+
+
+def dmtp_paged_attn_fp8_func(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    *,
+    q_len: Optional[int] = None,
+    window_size: int = -1,
+    softmax_scale: float = 0.0625,
+    num_splits: Optional[int] = None,
+    block_size: Optional[int] = None,
+    kv_layout: str = "NHD",
+    out: Optional[torch.Tensor] = None,
+    workspace=None,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+) -> torch.Tensor:
+    """Noncausal paged draft attention with BF16 Q and E5M2 (or raw byte) KV.
+
+    Q is [B,L,Hq,256] or [B*L,Hq,256]. All L queries use the same visible KV
+    prefix per request, restricted to its last window_size tokens if positive.
+    Invalid physical pages inside the window are masked. An empty window
+    returns zeros. The block table and per-request lengths use int32.
+    Optional FP32 workspace (partial_o, partial_lse) needs B*L*Hq*num_splits
+    slots of 256 and 1 elements respectively. No per-device shared scratch.
+    """
+    k_cache, v_cache = _kv_page_views(k_cache, v_cache, kv_layout, block_size)
+    batch = seq_lens.numel()
+    if out is None:
+        out = torch.empty_like(q)
+    if not q.numel():
+        return out
+    if q_len is None:
+        q_len = q.shape[1] if q.ndim == 4 else q.shape[0] // max(1, batch)
+    if num_splits is None:
+        num_splits = _dmtp_splits(batch, window_size, max(1, k_cache.size(2)))
+    partial_o = partial_lse = None
+    if num_splits > 1:
+        if workspace is None:
+            slots = q.numel() // q.shape[-1] * num_splits
+            partial_o = q.new_empty((slots, q.shape[-1]), dtype=torch.float32)
+            partial_lse = q.new_empty((slots,), dtype=torch.float32)
+        elif hasattr(workspace, "partial_o"):
+            partial_o, partial_lse = workspace.partial_o, workspace.partial_lse
+        else:
+            partial_o, partial_lse = workspace
+    _dmtp_paged_attention_fp8(
+        q, k_cache, v_cache, block_table, seq_lens, out, partial_o, partial_lse,
+        q_len, window_size, softmax_scale, num_splits, k_scale, v_scale,
+    )
+    return out
+
+
+@_torch_custom_op_wrapper("flash_attn::_store_kv_fp8",
+                          mutates_args=("k_cache", "v_cache"), device_types="cuda")
+def _store_kv_fp8(
+    k: torch.Tensor, v: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor, k_scale: float, v_scale: float,
+) -> None:
+    flash_attn_cuda.store_kv_fp8(k, v, k_cache, v_cache, slot_mapping, k_scale, v_scale)
+
+
+def store_kv_fp8_func(
+    k: torch.Tensor, v: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
+    slot_mapping: torch.Tensor, *, block_size: Optional[int] = None,
+    kv_layout: str = "NHD", k_scale: float = 1.0, v_scale: float = 1.0,
+) -> None:
+    """Write BF16 K/V [T,Hkv,256] divided by their scales into E5M2 cache slots.
+    Negative slots skip padding. Cache tensors are updated in place.
+    Scales are positive FP32 values. Both KV writers multiply BF16 by the
+    FP32 reciprocal before rounding to E5M2.
+    """
+    k_cache, v_cache = _kv_page_views(k_cache, v_cache, kv_layout, block_size)
+    _store_kv_fp8(k, v, k_cache, v_cache, slot_mapping, k_scale, v_scale)
+
+
+@_torch_custom_op_wrapper(
+    "flash_attn::_qsa_prepare_fp8", device_types="cuda",
+    mutates_args=(
+        "idx_q_out",
+        "state_cache",
+        "compressed_cache",
+        "main_q_out",
+        "main_gate_out",
+        "main_k_cache",
+        "main_v_cache",
+    ),
+)
+def _qsa_prepare_fp8(
+    idx_q: torch.Tensor,
+    idx_k: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    idx_q_norm_w: torch.Tensor,
+    idx_k_norm_w: torch.Tensor,
+    idx_eps: float,
+    idx_q_out: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_slots: torch.Tensor,
+    state_block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_cache: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    k_work_metadata: torch.Tensor,
+    compress_ratio: int,
+    mrope_sec1: int,
+    mrope_sec2: int,
+    is_k_mrope: bool,
+    cache_has_rope_pos: bool,
+    main_qkv: torch.Tensor,
+    main_q_norm_w: torch.Tensor,
+    main_k_norm_w: torch.Tensor,
+    main_eps: float,
+    main_q_out: torch.Tensor,
+    main_gate_out: torch.Tensor,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    main_k_scale_t: Optional[torch.Tensor],
+    main_v_scale_t: Optional[torch.Tensor],
+    main_k_scale: float,
+    main_v_scale: float,
+) -> None:
+    flash_attn_cuda.qsa_prepare_fp8(
+        idx_q, idx_k, positions, cos_sin_cache, idx_q_norm_w, idx_k_norm_w, idx_eps,
+        idx_q_out, state_cache, state_slots, state_block_table, query_start_loc,
+        logical_positions, compressed_cache, compressed_slots, k_work_metadata,
+        compress_ratio, mrope_sec1, mrope_sec2, is_k_mrope, cache_has_rope_pos,
+        main_qkv, main_q_norm_w, main_k_norm_w, main_eps, main_q_out, main_gate_out,
+        main_k_cache, main_v_cache, main_slot_mapping, main_k_scale_t, main_v_scale_t,
+        main_k_scale, main_v_scale,
+    )
+
+
+@_torch_register_fake_wrapper("flash_attn::_dmtp_paged_attention_fp8")
+@_torch_register_fake_wrapper("flash_attn::_store_kv_fp8")
+@_torch_register_fake_wrapper("flash_attn::_qsa_prepare_fp8")
+def _qsa_inplace_fake(*args, **kwargs):
+    # All three operators write into caller-supplied tensors.
+    return None
+
+
+def _qsa_scale_args(scale):
+    # Keep tensor scales on device so graph replays observe updated values.
+    return (scale, 1.0) if isinstance(scale, torch.Tensor) else (None, float(scale))
+
+
+def qsa_prepare_fp8_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    q_norm_weight: torch.Tensor,
+    k_norm_weight: torch.Tensor,
+    eps: float,
+    q_out: torch.Tensor,
+    state_cache: torch.Tensor,
+    state_slots: torch.Tensor,
+    state_block_table: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    logical_positions: torch.Tensor,
+    compressed_cache: torch.Tensor,
+    compressed_slots: torch.Tensor,
+    k_work_metadata: torch.Tensor,
+    *,
+    compress_ratio: int = 4,
+    mrope_section: Optional[Tuple[int, int, int]] = (11, 11, 10),
+    cache_has_rope_pos: bool = True,
+    main_qkv: torch.Tensor,
+    main_q_norm_weight: torch.Tensor,
+    main_k_norm_weight: torch.Tensor,
+    main_eps: float,
+    main_k_cache: torch.Tensor,
+    main_v_cache: torch.Tensor,
+    main_slot_mapping: torch.Tensor,
+    main_k_scale: Union[float, torch.Tensor] = 1.0,
+    main_v_scale: Union[float, torch.Tensor] = 1.0,
+    main_q_out: Optional[torch.Tensor] = None,
+    main_gate_out: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fuse QSA indexer and main Q/K/V preparation for E5M2 or BF16 KV.
+
+    The indexer uses 128 channels and the main attention uses 256. Positions
+    are [T] or [3,T] with 64 rotary channels. Writes q_out, state, compressed K
+    and both paged caches in place. Returns main Q and its unactivated gate.
+    Main KV uses [pages, page_size, heads, 256] views. For FP8, pass positive
+    scales as numbers or scalar FP32 tensors on the same device.
+    k_work_metadata contains (request, group) rows, including group 0 for
+    a request that only updates its history and emits no compressed key.
+    """
+    T = q.size(0)
+    q, k = q.flatten(1), k.flatten(1)
+    main_hk = main_k_cache.size(2)
+    main_d = main_k_cache.size(3)
+    main_hq = main_qkv.size(1) // (2 * main_d) - main_hk
+    if main_q_out is None:
+        main_q_out = torch.empty((T, main_hq, main_d), dtype=torch.bfloat16, device=q.device)
+    if main_gate_out is None:
+        main_gate_out = torch.empty((T, main_hq, main_d), dtype=torch.bfloat16, device=q.device)
+    if T == 0:
+        return main_q_out, main_gate_out
+
+    sec = mrope_section if mrope_section is not None else (0, 0, 0)
+    ks_t, ks_f = _qsa_scale_args(main_k_scale)
+    vs_t, vs_f = _qsa_scale_args(main_v_scale)
+
+    _qsa_prepare_fp8(
+        maybe_contiguous(q), maybe_contiguous(k), positions.to(torch.int64),
+        cos_sin_cache.contiguous(),
+        q_norm_weight.to(torch.bfloat16).contiguous(),
+        k_norm_weight.to(torch.bfloat16).contiguous(),
+        float(eps),
+        q_out,
+        state_cache,
+        state_slots.to(torch.int64).contiguous(),
+        state_block_table.to(torch.int32).contiguous(),
+        query_start_loc.to(torch.int32).contiguous(),
+        logical_positions.to(torch.int32).contiguous(),
+        compressed_cache,
+        compressed_slots.to(torch.int64).contiguous(),
+        k_work_metadata.to(torch.int32).contiguous(),
+        int(compress_ratio),
+        int(sec[1]),
+        int(sec[2]),
+        bool(mrope_section),
+        bool(cache_has_rope_pos),
+        maybe_contiguous(main_qkv),
+        main_q_norm_weight.to(torch.bfloat16).contiguous(),
+        main_k_norm_weight.to(torch.bfloat16).contiguous(),
+        float(main_eps),
+        main_q_out,
+        main_gate_out,
+        main_k_cache,
+        main_v_cache,
+        main_slot_mapping.to(torch.int64).contiguous(),
+        ks_t,
+        vs_t,
+        ks_f,
+        vs_f,
+    )
+    return main_q_out, main_gate_out
+
+
 def sparse_gqa_paged_attn_func(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3128,6 +3412,8 @@ def sparse_gqa_paged_attn_func(
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
     out: Optional[torch.Tensor] = None,
+    *,
+    gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """BF16 sparse GQA directly over paged K/V, without repacking.
 
@@ -3139,9 +3425,10 @@ def sparse_gqa_paged_attn_func(
     Metadata is int32. D is a power of two >=16. Scale is fixed at D**-0.5
     and applied after FP32 QK. Split-K uses FP32 partials and log2 LSE.
     No host synchronization; uses the current stream and supports graphs.
+    Optional BF16 gate [M,Hq,D] applies sigmoid gating at the final store.
     """
     result = flash_attn_cuda.sparse_gqa_paged_attention(
-        q, k_cache, v_cache, logical_indices, block_table, token_to_req, out,
+        q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, gate,
     )
     return result if out is None else out
 
@@ -3158,6 +3445,7 @@ def sparse_gqa_paged_attn_fp8_func(
     v_scale: Optional[torch.Tensor] = None,
     *,
     kv_cache_dtype: Optional[str] = None,
+    gate: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Paged QSA with BF16 Q/output, E4M3FN or E5M2 KV, and device scales.
 
@@ -3169,10 +3457,11 @@ def sparse_gqa_paged_attn_fp8_func(
     ('fp8_e4m3' or 'fp8_e5m2'); bytes are reinterpreted, never re-quantized.
     FNUZ and per-head scales are not supported. Uses the current stream and
     reads scales on every graph replay. BF16 Q/P MMAC, not FP8 Q/P compute.
+    Optional BF16 gate [M,Hq,D] applies sigmoid gating at the final store.
     """
     result = flash_attn_cuda.sparse_gqa_paged_attention_fp8(
         q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-        out, k_scale, v_scale, kv_cache_dtype,
+        out, k_scale, v_scale, kv_cache_dtype, gate,
     )
     return result if out is None else out
 

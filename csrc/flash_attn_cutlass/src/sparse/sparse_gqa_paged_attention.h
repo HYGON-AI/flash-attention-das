@@ -222,14 +222,46 @@ inline SmallGroupPagedSchedule choose_small_group_paged_schedule(
 // ---- Shared cross-TU merge declarations; definitions exist once in the main CU ----
 constexpr int kPagedDirectOutputLseBits = 0x7fc00001;
 
-void launch_merge(const float *partial, const float *lse, at::BFloat16 *out, int64_t rows,
+// Apply the optional gate only at the final store. Keep the same BF16
+// rounding boundary as BF16 attention followed by an FP32 sigmoid and product.
+struct PagedOutput {
+    at::BFloat16* data;
+    const at::BFloat16* gate;
+    int64_t gs0, gs1;
+
+    __device__ __forceinline__ static at::BFloat16 gated(at::BFloat16 x, at::BFloat16 g) {
+        return at::BFloat16(float(x) * (1.0f / (1.0f + expf(-float(g)))));
+    }
+
+    __device__ __forceinline__ void store(int64_t row, int64_t head, int64_t col,
+                                          int64_t os0, int64_t os1, float value) const {
+        at::BFloat16 y(value);
+        if (gate) y = gated(y, gate[row * gs0 + head * gs1 + col]);
+        data[row * os0 + head * os1 + col] = y;
+    }
+
+    __device__ __forceinline__ void store4(int64_t row, int64_t head, int col,
+            int64_t os0, int64_t os1, sparse_attention_detail::mmac::Half4 packed) const {
+        if (gate) {
+            at::BFloat16 y[4], g[4];
+            __builtin_memcpy(y, &packed, sizeof(y));
+            __builtin_memcpy(g, gate + row * gs0 + head * gs1 + col, sizeof(g));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) y[i] = gated(y[i], g[i]);
+            __builtin_memcpy(&packed, y, sizeof(y));
+        }
+        __builtin_memcpy(data + row * os0 + head * os1 + col, &packed, sizeof(packed));
+    }
+};
+
+void launch_merge(const float *partial, const float *lse, PagedOutput out, int64_t rows,
                   int64_t heads, int splits, int64_t os0, int64_t os1, hipStream_t stream);
 
-void launch_merge_with_nan_lse(const float *partial, const float *lse, at::BFloat16 *out, int64_t rows,
+void launch_merge_with_nan_lse(const float *partial, const float *lse, PagedOutput out, int64_t rows,
                                int64_t heads, int splits, int64_t os0, int64_t os1,
                                hipStream_t stream, bool check_direct_output = false);
 
-void launch_merge_tiny32(const float *partial, const float *lse, at::BFloat16 *out,
+void launch_merge_tiny32(const float *partial, const float *lse, PagedOutput out,
                           int64_t rows, int64_t heads, int64_t os0, int64_t os1,
                           hipStream_t stream);
 
@@ -807,7 +839,7 @@ template <class Storage, int Waves, bool Split = false, bool Ahead = false,
           int Group = kGroup, bool CheckSplitDensity = false>
 __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_attention_mmac_kernel(
     const at::BFloat16 *q, const typename Storage::KElement *k, const typename Storage::VElement *v,
-    const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
+    const int32_t *indices, const int32_t *table, const int32_t *requests, PagedOutput out,
     float *partial, float *lse, int64_t rows, int64_t heads, int64_t kv_heads, int64_t pages,
     int64_t table_width, int64_t num_requests, int64_t topk, int64_t qs0,
     int64_t qs1, CacheStrides ks, CacheStrides vs, int64_t is0, int64_t ts0, int64_t os0,
@@ -1473,8 +1505,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                     *reinterpret_cast<Float4 *>(partial + pr * 256 + column) = value;
                 } else {
                     const Half4 packed = paged_probability<Cache::fp8>(value);
-                    __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
-                                     &packed, sizeof(packed));
+                    out.store4(row, first_head + r, column, os0, os1, packed);
                 }
             }
         }
@@ -1502,7 +1533,7 @@ template<class Cache, class PageLookup = hytlass::FastDivmod, bool ProvedRoute =
          int Group = kGroup, bool Split = false>
 __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_kernel(
     const at::BFloat16 *q, const typename Cache::KElement *k, const typename Cache::VElement *v,
-    const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
+    const int32_t *indices, const int32_t *table, const int32_t *requests, PagedOutput out,
     int64_t rows, int64_t pages, int64_t table_width, int64_t num_requests, int64_t topk,
     int64_t qs0, int64_t qs1, CacheStrides ks, int64_t is0, int64_t ts0,
     int64_t os0, int64_t os1, const float *k_scale_ptr, const float *v_scale_ptr,
@@ -1561,9 +1592,9 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
         else return Cache::unpack_half(Cache::gather_v(v, d));
     };
     // Pair adjacent 8-element K fragments and permute Q identically.
-    // Wide prefill and two-wave decode load 64 contiguous bytes per lane.
-    constexpr bool DirectK = Raw && Cache::e5 && (Rows == 8 || (Split && Rows == 2));
-    constexpr bool PairK = Raw && Cache::e5 && Rows == 1;
+    // Wide prefill, unsplit G8 and two-wave decode load contiguous 64-byte K fragments.
+    constexpr bool DirectK = Raw && Cache::e5 && (Rows == 8 || (Split && Rows == 2) || (Rows == 1 && Group == 8));
+    constexpr bool PairK = Raw && Cache::e5 && Rows == 1 && !DirectK;
     const int key_lane = DirectK ? lane : r * 4 + g;
     auto column = [](int i, int part) {
         if constexpr (DirectK) return part * 64 + i * 8;
@@ -1793,6 +1824,31 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
         const float v_scale = *v_scale_ptr;
         if (r < Group) {
             const int64_t part = (int64_t(blockIdx.z) * rows + row) * gridDim.y * Group + first_head + r;
+            if constexpr (!Split && Group == 8 && Raw && Cache::e5) {
+                // Read the gate in contiguous 16-byte pieces for the active heads.
+                if (out.gate && ((reinterpret_cast<uintptr_t>(out.gate) |
+                     ((out.gs0 | out.gs1) * sizeof(at::BFloat16))) & 15) == 0) {
+                    const auto *gate = out.gate + row * out.gs0 + (first_head + r) * out.gs1;
+                    auto *dst = out.data + row * os0 + (first_head + r) * os1;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+#pragma unroll
+                        for (int c = 0; c < 16; c += 8) {
+                            const int col = 16 * (g + 4 * e) + c;
+                            const auto *src = __builtin_assume_aligned(gate + col, 16);
+                            at::BFloat16 gates[8], result[8];
+                            __builtin_memcpy(gates, src, sizeof(gates));
+#pragma unroll
+                            for (int i = 0; i < 8; ++i) {
+                                const auto y = at::BFloat16(pv[c + i][e] * v_scale);
+                                result[i] = PagedOutput::gated(y, gates[i]);
+                            }
+                            __builtin_memcpy(dst + col, result, sizeof(result));
+                        }
+                    }
+                    return;
+                }
+            }
             if constexpr (Split) {
                 if (g == 0) lse[part] = isnan(row_sum) ? __int_as_float(0x7fc00000) :
                     (row_sum > 0.0f ? row_max + log2f(row_sum) : -INFINITY);
@@ -1808,8 +1864,7 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
                         *reinterpret_cast<Float4*>(partial + part * 256 + column) = value;
                     } else {
                         const Half4 packed = paged_probability<true>(value);
-                        __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
-                                         &packed, sizeof(packed));
+                        out.store4(row, first_head + r, column, os0, os1, packed);
                     }
                 }
             }
@@ -1828,7 +1883,7 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
 template <class Cache>
 __global__ void sparse_gqa_paged_attention_generic_kernel(
     const at::BFloat16 *q, const typename Cache::KElement *k, const typename Cache::VElement *v,
-    const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
+    const int32_t *indices, const int32_t *table, const int32_t *requests, PagedOutput out,
     int64_t heads, int64_t group, int64_t dim, int64_t pages, int64_t page_size,
     int64_t table_width, int64_t num_requests, int64_t topk, int64_t qs0, int64_t qs1,
     CacheStrides ks, CacheStrides vs, int64_t is0, int64_t ts0, int64_t os0, int64_t os1,
@@ -1919,7 +1974,7 @@ __global__ void sparse_gqa_paged_attention_generic_kernel(
             float value = normalizer > 0 ? acc[part] / fmaxf(normalizer, 1.0e-20f) : 0.0f;
             if constexpr (Cache::fp8)
                 value *= *v_scale_ptr;
-            out[row * os0 + head * os1 + d] = at::BFloat16(value);
+            out.store(row, head, d, os0, os1, value);
         }
     }
 }
@@ -1967,6 +2022,7 @@ template <class Cache>
 at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
                const at::Tensor &logical_indices, const at::Tensor &block_table,
                const at::Tensor &token_to_req, c10::optional<at::Tensor> out_,
+               const c10::optional<at::Tensor>& gate,
                const float *k_scale_ptr = nullptr, const float *v_scale_ptr = nullptr,
                const hipDeviceProp_t *known_props = nullptr,
                const int32_t *row_tile_counts = nullptr,
@@ -1981,6 +2037,15 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     TORCH_CHECK(out.sizes() == q.sizes() && out.scalar_type() == q.scalar_type() &&
                     out.stride(2) == 1,
                 "out must match Q shape/dtype/device with contiguous head dimension");
+    PagedOutput output{out.data_ptr<at::BFloat16>(), nullptr, 0, 0};
+    if (gate) {
+        TORCH_CHECK(gate->device() == q.device() && gate->scalar_type() == q.scalar_type() &&
+                    gate->sizes() == q.sizes() && gate->stride(2) == 1,
+                    "gate must match Q shape/dtype/device with contiguous channels");
+        output.gate = gate->data_ptr<at::BFloat16>();
+        output.gs0 = gate->stride(0);
+        output.gs1 = gate->stride(1);
+    }
     if (q.size(0) == 0)
         return out;
     const int64_t programs = q.size(0) * k_cache.size(2);
@@ -2077,7 +2142,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
                     reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
                     logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-                    token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(),
+                    token_to_req.data_ptr<int32_t>(), output,
                     partial_ptr, lse_ptr, q.size(0), q.size(1), k_cache.size(2), k_cache.size(0),
                     block_table.size(1), block_table.size(0), logical_indices.size(1), q.stride(0),
                     q.stride(1), cache_strides(k_cache), cache_strides(v_cache),
@@ -2122,7 +2187,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                                 reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
                                 reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
                                 logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-                                token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(),
+                                token_to_req.data_ptr<int32_t>(), output,
                                 q.size(0), k_cache.size(0), block_table.size(1), block_table.size(0),
                                 logical_indices.size(1), q.stride(0), q.stride(1), cache_strides(k_cache),
                                 logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
@@ -2161,7 +2226,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                 launch_for_group(std::integral_constant<int, 8>{});
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             if (splits > 1) {
-                launch_merge_with_nan_lse(partial_ptr, lse_ptr, out.data_ptr<at::BFloat16>(),
+                launch_merge_with_nan_lse(partial_ptr, lse_ptr, output,
                                           q.size(0), q.size(1), splits, out.stride(0),
                                           out.stride(1), stream, schedule.check_split_density);
                 C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2177,7 +2242,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
             reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
             reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
             logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-            token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(), q.size(1),
+            token_to_req.data_ptr<int32_t>(), output, q.size(1),
             group, dim, k_cache.size(0), k_cache.size(1), block_table.size(1),
             block_table.size(0), logical_indices.size(1), q.stride(0), q.stride(1),
             cache_strides(k_cache), cache_strides(v_cache), logical_indices.stride(0),
@@ -2379,7 +2444,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     // Row and prefix summaries are owning locals and rebuilt every
                     // call/replay; no data-dependent CPU read or persistent cache.
                     run_paged_attention<Prepared>(q, compact_k, decoded_v, logical_indices, decoded_table,
-                                                  token_to_req, out, k_scale_ptr, v_scale_ptr, known_props,
+                                                  token_to_req, out, gate, k_scale_ptr, v_scale_ptr, known_props,
                                                   row_tiles_ptr, route_ptr);
                     if (!route_ptr)
                         return out;
@@ -2389,7 +2454,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     // Mixed and the direct path are complementary, including on
                     // graph replay. The sorter only writes when direct was chosen.
                     return run_paged_attention<Cache>(
-                        q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, k_scale_ptr,
+                        q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, gate, k_scale_ptr,
                         v_scale_ptr, known_props, nullptr, route_ptr, true,
                         ordered.defined() ? ordered.data_ptr<int32_t>() : nullptr);
                 };
@@ -2524,7 +2589,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                       reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
                       reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
                       logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-                      token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(),
+                      token_to_req.data_ptr<int32_t>(), output,
                       q.size(0), k_cache.size(0), block_table.size(1), block_table.size(0),
                       logical_indices.size(1), q.stride(0), q.stride(1), cache_strides(k_cache),
                       logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
@@ -2550,7 +2615,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                         reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
                         reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
                         logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
-                        token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(), partial_ptr,
+                        token_to_req.data_ptr<int32_t>(), output, partial_ptr,
                         lse_ptr, q.size(0), q.size(1), k_cache.size(2), k_cache.size(0),
                         block_table.size(1), block_table.size(0), logical_indices.size(1), q.stride(0),
                         q.stride(1), cache_strides(k_cache), cache_strides(v_cache),
@@ -2664,10 +2729,10 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     if (splits > 1) {
         if (tiny_target) {
-            launch_merge_tiny32(partial_ptr, lse_ptr, out.data_ptr<at::BFloat16>(),
+            launch_merge_tiny32(partial_ptr, lse_ptr, output,
                                 q.size(0), q.size(1), out.stride(0), out.stride(1), stream);
         } else {
-            launch_merge(partial_ptr, lse_ptr, out.data_ptr<at::BFloat16>(), q.size(0), q.size(1),
+            launch_merge(partial_ptr, lse_ptr, output, q.size(0), q.size(1),
                          splits, out.stride(0), out.stride(1), stream);
         }
         C10_CUDA_KERNEL_LAUNCH_CHECK();

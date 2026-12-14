@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "qsa_paged_score_internal.h"
 #include "qsa_paged_topk.h"
+#include "qsa_paged_select_decode.h"
 
 #include <algorithm>
 #include <limits>
@@ -142,6 +143,13 @@ at::Tensor select_tokens(
         const std::string arch(props.gcnArchName);
         const bool gfx936 = arch.compare(0, 6, "gfx936") == 0;
         const bool gfx938 = arch.compare(0, 6, "gfx938") == 0;
+        if constexpr (!Deterministic) {
+            if (gfx936 && block_topk == qsa_paged_decode::BLOCK_TOPK &&
+                compress_ratio == qsa_paged_decode::COMPRESS_RATIO && !score_scale &&
+                qsa_paged_decode::try_launch(q, k_cache, page_table, token_to_req, query_positions,
+                                             sequence_lengths, result, columns, workspace_mib * kMiB,
+                                             float(1.0 / divisor), stream)) return result;
+        }
         // Each row writes final logical token IDs directly. A large H4/D128
         // prefill also uses the fine first histogram optimized for default-scale logits.
         const bool long_prefill = (gfx936 || gfx938) && block_topk == qsa_paged_topk::kTop &&
