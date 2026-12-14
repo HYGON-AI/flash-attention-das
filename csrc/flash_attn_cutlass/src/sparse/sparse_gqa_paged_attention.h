@@ -56,6 +56,59 @@ __device__ __forceinline__ sparse_attention_detail::mmac::Vec8 paged_half_fragme
     return sparse_half_key(fragment[0], fragment[1], lane);
 }
 
+// G8 on gfx936: decode a whole E4M3FN word before forming MMAC
+// operands. All finite FP8 values (including subnormals) widen exactly.
+template <class Base>
+struct PagedG8E4Cache : Base {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
+    using KFragment = typename Base::KFragment;
+    using VFragment = typename Base::VFragment;
+    using Half4 = sparse_attention_detail::mmac::Half4;
+    __device__ static __forceinline__ Half4 unpack_half(uint32_t x) {
+        using namespace sparse_attention_detail::mmac;
+        // Each magnitude is <=127. Adding 1 raises bit 7 only for the
+        // two NaN encodings, so set the missing half exponent bit there.
+        const uint32_t nan = ((x & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
+        const uint32_t hi = (x & 0x80808080u) | (((x & 0x7e7e7e7eu) | nan) >> 1);
+        const uint32_t lo = (x << 7) & 0x80808080u;
+        const Words2 packed = {__builtin_amdgcn_perm(hi, lo, 0x05010400u),
+                               __builtin_amdgcn_perm(hi, lo, 0x07030602u)};
+        Half4 h;
+        __builtin_memcpy(&h, &packed, sizeof(h));
+        // Correct the exponent bias in packed half precision. Each widened
+        // float's upper halfword is the exact BF16 encoding.
+        return h * Half4{256, 256, 256, 256};
+    }
+    __device__ static __forceinline__ Half4 unpack(uint32_t x) {
+        using namespace sparse_attention_detail::mmac;
+        const Float4 decoded = __builtin_convertvector(unpack_half(x), Float4);
+        uint32_t u[4];
+        __builtin_memcpy(u, &decoded, sizeof(u));
+        const Words2 bf = {__builtin_amdgcn_perm(u[1], u[0], 0x07060302u),
+                           __builtin_amdgcn_perm(u[3], u[2], 0x07060302u)};
+        Half4 result;
+        __builtin_memcpy(&result, &bf, sizeof(result));
+        return result;
+    }
+    __device__ static __forceinline__ sparse_attention_detail::mmac::Vec8 shuffle_k(
+        KFragment key, int lane) {
+        return {unpack(__shfl(key[0], lane, 64)), unpack(__shfl(key[1], lane, 64))};
+    }
+    __device__ static __forceinline__ uint32_t gather_v(const VFragment *values, int d) {
+        // Reuse each pair of byte permutations for two adjacent columns.
+        // Assemble one byte from each of four tokens before decoding.
+        const int chunk = d / 4;
+        const uint32_t selector = (d & 2) ? 0x07030602u : 0x05010400u;
+        const uint32_t ab = __builtin_amdgcn_perm(values[chunk + 4], values[chunk], selector);
+        const uint32_t cd = __builtin_amdgcn_perm(values[chunk + 12], values[chunk + 8], selector);
+        return __builtin_amdgcn_perm(cd, ab, (d & 1) ? 0x07060302u : 0x05040100u);
+    }
+    __device__ static __forceinline__ Half4 lane_v(const VFragment *values, int d) {
+        return unpack(gather_v(values, d));
+    }
+#endif
+};
+
 // XOR16 stays within each 32-lane half-wave. The bitmode immediate
 // ((lane & 31) ^ 16) is 0x401f. XOR32 still uses the original cross-half
 // shuffle. The proved-prefix and fixed-layout gfx936 specializations opt in.
@@ -77,7 +130,13 @@ constexpr int kGroup = 12;
 constexpr int kPagedRouteWaves = 4;
 constexpr int kPagedSummaryWaves = 4;
 constexpr int kGfx936TunedCUs = 80;
-constexpr int kG8CompactIndexSlots = 512;
+// Split medium grids to keep enough waves in flight. E4 decoding needs
+// more parallel work to cover its extra instructions. All counts are powers of two.
+inline int gfx936_long_row_splits(int64_t programs, int64_t cus, bool e5) {
+    if (programs <= 3 * cus / 2) return 8;
+    if (programs <= (e5 ? 3 : 4) * cus) return 4;
+    return programs <= 6 * cus ? 2 : 1;
+}
 
 inline bool gfx936_tiny_four_wave_grid(int64_t programs, int64_t tiles) {
     return programs <= 2 && tiles >= 128 && tiles <= 256;
@@ -126,20 +185,17 @@ struct SmallGroupPagedSchedule {
     int splits;
     bool four_waves;
     bool check_split_density;
-    bool trim_masked_tiles;
 };
 
 inline SmallGroupPagedSchedule choose_small_group_paged_schedule(
     int64_t rows, int64_t kv_heads, int64_t index_slots, int device_cus,
-    const int (&grid_limits)[3], bool arch936, bool one_wave, bool e4_g8) {
+    const int (&grid_limits)[3], bool arch936, bool one_wave, bool group8, bool e5) {
     const int64_t programs = rows * kv_heads;
     const int64_t tiles = (index_slots + 15) / 16;
     const bool tuned_gfx936 = arch936 && device_cus == kGfx936TunedCUs;
     const bool wide = tiles >= 128 && tiles <= 256;
-    // Include the final tile when the 512-slot input has a padded tail.
-    const bool compact = tiles >= kG8CompactIndexSlots / 16 && tiles <= kG8CompactIndexSlots / 16 + 1;
-    const bool use_shared_schedule = tuned_gfx936 && e4_g8 &&
-        ((compact && programs <= 1024) || (wide && programs > device_cus && programs < 512));
+    const bool use_shared_schedule = tuned_gfx936 && group8 && !e5 &&
+        wide && programs > device_cus && programs < 512;
     const int four_splits = use_shared_schedule
         ? (one_wave ? 0 : paged_four_wave_splits(programs, tiles))
         : (arch936 && wide ? gfx936_four_wave_splits(programs, tiles, device_cus) : 0);
@@ -160,9 +216,7 @@ inline SmallGroupPagedSchedule choose_small_group_paged_schedule(
         programs >= 512 && programs <= 2048;
     if (check_split_density)
         splits = programs <= 1024 ? 4 : 2;
-    const bool trim_masked_tiles = tuned_gfx936 && e4_g8 && four_waves && wide &&
-        programs > 4 && programs <= device_cus;
-    return {splits, four_waves, check_split_density, trim_masked_tiles};
+    return {splits, four_waves, check_split_density};
 }
 
 // ---- Shared cross-TU merge declarations; definitions exist once in the main CU ----
@@ -212,9 +266,6 @@ struct Bf16Cache {
     __device__ static __forceinline__ KFragment shuffle_k(KFragment k, int lane) {
         return sparse_attention_detail::mmac::shuffle8(k, lane);
     }
-    __device__ static __forceinline__ VFragment transpose_v(VFragment v, int g, int r) {
-        return sparse_attention_detail::mmac::transpose_v_dpp(v, g, r);
-    }
     __device__ static __forceinline__ VFragment lane_v(const VFragment *values, int d) {
         const int chunk = d / 4;
         return assemble_inlane_value_operand(values[chunk], values[4 + chunk],
@@ -248,9 +299,6 @@ struct MixedPagedCache : SourceCache {
     }
     __device__ static __forceinline__ VFragment load_v(const VElement *p) {
         return Bf16Cache::load_v(p);
-    }
-    __device__ static __forceinline__ VFragment transpose_v(VFragment value, int g, int r) {
-        return Bf16Cache::transpose_v(value, g, r);
     }
     __device__ static __forceinline__ VFragment lane_v(const VFragment *values, int d) {
         return Bf16Cache::lane_v(values, d);
@@ -291,10 +339,6 @@ template <class SourceCache> struct CompactVPagedCache : MixedPagedCache<SourceC
         // Private preparation already canonicalized every NaN byte. Decode
         // exactly four selected values once, rather than four complete words.
         return SourceCache::decode4_canonical(packed);
-    }
-    __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 transpose_v(VFragment value, int g,
-                                                                                       int r) {
-        return SourceCache::transpose_v(value, g, r);
     }
 };
 
@@ -462,7 +506,8 @@ __global__ void sparse_gqa_paged_attention_choose_route_kernel(
     const int wave = threadIdx.x / 64;
     const int lane = threadIdx.x % 64;
     uint32_t pages = rejected;
-    if (!direct_proof || !*direct_proof) {
+    // A direct-only reader can reuse the locality probe without a prefix scan.
+    if (active_limits && (!direct_proof || !*direct_proof)) {
         pages = 0;
         for (int64_t request = lane; request < requests; request += 64) {
             const int32_t limit = active_limits[request];
@@ -519,7 +564,7 @@ __global__ void sparse_gqa_paged_attention_choose_route_kernel(
             int total = 0;
 #pragma unroll
             for (int j = 0; j < kPagedRouteWaves; ++j) total += local_rows_by_wave[j];
-            int selected = total >= 4 ? 1 : 0;
+            int selected = !active_limits || total >= 4 ? 1 : 0;
             if (wide_e5_rows && selected) {
                 int sum = 0;
 #pragma unroll
@@ -751,53 +796,17 @@ __device__ __forceinline__ void paged_load_lane_bases(
     }
 }
 
-#if defined(__gfx936__)
-struct PagedTileRange {
-    int first;
-    int count;
-};
-
-// Four waves prove the bounds before excluding any masked slots. Sampling
-// either end only decides whether the full scan is worthwhile.
-__device__ __forceinline__ PagedTileRange find_unmasked_paged_tile_range(
-    const int32_t *row_indices, int width, int tile_count, int lane, int wave) {
-    if (row_indices[16] >= 0 && row_indices[(width / 16 - 1) * 16] >= 0)
-        return {0, tile_count};
-
-    constexpr int Waves = 4;
-    int local_first = tile_count;
-    int local_end = 0;
-    for (int start = wave * 64; start < width; start += Waves * 64) {
-        const int slot = start + lane;
-        const uint64_t active = __ballot(slot < width && row_indices[slot] >= 0);
-        if (active) {
-            local_first = min(local_first, (start + __builtin_ctzll(active)) / 16);
-            local_end = (start + 63 - __clzll(active)) / 16 + 1;
-        }
-    }
-    __shared__ int first_tile[Waves], end_tile[Waves];
-    if (lane == 0) {
-        first_tile[wave] = local_first;
-        end_tile[wave] = local_end;
-    }
-    __syncthreads();
-    const int first = min(min(first_tile[0], first_tile[1]), min(first_tile[2], first_tile[3]));
-    const int end = max(max(end_tile[0], end_tile[1]), max(end_tile[2], end_tile[3]));
-    return {first, max(0, end - first)};
-}
-#endif
-
 // One wave needs no LDS merge; gfx936 BF16/small-FP8 use four-wave token partitioning.
 // Reuse each K/V tile across Group query heads in the same 16-row MMAC tile.
 // FP8 and split kernels take the tuned metadata path; Ahead adds lookahead to
 // the gfx936 group-12 BF16 unsplit kernel on small grids.
 // ---- Shared attention kernels ----
-template <class Cache, int Waves, bool Split = false, bool Ahead = false,
+template <class Storage, int Waves, bool Split = false, bool Ahead = false,
           bool Grid3D = false, bool TileRows = false, class PageLookup = hytlass::FastDivmod,
           int RowsPerCTA = 1, int Routing = 0, bool FixedPagedLayout = false, bool RetryOnly = false,
           int Group = kGroup, bool CheckSplitDensity = false>
 __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_attention_mmac_kernel(
-    const at::BFloat16 *q, const typename Cache::KElement *k, const typename Cache::VElement *v,
+    const at::BFloat16 *q, const typename Storage::KElement *k, const typename Storage::VElement *v,
     const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
     float *partial, float *lse, int64_t rows, int64_t heads, int64_t kv_heads, int64_t pages,
     int64_t table_width, int64_t num_requests, int64_t topk, int64_t qs0,
@@ -805,8 +814,14 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     int64_t os1, int splits, const float *k_scale_ptr, const float *v_scale_ptr,
     PageLookup page_lookup, const int32_t *row_tile_counts,
     const int32_t *mixed_route = nullptr, const int32_t *ordered_indices = nullptr,
-    uint8_t *bf16_retry = nullptr, bool trim_masked_tiles = false) {
+    uint8_t *bf16_retry = nullptr) {
 #if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+#if defined(__gfx936__)
+    using Cache = std::conditional_t<Group == 8 && Storage::fp8 && !Storage::e5,
+                                     PagedG8E4Cache<Storage>, Storage>;
+#else
+    using Cache = Storage;
+#endif
     static_assert(Routing == 0 || (Waves == 1 && !Split && Grid3D && !TileRows),
                   "dynamic route requires the unsplit one-wave 3D path");
     // Route 0 is the original kernel, without even a scalar metadata load.
@@ -817,14 +832,6 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     }
     using namespace sparse_attention_detail::mmac;
     static_assert(Group == kGroup || Group == 8 || Group == 4);
-    // Keep the measured storage/architecture choices local to this kernel.
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx92a__))
-    constexpr bool InLaneV = true;
-#elif defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
-    constexpr bool InLaneV = true;
-#else
-    constexpr bool InLaneV = false;
-#endif
     // Wide K readers: one 16-byte load covers two MMAC k-steps per lane; Q uses
     // the same dimension permutation so every product pairs matching dims.
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx92a__))
@@ -872,19 +879,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     if constexpr (CheckSplitDensity) {
         static_assert(Cache::fp8 && Group != kGroup && Waves == 1 && Split);
         // This probe only selects a schedule. Direct output still visits every slot.
-        if constexpr (Group == 8 && !Cache::e5) {
-            // Sample four regions so a gap at one slot cannot serialize a
-            // widely spread row. Up to eight CTAs per CU, probe the tile ending
-            // at 3/4 of the 512-slot prefix. For larger grids, probe after it.
-            const int first_band = rows * kv_heads <= 8 * kGfx936TunedCUs
-                ? 3 * kG8CompactIndexSlots / 4 - 16 : kG8CompactIndexSlots;
-            const int64_t band = g == 0 ? first_band
-                : g == 3 ? (topk / 16 - 1) * 16 : (topk * (g + 1) / 64) * 16;
-            is_split = request_valid &&
-                __popcll(__ballot(indices[row * is0 + band + r] >= 0)) >= 4;
-        } else {
-            is_split = request_valid && indices[row * is0 + (topk * 3) / 4 - 1] >= 0;
-        }
+        is_split = request_valid && indices[row * is0 + (topk * 3) / 4 - 1] >= 0;
         if (!is_split && split != 0) return;
     }
     const int64_t first_head = kv_head * Group;
@@ -904,17 +899,6 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
 #endif
     bool proved_prefix = false;
     int64_t slot_limit = topk;
-    int64_t tile_offset = 0;
-#if defined(__gfx936__)
-    if constexpr (Cache::fp8 && !Cache::e5 && Group == 8 && Waves == 4) {
-        if (trim_masked_tiles) {
-            const auto range = find_unmasked_paged_tile_range(
-                indices + row * is0, int(topk), int(tiles), lane, wave);
-            tile_offset = range.first;
-            tiles = range.count;
-        }
-    }
-#endif
     if constexpr (Cache::mixed_predecoded && Waves == 1 && !Split) {
         if (row_tile_counts) {
             int32_t row_work = row_tile_counts[row];
@@ -938,10 +922,10 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     const int row_splits = CheckSplitDensity && !is_split ? 1 : splits;
     const int shift = FixedPagedLayout ? 0 : __ffs(row_splits * Waves) - 1;
     const TileIndex first = FixedPagedLayout ? 0
-        : tile_offset + (((split * Waves + wave) * tiles) >> shift);
+        : (((split * Waves + wave) * tiles) >> shift);
     const TileIndex last = FixedPagedLayout
         ? (static_cast<TileIndex>(topk) + 15) / 16
-        : tile_offset + (((split * Waves + wave + 1) * tiles) >> shift);
+        : (((split * Waves + wave + 1) * tiles) >> shift);
     // gfx938: FP8 and BF16 split kernels only; its BF16 unsplit (prefill)
     // kernel measured slower with these and keeps the per-tile form.
     // gfx936 group 12: every kernel. Lookahead costs its BF16 unsplit kernel
@@ -962,11 +946,11 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     // Lookahead keeps index(t+2) and table(t+1) loads in flight behind tile t's K/V.
     // Lanes 0..15 form each token's 64-bit K/V element offsets once (-1 when
     // masked); consumers shuffle those instead of redoing page/offset math.
-    constexpr bool BaseMeta = Tuned && InLaneV;
+    constexpr bool BaseMeta = Tuned;
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
     // The remaining four MMAC head rows never contribute to an output.
     // Wave reductions preserve r, so their local score/P values need no mask.
-    constexpr bool UnmaskedHeads = Cache::packed_nan;
+    constexpr bool UnmaskedHeads = Cache::packed_nan || (Group == 8 && Waves == 4);
 #else
     constexpr bool UnmaskedHeads = false;
 #endif
@@ -976,7 +960,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx936__)
     constexpr bool HalfOperands = Cache::fp8 && Cache::e5 && Cache::packed_nan &&
         !Cache::mixed_predecoded && Routing == 2 && Waves == 1 && !Split &&
-        Grid3D && !TileRows && RowsPerCTA == 4 && (!WideK || FixedPagedLayout) && InLaneV && BaseMeta;
+        Grid3D && !TileRows && RowsPerCTA == 4 && (!WideK || FixedPagedLayout) && BaseMeta;
 #else
     constexpr bool HalfOperands = false;
 #endif
@@ -1093,7 +1077,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             query_loaded = true;
         }
         bool valid;
-        int64_t kb, vb, v_lane[4];
+        int64_t kb, v_lane[4];
         if constexpr (BaseMeta) {
             int64_t k_token = -1, v_token = -1;
             if (page >= 0) {
@@ -1109,7 +1093,6 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             }
             kb = __shfl(k_token, lane / 4, 64);
             valid = kb >= 0;
-            vb = 0;
 #pragma unroll
             for (int j = 0; j < 4; ++j)
                 v_lane[j] = __shfl(v_token, g + 4 * j, 64);
@@ -1120,9 +1103,6 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             kb = valid ? static_cast<int64_t>(natural_page) * ks.block +
                              natural_offset * ks.token + kv_head * ks.head
                        : 0;
-            vb = valid ? static_cast<int64_t>(natural_page) * vs.block +
-                             natural_offset * vs.token + kv_head * vs.head
-                       : 0;
         }
         typename Cache::VFragment values[16];
         Float4 scores = {0, 0, 0, 0};
@@ -1130,12 +1110,8 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             if (load_v_first) {
                 if constexpr (BaseMeta) {
                     paged_load_lane_bases<Cache, false>(v, v_lane, r, values);
-                } else if constexpr (InLaneV) {
-                    paged_load_lane_values<Cache, false>(v, page, offset, g, r, kv_head, vs, values);
                 } else {
-#pragma unroll
-                    for (int d = 0; d < 16; ++d)
-                        values[d] = Cache::load_v(v + vb + d * 16 + (lane % 4) * 4);
+                    paged_load_lane_values<Cache, false>(v, page, offset, g, r, kv_head, vs, values);
                 }
             }
             if constexpr (WideK) {
@@ -1214,25 +1190,16 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                     } else {
                         paged_load_lane_bases<Cache, false>(v, v_lane, r, values);
                     }
-                } else if constexpr (InLaneV) {
-                    paged_load_lane_values<Cache, false>(v, page, offset, g, r, kv_head, vs, values);
                 } else {
-#pragma unroll
-                    for (int d = 0; d < 16; ++d)
-                        values[d] = Cache::load_v(v + vb + d * 16 + (lane % 4) * 4);
+                    paged_load_lane_values<Cache, false>(v, page, offset, g, r, kv_head, vs, values);
                 }
             }
         } else {
             if (load_v_first) {
                 if constexpr (BaseMeta) {
                     paged_load_lane_bases<Cache, true>(v, v_lane, r, values);
-                } else if constexpr (InLaneV) {
-                    paged_load_lane_values<Cache, true>(v, page, offset, g, r, kv_head, vs, values);
                 } else {
-#pragma unroll
-                    for (int d = 0; d < 16; ++d)
-                        values[d] = valid ? Cache::load_v(v + vb + d * 16 + (lane % 4) * 4)
-                                          : typename Cache::VFragment{};
+                    paged_load_lane_values<Cache, true>(v, page, offset, g, r, kv_head, vs, values);
                 }
             }
             if constexpr (WideK) {
@@ -1295,13 +1262,8 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
             if (!load_v_first) {
                 if constexpr (BaseMeta) {
                     paged_load_lane_bases<Cache, true>(v, v_lane, r, values);
-                } else if constexpr (InLaneV) {
-                    paged_load_lane_values<Cache, true>(v, page, offset, g, r, kv_head, vs, values);
                 } else {
-#pragma unroll
-                    for (int d = 0; d < 16; ++d)
-                        values[d] = valid ? Cache::load_v(v + vb + d * 16 + (lane % 4) * 4)
-                                          : typename Cache::VFragment{};
+                    paged_load_lane_values<Cache, true>(v, page, offset, g, r, kv_head, vs, values);
                 }
             }
         }
@@ -1331,8 +1293,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
         sum += __shfl_xor(sum, 32, 64);
         row_sum = row_sum * alpha + sum;
         row_max = maximum;
-        const Half4 p = paged_probability<Cache::fp8>(
-            InLaneV ? probabilities : transpose_p(probabilities, g));
+        const Half4 p = paged_probability<Cache::fp8>(probabilities);
         if constexpr (Tuned) {
             // One wave-uniform branch around all 32 multiplies; the per-d form is
             // if-converted into unconditional multiplies by alpha or 1.0.
@@ -1381,10 +1342,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                     continue;
                 }
             }
-            if constexpr (InLaneV)
-                dot(p, Cache::lane_v(values, d), pv[d]);
-            else
-                dot(p, Cache::transpose_v(values[d], g, r), pv[d]);
+            dot(p, Cache::lane_v(values, d), pv[d]);
         }
     }
     if (!query_loaded) {
@@ -1439,7 +1397,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                 for (int e = 0; e < 4; ++e)
                     if (!KeepWaveZero || wave != 0)
                         shared[((wave - (KeepWaveZero ? 1 : 0)) * Group + r) * stride +
-                               (InLaneV ? 16 * (g + 4 * e) + d : d * 16 + g + e * 4)] = pv[d][e];
+                               (16 * (g + 4 * e) + d)] = pv[d][e];
             }
             if (g == 0) {
                 shared_lse[wave * Group + r] = final_lse;
@@ -1489,7 +1447,7 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
                         const float state = (KeepWaveZero && w == 0)
                             ? pv[d][e]
                             : shared[((w - (KeepWaveZero ? 1 : 0)) * Group + r) * stride +
-                                     (InLaneV ? 16 * (g + 4 * e) + d : d * 16 + g + e * 4)];
+                                     (16 * (g + 4 * e) + d)];
                         value += state * weights[w];
                     }
                     pv[d][e] = denominator > 0 ? value / denominator : 0;
@@ -1503,37 +1461,19 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
     }
     const int64_t pr = (static_cast<int64_t>(split) * rows + row) * heads + first_head + r;
     const float vs_out = Cache::fp8 ? *v_scale_ptr : 1.0f;
-    if constexpr (InLaneV) {
-        if (r < Group) {
+    if (r < Group) {
 #pragma unroll
-            for (int chunk = 0; chunk < 4; ++chunk) {
+        for (int chunk = 0; chunk < 4; ++chunk) {
 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const Float4 value = Float4{pv[4 * chunk][e], pv[4 * chunk + 1][e],
-                                               pv[4 * chunk + 2][e], pv[4 * chunk + 3][e]} * vs_out;
-                    const int column = 16 * (g + 4 * e) + 4 * chunk;
-                    if (is_split) {
-                        *reinterpret_cast<Float4 *>(partial + pr * 256 + column) = value;
-                    } else {
-                        const Half4 packed = paged_probability<Cache::fp8>(value);
-                        __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
-                                         &packed, sizeof(packed));
-                    }
-                }
-            }
-        }
-    } else {
-#pragma unroll
-        for (int d = 0; d < 16; ++d) {
-            // All lanes participate in the transpose, including masked heads.
-            const Float4 value = transpose_p(pv[d], g) * vs_out;
-            if (r < Group) {
+            for (int e = 0; e < 4; ++e) {
+                const Float4 value = Float4{pv[4 * chunk][e], pv[4 * chunk + 1][e],
+                                           pv[4 * chunk + 2][e], pv[4 * chunk + 3][e]} * vs_out;
+                const int column = 16 * (g + 4 * e) + 4 * chunk;
                 if (is_split) {
-                    *reinterpret_cast<Float4 *>(partial + pr * 256 + d * 16 + g * 4) = value;
+                    *reinterpret_cast<Float4 *>(partial + pr * 256 + column) = value;
                 } else {
-                    const Half4 packed = bf16_prob(value);
-                    // memcpy preserves noncontiguous/un-aligned out view support.
-                    __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + d * 16 + g * 4,
+                    const Half4 packed = paged_probability<Cache::fp8>(value);
+                    __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
                                      &packed, sizeof(packed));
                 }
             }
@@ -1556,9 +1496,10 @@ __global__ __launch_bounds__(Waves * 64 * RowsPerCTA) void sparse_gqa_paged_atte
 #endif
 }
 
-// Four independent G12 query waves on gfx936. Bounded private caches can
+// Independent G12/G8 query waves on gfx936. Bounded private caches can
 // use 32-bit offsets; raw pages retain the public table and 64-bit strides.
-template<class Cache, class PageLookup = hytlass::FastDivmod, bool ProvedRoute = false, int Rows = 4>
+template<class Cache, class PageLookup = hytlass::FastDivmod, bool ProvedRoute = false, int Rows = 4,
+         int Group = kGroup, bool Split = false>
 __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_kernel(
     const at::BFloat16 *q, const typename Cache::KElement *k, const typename Cache::VElement *v,
     const int32_t *indices, const int32_t *table, const int32_t *requests, at::BFloat16 *out,
@@ -1566,16 +1507,19 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
     int64_t qs0, int64_t qs1, CacheStrides ks, int64_t is0, int64_t ts0,
     int64_t os0, int64_t os1, const float *k_scale_ptr, const float *v_scale_ptr,
     PageLookup page_lookup, const int32_t *row_tile_counts,
-    const int32_t *mixed_route, const int32_t *ordered_indices) {
+    const int32_t *mixed_route, const int32_t *ordered_indices,
+    float *partial = nullptr, float *lse = nullptr) {
 #if defined(__gfx936__)
     constexpr bool Raw = !Cache::mixed_predecoded;
-    static_assert(Cache::fp8 && Cache::e5 &&
-                  Cache::packed_nan && Cache::shared_offsets,
+    static_assert(Cache::fp8 && ((Cache::e5 && Cache::packed_nan && Cache::shared_offsets) ||
+                                 (!Cache::e5 && Group == 8)),
                   "the gfx936 E5 reader requires shared K/V element strides");
     if (mixed_route && (Raw ? *mixed_route != 0 : *mixed_route == 0)) return;
-    if constexpr (Raw) { if (mixed_route[1] != (Rows == 8 ? 2 : 1)) return; }
+    if constexpr (Raw && !Split) {
+        if (mixed_route && mixed_route[1] != (Rows == 8 ? 2 : 1)) return;
+    }
     using namespace sparse_attention_detail::mmac;
-    constexpr int Group = 12;
+    static_assert(Group == kGroup || (Group == 8 && Raw && !ProvedRoute));
     const int lane = threadIdx.x % 64;
     const int r = lane % 16, g = lane / 16;
     const int64_t row = int64_t(blockIdx.x) * Rows + threadIdx.x / 64;
@@ -1607,19 +1551,44 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
             tiles = row_work;
         }
     }
+    auto half_key = [](typename Cache::KFragment bits, int lane) -> Vec8 {
+        if constexpr (Cache::e5) return paged_half_fragment(bits, lane);
+        else return {Cache::unpack_half(__shfl(bits[0], lane, 64)),
+                     Cache::unpack_half(__shfl(bits[1], lane, 64))};
+    };
+    auto half_v = [](const auto *v, int d) -> Half4 {
+        if constexpr (Cache::e5) return sparse_direct_lane_v_half(v, d);
+        else return Cache::unpack_half(Cache::gather_v(v, d));
+    };
+    // Pair adjacent 8-element K fragments and permute Q identically.
+    // Wide prefill and two-wave decode load 64 contiguous bytes per lane.
+    constexpr bool DirectK = Raw && Cache::e5 && (Rows == 8 || (Split && Rows == 2));
+    constexpr bool PairK = Raw && Cache::e5 && Rows == 1;
+    const int key_lane = DirectK ? lane : r * 4 + g;
+    auto column = [](int i, int part) {
+        if constexpr (DirectK) return part * 64 + i * 8;
+        else if constexpr (PairK) return (i / 2) * 64 + part * 16 + (i % 2) * 8;
+        else return i * 32 + part * 8;
+    };
     Vec8 query[8];
     auto load_query = [&] {
 #pragma unroll
         for (int i = 0; i < 8; ++i)
-            // The four padded MMAC rows never store output. Duplicating head0
+            // Padded MMAC rows never store output. Duplicating head0
             // avoids a zero-object address and preserves the any-failure gate.
             query[i] = load8(q + row * qs0 +
-                (first_head + (r < Group ? r : 0)) * qs1 + i * 32 + g * 8);
+                (first_head + (r < Group ? r : 0)) * qs1 + column(i, g));
     };
     const int32_t* row_indices = indices + row*is0;
-    if constexpr (Raw) {
+    if constexpr (Raw && Group == kGroup) {
         if (ordered_indices && __builtin_amdgcn_readfirstlane(ordered_indices[row*topk]) != kPagedReorderKeepOrder)
             row_indices = ordered_indices + row*topk;
+    }
+    int64_t begin = 0;
+    if constexpr (Split) {
+        const int shift = __ffs(gridDim.z) - 1;
+        begin = (tiles * blockIdx.z) >> shift;
+        tiles = (tiles * (blockIdx.z + 1)) >> shift;
     }
     auto fetch_token = [&](int64_t tile) {
         return g == 0 && tile < tiles && tile * 16 + r < slot_limit && request_valid
@@ -1642,9 +1611,24 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
         }
         return page;
     };
-    int ahead_offset = 0;
-    int ahead_page = lookup_page(fetch_token(0), ahead_offset);
-    int ahead_token = fetch_token(1);
+    // A single wave can look up four tiles at once. The raw reader
+    // needs 64-bit offsets because physical pages may be far apart.
+    constexpr bool BatchIndices = PairK && !Split;
+    auto resolve = [&](int64_t tile) {
+        const int64_t col = tile * 16 + lane;
+        const int token = request_valid && col < slot_limit && col < tiles * 16 ? row_indices[col] : -1;
+        int off = 0;
+        const int pg = lookup_page(token, off);
+        return pg >= 0 && pg < pages ? int64_t(pg) * ks.block + off * ks.token + kv_head * ks.head
+                                      : int64_t(-1);
+    };
+    int ahead_offset = 0, ahead_page = -1, ahead_token = -1;
+    int64_t pending = -1;
+    if constexpr (BatchIndices) pending = resolve(begin);
+    else {
+        ahead_page = lookup_page(fetch_token(begin), ahead_offset);
+        ahead_token = fetch_token(begin + 1);
+    }
     load_query();
     // The selected compile-time QK body owns recurrence and output; no PV,
     // row max or row sum is live across a runtime precision-loop merge.
@@ -1653,69 +1637,73 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
 #pragma unroll
         for (int d = 0; d < 16; ++d) pv[d] = {0, 0, 0, 0};
         float row_max = -1.0e20f, row_sum = 0.0f;
-        for (int64_t tile = 0; tile < tiles; ++tile) {
-            const int page = ahead_page >= 0 && ahead_page < pages ? ahead_page : -1;
-            const int offset = ahead_offset;
-            ahead_page = lookup_page(ahead_token, ahead_offset);
-            ahead_token = fetch_token(tile + 2);
-            const uint64_t live_mask = __ballot(page >= 0);
-            if (live_mask == 0) continue;
-            // Bounded private storage permits 32-bit element offsets. Raw public
-            // strides may exceed that range.
-            using Offset = std::conditional_t<ReadProvedPrefix, int32_t, int64_t>;
-            Offset token_base = -1;
-            if (page >= 0)
-                token_base = int64_t(page) * ks.block + offset * ks.token + kv_head * ks.head;
-            const int64_t kb = __shfl(token_base, lane / 4, 64);
+        using Offset = std::conditional_t<ReadProvedPrefix, int32_t, int64_t>;
+        Offset token_base = -1;
+        uint64_t mask = 0;
+        for (int64_t tile = begin; tile < tiles; ++tile) {
+            int first = 0;
+            uint64_t live_mask;
+            if constexpr (BatchIndices) {
+                first = int(tile & 3) * 16;
+                if (!first) {
+                    token_base = pending;
+                    pending = resolve(tile + 4);
+                    mask = __ballot(token_base >= 0);
+                }
+                live_mask = (mask >> first) & 0xffff;
+                if (live_mask == 0) continue;
+            } else {
+                const int page = ahead_page >= 0 && ahead_page < pages ? ahead_page : -1;
+                const int offset = ahead_offset;
+                ahead_page = lookup_page(ahead_token, ahead_offset);
+                ahead_token = fetch_token(tile + 2);
+                live_mask = __ballot(page >= 0);
+                if (live_mask == 0) continue;
+                token_base = page < 0 ? -1 : int64_t(page) * ks.block + offset * ks.token + kv_head * ks.head;
+            }
+            const int64_t kb = __shfl(token_base, first + (DirectK ? r : lane / 4), 64);
             const bool valid = kb >= 0;
             int64_t v_lane[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) v_lane[j] = __shfl(token_base, g + 4 * j, 64);
+            for (int j = 0; j < 4; ++j) v_lane[j] = __shfl(token_base, first + g + 4 * j, 64);
             typename Cache::VFragment values[16];
             Float4 scores = {0, 0, 0, 0};
-            if (live_mask == uint64_t{0xffff}) {
+            // Share the QK body, but specialize masked loads at compile time.
+            auto qk_tile = [&](auto mask_tag) {
+                constexpr bool Masked = decltype(mask_tag)::value;
                 typename Cache::KFragment window[8];
+                if constexpr (DirectK) {
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    window[i] = Cache::load_k(k + kb + i * 32 + (lane % 4) * 8);
-                if constexpr (Raw) paged_load_lane_bases<Cache, false>(v, v_lane, r, values);
+                    for (int i = 0; i < 8; i += 2) {
+                        if (!Masked || valid)
+                            __builtin_memcpy(window + i, k + kb + column(i, g), 2 * sizeof(window[0]));
+                        else
+                            window[i] = window[i + 1] = typename Cache::KFragment{};
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        window[i] = (!Masked || valid) ? Cache::load_k(k + kb + column(i, lane % 4))
+                                                       : typename Cache::KFragment{};
+                }
+                if constexpr (Raw) paged_load_lane_bases<Cache, Masked>(v, v_lane, r, values);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const auto natural = window[i];
                     if constexpr (decltype(half_tag)::value) {
-                        const Vec8 key = paged_half_fragment(natural, r * 4 + g);
+                        const Vec8 key = half_key(natural, key_lane);
                         sparse_half_qk_dot(query[i].x, key.x, scores);
                         sparse_half_qk_dot(query[i].y, key.y, scores);
                     } else {
-                        const Vec8 key = Cache::shuffle_k(natural, r * 4 + g);
+                        const Vec8 key = Cache::shuffle_k(natural, key_lane);
                         dot(query[i].x, key.x, scores);
                         dot(query[i].y, key.y, scores);
                     }
                 }
-                // Preserve the original late V load after sixteen QK MMACs.
-                if constexpr (!Raw) paged_load_lane_bases<Cache, false>(v, v_lane, r, values);
-            } else {
-                typename Cache::KFragment window[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    window[i] = valid ? Cache::load_k(k + kb + i * 32 + (lane % 4) * 8)
-                                      : typename Cache::KFragment{};
-                if constexpr (Raw) paged_load_lane_bases<Cache, true>(v, v_lane, r, values);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const auto natural = window[i];
-                    if constexpr (decltype(half_tag)::value) {
-                        const Vec8 key = paged_half_fragment(natural, r * 4 + g);
-                        sparse_half_qk_dot(query[i].x, key.x, scores);
-                        sparse_half_qk_dot(query[i].y, key.y, scores);
-                    } else {
-                        const Vec8 key = Cache::shuffle_k(natural, r * 4 + g);
-                        dot(query[i].x, key.x, scores);
-                        dot(query[i].y, key.y, scores);
-                    }
-                }
-                if constexpr (!Raw) paged_load_lane_bases<Cache, true>(v, v_lane, r, values);
-            }
+                if constexpr (!Raw) paged_load_lane_bases<Cache, Masked>(v, v_lane, r, values);
+            };
+            if (live_mask == uint64_t{0xffff}) qk_tile(std::false_type{});
+            else qk_tile(std::true_type{});
 #pragma unroll
             for (int e = 0; e < 4; ++e)
                 scores[e] = v_lane[e] >= 0
@@ -1733,7 +1721,36 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
             float sum = (probabilities[0] + probabilities[1]) + (probabilities[2] + probabilities[3]);
             row_sum = row_sum * alpha + sum;
             row_max = maximum;
-            if constexpr (Raw || PagedCompactV<Cache>::value) {
+            if constexpr (Raw) {
+                // BF16 RNE followed by an exact change of exponent bias for normal half values.
+                // Tiny or exceptional probabilities keep the original BF16 computation.
+                uint32_t h[4], bad = 0;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const uint32_t u = __float_as_uint(probabilities[e]);
+                    const uint32_t p = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+                    bad |= uint32_t(p < 0x3880u || p > 0x3f80u);
+                    h[e] = (p - 0x3800u) << 3;
+                }
+                const bool stable = __ballot(alpha != 1.0f || bad) == 0;
+                if (!stable && __ballot(alpha != 1.0f)) {
+#pragma unroll
+                    for (int d = 0; d < 16; ++d) pv[d] *= alpha;
+                }
+                if (stable || __ballot(bad) == 0) {
+                    const Words2 packed = {h[0] | (h[1] << 16), h[2] | (h[3] << 16)};
+                    Half4 prob;
+                    __builtin_memcpy(&prob, &packed, sizeof(prob));
+#pragma unroll
+                    for (int d = 0; d < 16; ++d)
+                        sparse_half_qk_dot(prob, half_v(values, d), pv[d]);
+                } else {
+                    const Half4 probability = paged_probability<true>(probabilities);
+#pragma unroll
+                    for (int d = 0; d < 16; ++d)
+                        dot(probability, Cache::lane_v(values, d), pv[d]);
+                }
+            } else if constexpr (PagedCompactV<Cache>::value) {
                 const Half4 probability = paged_probability<true>(probabilities);
                 const uint32_t bad = sparse_probability_half_bad(probability);
                 // Usually the online maximum is stable and P is half-exact:
@@ -1749,7 +1766,7 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
                     const Half4 half_probability = sparse_probability_half_proved(probability);
 #pragma unroll
                     for (int d = 0; d < 16; ++d)
-                        sparse_half_qk_dot(half_probability, sparse_direct_lane_v_half(values, d), pv[d]);
+                        sparse_half_qk_dot(half_probability, half_v(values, d), pv[d]);
                 } else {
 #pragma unroll
                     for (int d = 0; d < 16; ++d)
@@ -1775,6 +1792,11 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
         }
         const float v_scale = *v_scale_ptr;
         if (r < Group) {
+            const int64_t part = (int64_t(blockIdx.z) * rows + row) * gridDim.y * Group + first_head + r;
+            if constexpr (Split) {
+                if (g == 0) lse[part] = isnan(row_sum) ? __int_as_float(0x7fc00000) :
+                    (row_sum > 0.0f ? row_max + log2f(row_sum) : -INFINITY);
+            }
 #pragma unroll
             for (int chunk = 0; chunk < 4; ++chunk) {
 #pragma unroll
@@ -1782,9 +1804,13 @@ __global__ __launch_bounds__(Rows * 64) void sparse_gqa_paged_attention_half_qk_
                     const Float4 value = Float4{pv[4 * chunk][e], pv[4 * chunk + 1][e],
                         pv[4 * chunk + 2][e], pv[4 * chunk + 3][e]} * v_scale;
                     const int column = 16 * (g + 4 * e) + 4 * chunk;
-                    const Half4 packed = paged_probability<true>(value);
-                    __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
-                                     &packed, sizeof(packed));
+                    if constexpr (Split) {
+                        *reinterpret_cast<Float4*>(partial + part * 256 + column) = value;
+                    } else {
+                        const Half4 packed = paged_probability<true>(value);
+                        __builtin_memcpy(out + row * os0 + (first_head + r) * os1 + column,
+                                         &packed, sizeof(packed));
+                    }
                 }
             }
         }
@@ -1966,13 +1992,10 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
     const bool two_kv_heads = q.size(1) == 24 && k_cache.size(2) == 2 &&
         k_cache.stride(0) == 2 * page_size * token_stride &&
         k_cache.stride(2) == page_size * token_stride;
-    // Tensor-parallel cache view with the model's inter-layer page stride.
-    const bool tp_one_kv_head = q.size(1) == 12 && k_cache.size(2) == 1 &&
-        k_cache.stride(0) == 23961600 && k_cache.stride(2) == 256;
     const bool wide_e5_rows = Cache::fp8 && Cache::e5 && Cache::shared_offsets &&
         Cache::packed_nan && !Cache::mixed_predecoded && q.size(0) >= 4096 &&
         dim == 256 && k_cache.size(1) == page_size && k_cache.stride(1) == token_stride &&
-        (two_kv_heads || tp_one_kv_head) && logical_indices.size(1) == 2051;
+        logical_indices.size(1) == 2051;
     const bool supported_tile = dim == 256 && is_pointer_aligned_8(q) &&
                 is_pointer_aligned_8(k_cache) && is_pointer_aligned_8(v_cache) &&
                 q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0 && k_cache.stride(0) % 8 == 0 &&
@@ -2012,10 +2035,23 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     "private mixed K/V workspace requires the validated gfx936 MMAC path");
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
     if constexpr (Cache::fp8 && !Cache::mixed_predecoded) {
-        if (small_group_fp8 && (arch936 || (native_fp8_arch && !arch92a))) {
-            const auto schedule = choose_small_group_paged_schedule(
-                q.size(0), k_cache.size(2), logical_indices.size(1), device_cus,
-                grid_limits, arch936, one_wave, !Cache::e5 && group == 8);
+        // E5 long rows share the same direct reader on G8 and G12 decode.
+        // Keep tiny grids on the existing cooperative schedule and preserve
+        // the adaptive G12 prefill reader (including its device-side routing).
+        constexpr bool CanUseHalf = !Cache::e5 || (Cache::packed_nan && Cache::shared_offsets);
+        const bool use_half = CanUseHalf && supported_tile && arch936 &&
+            device_cus == kGfx936TunedCUs && logical_indices.size(1) >= 2048 &&
+            logical_indices.size(1) <= 2051 && programs > (Cache::e5 ? device_cus / 4 : device_cus) &&
+            (group == 8 || (Cache::e5 && group == kGroup && q.size(0) <= 256)) &&
+            q.size(0) <= grid_limits[0] && k_cache.size(2) <= grid_limits[1] &&
+            (Cache::e5 || (k_cache.stride(0) == v_cache.stride(0) &&
+                           k_cache.stride(1) == v_cache.stride(1) &&
+                           k_cache.stride(2) == v_cache.stride(2)));
+        if (use_half || (small_group_fp8 && (arch936 || (native_fp8_arch && !arch92a)))) {
+            const auto schedule = use_half
+                ? SmallGroupPagedSchedule{gfx936_long_row_splits(programs, device_cus, Cache::e5), false, false}
+                : choose_small_group_paged_schedule(q.size(0), k_cache.size(2), logical_indices.size(1),
+                                                    device_cus, grid_limits, arch936, one_wave, group == 8, Cache::e5);
             const int splits = schedule.splits;
             at::Tensor partial, lse;
             float *partial_ptr = nullptr, *lse_ptr = nullptr;
@@ -2032,7 +2068,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                 constexpr bool Grid3D = Waves == 4;
                 const dim3 grid = Grid3D ? dim3(q.size(0), k_cache.size(2), splits)
                                          : dim3(checked_grid_extent(programs * splits));
-                constexpr int shared_bytes = paged_wave_merge_bytes<Waves, Group, Cache::packed_nan>(true);
+                const int shared_bytes = paged_wave_merge_bytes<Waves, Group, Cache::packed_nan || Group == 8>(arch936);
                 sparse_gqa_paged_attention_mmac_kernel<Cache, Waves, decltype(split_tag)::value,
                     false, Grid3D, false, hytlass::FastDivmod, 1, 0, false, false,
                     Group, decltype(density_tag)::value>
@@ -2047,8 +2083,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     q.stride(1), cache_strides(k_cache), cache_strides(v_cache),
                     logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
                     splits, k_scale_ptr, v_scale_ptr, hytlass::FastDivmod(int(k_cache.size(1))),
-                    /*row_tile_counts=*/nullptr, /*mixed_route=*/nullptr,
-                    /*ordered_indices=*/nullptr, /*bf16_retry=*/nullptr, schedule.trim_masked_tiles);
+                    /*row_tile_counts=*/nullptr);
             };
             auto launch_for_group = [&](auto group_tag) {
                 auto launch_for_waves = [&](auto wave_tag) {
@@ -2065,7 +2100,62 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                 else
                     launch_for_waves(std::integral_constant<int, 1>{});
             };
-            if (group == 4)
+            if (use_half) {
+                if constexpr (CanUseHalf) {
+                    at::Tensor route;
+                    if (group == 8 && wide_e5_rows) {
+                        route = at::empty({2}, block_table.options());
+                        sparse_gqa_paged_attention_choose_route_kernel<><<<1, 64 * kPagedRouteWaves, 0, stream>>>(
+                            nullptr, route.data_ptr<int32_t>(), 0, k_cache.size(1), k_cache.size(2),
+                            logical_indices.data_ptr<int32_t>(), q.size(0), logical_indices.size(1),
+                            logical_indices.stride(0), nullptr, true);
+                        C10_CUDA_KERNEL_LAUNCH_CHECK();
+                    }
+                    auto launch = [&](auto group_tag, auto split_tag, auto rows_tag) {
+                        constexpr int Rows = decltype(rows_tag)::value;
+                        const dim3 grid((q.size(0) + Rows - 1) / Rows, k_cache.size(2), splits);
+                        using Reader = std::conditional_t<Cache::e5, Cache, PagedG8E4Cache<Cache>>;
+                        sparse_gqa_paged_attention_half_qk_kernel<
+                            Reader, hytlass::FastDivmod, false, Rows, decltype(group_tag)::value, decltype(split_tag)::value>
+                            <<<grid, Rows * 64, 0, stream>>>(
+                                q.data_ptr<at::BFloat16>(),
+                                reinterpret_cast<const typename Cache::KElement *>(k_cache.data_ptr()),
+                                reinterpret_cast<const typename Cache::VElement *>(v_cache.data_ptr()),
+                                logical_indices.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
+                                token_to_req.data_ptr<int32_t>(), out.data_ptr<at::BFloat16>(),
+                                q.size(0), k_cache.size(0), block_table.size(1), block_table.size(0),
+                                logical_indices.size(1), q.stride(0), q.stride(1), cache_strides(k_cache),
+                                logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
+                                k_scale_ptr, v_scale_ptr, hytlass::FastDivmod(int(k_cache.size(1))),
+                                nullptr, route.defined() ? route.data_ptr<int32_t>() : nullptr,
+                                nullptr, partial_ptr, lse_ptr);
+                    };
+                    auto dispatch = [&](auto heads) {
+                        if (splits > 1) {
+                            // A short grid favors four query waves per CTA.
+                            // Larger E5 grids use the paired K reader with two.
+                            if constexpr (Cache::e5) {
+                                if (programs > device_cus / 2) {
+                                    launch(heads, std::true_type{}, std::integral_constant<int, 2>{});
+                                    return;
+                                }
+                            }
+                            launch(heads, std::true_type{}, std::integral_constant<int, 4>{});
+                        } else if constexpr (Cache::e5 && decltype(heads)::value == 8) {
+                            if (programs > 8 * device_cus) {
+                                launch(heads, std::false_type{}, std::integral_constant<int, 1>{});
+                                if (wide_e5_rows)
+                                    launch(heads, std::false_type{}, std::integral_constant<int, 8>{});
+                            } else
+                                launch(heads, std::false_type{}, std::integral_constant<int, 4>{});
+                        } else {
+                            launch(heads, std::false_type{}, std::integral_constant<int, 4>{});
+                        }
+                    };
+                    if (group == 8) dispatch(std::integral_constant<int, 8>{});
+                    else if constexpr (Cache::e5) dispatch(std::integral_constant<int, kGroup>{});
+                }
+            } else if (group == 4)
                 launch_for_group(std::integral_constant<int, 4>{});
             else
                 launch_for_group(std::integral_constant<int, 8>{});
@@ -2440,7 +2530,7 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                       logical_indices.stride(0), block_table.stride(0), out.stride(0), out.stride(1),
                       k_scale_ptr, v_scale_ptr, page_lookup, row_tile_counts, mixed_route, ordered_indices);
                   };
-                  emit_half(std::integral_constant<int,4>{});
+                  emit_half(std::integral_constant<int, Cache::mixed_predecoded ? 4 : 1>{});
                   if constexpr (!Cache::mixed_predecoded) {
                       if (wide_e5_rows) emit_half(std::integral_constant<int,8>{});
                   }

@@ -127,10 +127,6 @@ struct Fp8Cache {
     __device__ static __forceinline__ sparse_attention_detail::mmac::Vec8 shuffle_k(KFragment k, int lane) {
         return {decode4(__shfl(k[0], lane, 64)), decode4(__shfl(k[1], lane, 64))};
     }
-    __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 transpose_v(
-        VFragment bits, int g, int r) {
-        return decode4(sparse_attention_detail::mmac::transpose_v_fp8(bits, g, r));
-    }
     __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 lane_v(
         const VFragment *values, int d) {
         const int chunk = d / 4;
@@ -304,11 +300,6 @@ struct Fp8CacheViaHalf : Fp8Cache<E5M2> {
         return {decode4(__shfl(k[0], lane, 64)), decode4(__shfl(k[1], lane, 64))};
     }
 
-    __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 transpose_v(
-        VFragment bits, int g, int r) {
-        return decode4(sparse_attention_detail::mmac::transpose_v_fp8(bits, g, r));
-    }
-
     __device__ static __forceinline__ sparse_attention_detail::mmac::Half4 lane_v(
         const VFragment *values, int d) {
         const int chunk = d / 4;
@@ -443,7 +434,7 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     TORCH_CHECK(format != 0, "uint8 K/V require explicit kv_cache_dtype; FP8 format cannot be inferred from bytes");
     const float *ks = checked_scale(k_scale, q, "k_scale");
     const float *vs = checked_scale(v_scale, q, "v_scale");
-    // Query architecture once. run_paged_attention<> validates the common group12 contract;
+    // Query architecture once. run_paged_attention<> validates the common tensor contract;
     // cache policy, workload and validated strides select the reader.
     hipDeviceProp_t props{};
     C10_HIP_CHECK(hipGetDeviceProperties(&props, q.get_device()));

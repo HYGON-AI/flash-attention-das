@@ -3419,6 +3419,46 @@ def test_flash_attn_bwd_varlen_overflow(d, causal, dtype):
     assert not v.grad.isnan().any()
 
 
+@pytest.mark.skipif(is_sm75, reason="BF16 requires SM80 or newer on CUDA")
+@torch.no_grad()
+def test_flash_attn_varlen_bf16_fixed_shift_after_nonzero():
+    """A previous nonzero allocation must not affect the BF16 fixed-shift guard."""
+    seqlen, d = 19_418, 128
+    scale = 1 / math.sqrt(d)
+
+    def check(key, stage):
+        q = torch.zeros((seqlen, 1, d), device="cuda", dtype=torch.bfloat16)
+        k = torch.zeros_like(q)
+        v = torch.ones_like(q)
+        q[:, 0, 0] = 1
+        k[0, 0, 0] = key
+        cu = torch.tensor([0, seqlen], device="cuda", dtype=torch.int32)
+        out, lse, _ = flash_attn_varlen_func(
+            q, k, v, cu, cu, seqlen, seqlen,
+            dropout_p=0.0, softmax_scale=scale, causal=False, return_attn_probs=True,
+        )
+        assert out.shape == q.shape and lse.numel() >= seqlen
+        # Every row has one nonzero logit and V is all ones. Avoid a dense S x S reference.
+        peak = key * scale
+        expected_lse = peak + math.log1p((seqlen - 1) * math.exp(-peak))
+        lse = lse.reshape(-1)[:seqlen]
+        out_error = (out.float() - 1.0).abs().amax().item()
+        lse_error = (lse.float() - expected_lse).abs().amax().item()
+        assert out_error <= 2**-7 and lse_error <= 0.1, (
+            f"{stage}, key={key}, max output error={out_error}, max LSE error={lse_error}"
+        )
+
+    check(1536, "baseline")
+    for trial in range(1, 4):
+        # Reuse of this unrelated allocation exposed an out-of-bounds score flag read on gfx938.
+        mask = torch.ones(1 << 20, device="cuda", dtype=torch.bool)
+        indices = mask.nonzero()
+        torch.cuda.synchronize()
+        del indices, mask
+        check(1536, f"after nonzero #{trial}")  # exp(135.76) overflows FP32 without rescaling.
+        check(768, f"after nonzero #{trial}")  # exp(67.88) remains finite.
+
+
 def _assert_varlen_out_and_lse_close(out, lse, out_ref, lse_ref, out_pt, lse_pt):
     out_max_diff = (out - out_ref).abs().max().item()
     out_pt_max_diff = (out_pt - out_ref).abs().max().item()

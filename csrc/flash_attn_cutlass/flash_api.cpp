@@ -3046,6 +3046,12 @@ std::vector<at::Tensor> mqa_paged_score(
     const at::Tensor &sequence_lengths, int64_t compress_ratio,
     c10::optional<int64_t> num_columns, c10::optional<double> score_scale);
 
+std::vector<at::Tensor> sparse_gqa_attention_backward(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    const at::Tensor& out, const at::Tensor& lse, const at::Tensor& dout,
+    const std::vector<at::Tensor>& kv_blocks,
+    const std::vector<at::Tensor>& q_blocks, const at::Tensor& mask, double scale);
+
 at::Tensor qsa_paged_select_tokens(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &page_table,
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
@@ -3107,6 +3113,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Sparse GQA forward (packed chunk-prefill)");
     m.def("sparse_gqa_attention_fp8", &sparse_gqa_attention_fp8,
           "Sparse GQA forward with FP8 KV and FP16/BF16 Q/output");
+    m.def("sparse_gqa_attention_backward", &sparse_gqa_attention_backward,
+          "BF16 training sparse GQA backward",
+          pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("out"),
+          pybind11::arg("lse"), pybind11::arg("dout"), pybind11::arg("kv_blocks"),
+          pybind11::arg("q_blocks"), pybind11::arg("mask"), pybind11::arg("scale") = 0.0625);
     m.def("qsa_paged_select_tokens", &qsa_paged_select_tokens,
           "Select request-relative tokens from paged compressed index keys",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("page_table"),

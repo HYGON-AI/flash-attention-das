@@ -128,11 +128,11 @@ __device__ __forceinline__ float exp2(float value) {
     return exp2f(value);
 }
 
-// DPP variant for callers that already use this instruction path.
-__device__ __forceinline__ Half4 transpose_v_dpp(Half4 value, int g, int r) {
+// The input layout determines the source lane. The in-row DPP exchanges
+// and the portable shuffle fallback are common to the forward and backward.
+__device__ __forceinline__ Half4 transpose_dpp_from_lane(Half4 value, int source, int r) {
     Words2 input;
     __builtin_memcpy(&input, &value, sizeof(value));
-    const int source = g * 16 + (r & 3) * 4 + (r >> 2);
     uint32_t lo = __shfl(input[0], source, 64);
     uint32_t hi = __shfl(input[1], source, 64);
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx936__) || defined(__gfx92a__))
@@ -157,6 +157,10 @@ __device__ __forceinline__ Half4 transpose_v_dpp(Half4 value, int g, int r) {
     Half4 output;
     __builtin_memcpy(&output, &result, sizeof(output));
     return output;
+}
+
+__device__ __forceinline__ Half4 transpose_v_dpp(Half4 value, int g, int r) {
+    return transpose_dpp_from_lane(value, g * 16 + (r & 3) * 4 + (r >> 2), r);
 }
 
 // Transpose packed FP8 bytes without changing their encoding.
