@@ -204,20 +204,10 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
         "src/target/flash_fwd_split_hdimqk192_hdimv128_bf16.cpp",
         "src/target/flash_fwd_split_hdimqk192_hdimv128_fp16.cpp"
     ],
-    # mode=4: permute kernels (plus shared HG entrypoint).
-    "4": [
-        "flash_api.cpp",
-        "src/target/flash_fwd_permute_bhsd2bshd_hdim128.cpp",
-        "src/target/flash_fwd_permute_bhsd2sbhd_hdim128.cpp",
-        "src/target/flash_fwd_permute_bshd2bhsd_hdim128.cpp",
-        "src/target/flash_fwd_permute_sbhd2bhsd_hdim128.cpp",
-        "src/target/flash_varlen_fwd_permute_bhsd2bshd_hdim128.cpp",
-        "src/target/flash_varlen_fwd_permute_bshd2bhsd_hdim128.cpp",
-    ],
 }
 
 # "all" is not stored separately: it is derived as ordered union(mode1..mode5).
-_HG_EXPLICIT_MODE_ORDER = ("1", "2", "3", "4")
+_HG_EXPLICIT_MODE_ORDER = ("1", "2", "3")
 
 
 def _resolve_hg_explicit_sources(src_dir: str, mode: str):
@@ -504,7 +494,6 @@ def compute_hg_build_descriptor(
     os.makedirs(obj_dir, exist_ok=True)
 
     BUILD_FA_FWD = BUILD_FA_BWD = BUILD_FA_KVCACHE = False
-    BUILD_FA_PERMUTE = BUILD_FLASHMLA = False
     BUILD_C_INTERFACE = False
     BUILD_ASM = True
     FA_DEBUG = True
@@ -514,7 +503,6 @@ def compute_hg_build_descriptor(
     HEADDIM_192_128_ONLY = False
     FA_KERNEL_TIMER = False
     PA_PAGE_BLOCK_SIZE = False
-    MLA_PAGE_BLOCK_SIZE = False
     EXTERN_C_API_ONLY = False
 
     # Multi-mode selects exact feature groups; single-mode keeps legacy behavior.
@@ -523,21 +511,14 @@ def compute_hg_build_descriptor(
         BUILD_FA_FWD = "1" in _mode_parts
         BUILD_FA_BWD = "2" in _mode_parts
         BUILD_FA_KVCACHE = "3" in _mode_parts
-        BUILD_FA_PERMUTE = "4" in _mode_parts
-        BUILD_FLASHMLA = "5" in _mode_parts
     elif mode == "1":
         BUILD_FA_FWD = True
     elif mode == "2":
         BUILD_FA_BWD = True
     elif mode == "3":
         BUILD_FA_KVCACHE = True
-    elif mode == "4":
-        BUILD_FA_PERMUTE = True
-    elif mode == "5":
-        BUILD_FLASHMLA = True
     else:
         BUILD_FA_FWD = BUILD_FA_BWD = BUILD_FA_KVCACHE = True
-        BUILD_FA_PERMUTE = BUILD_FLASHMLA = True
 
     EXTRA_HIP_FLAGS = []
     EXTRA_LINK_FLAGS = []
@@ -584,10 +565,6 @@ def compute_hg_build_descriptor(
             PA_PAGE_BLOCK_SIZE = True
         elif _tok == "-DPA_PAGE_BLOCK_SIZE=OFF":
             PA_PAGE_BLOCK_SIZE = False
-        elif _tok == "-DMLA_PAGE_BLOCK_SIZE=ON":
-            MLA_PAGE_BLOCK_SIZE = True
-        elif _tok == "-DMLA_PAGE_BLOCK_SIZE=OFF":
-            MLA_PAGE_BLOCK_SIZE = False
         elif _tok == "-DFLASH_C_API_EXTERN_ONLY":
             # Consume here; declarations only, definitions come from the core.
             EXTERN_C_API_ONLY = True
@@ -672,10 +649,6 @@ def compute_hg_build_descriptor(
         DEFINES.append("-DBUILD_FA_BWD")
     if BUILD_FA_KVCACHE:
         DEFINES.append("-DBUILD_FA_KVCACHE")
-    if BUILD_FA_PERMUTE:
-        DEFINES.append("-DBUILD_FA_PERMUTE")
-    if BUILD_FLASHMLA:
-        DEFINES.append("-DBUILD_FLASHMLA")
     if FA_DEBUG:
         DEFINES.append("-DFA_DEBUG")
     if FA_DEBUG_SUM_MAX:
@@ -690,8 +663,6 @@ def compute_hg_build_descriptor(
         DEFINES.append("-DFA_KERNEL_TIMER")
     if PA_PAGE_BLOCK_SIZE:
         DEFINES.append("-DPA_PAGE_BLOCK_SIZE")
-    if MLA_PAGE_BLOCK_SIZE:
-        DEFINES.append("-DMLA_PAGE_BLOCK_SIZE")
 
     OFFLOAD_FLAGS = [f"--offload-arch={_g}" for _g in HG_ARCHS]
 
@@ -759,18 +730,13 @@ def compute_hg_build_descriptor(
         _tgt = os.path.join(src_dir, "src", "target")
         target_sources = []
 
-        if BUILD_FLASHMLA:
-            target_sources += glob.glob(os.path.join(_tgt, "flash_mla*.cpp"))
-
         if BUILD_FA_FWD:
             if HEADDIM_128_ONLY:
                 target_sources += glob.glob(os.path.join(_tgt, "*fwd_hdim128_*.cpp"))
-                target_sources += glob.glob(os.path.join(_tgt, "flash_fwd_prefix_prefill_mla*.cpp"))
             elif HEADDIM_192_128_ONLY:
                 target_sources += glob.glob(os.path.join(_tgt, "*fwd_hdimqk192_hdimv128_*.cpp"))
             else:
                 target_sources += glob.glob(os.path.join(_tgt, "*fwd_hdim*.cpp"))
-                target_sources += glob.glob(os.path.join(_tgt, "flash_fwd_prefix_prefill_mla*.cpp"))
 
         if BUILD_FA_BWD:
             if HEADDIM_128_ONLY:
@@ -787,9 +753,6 @@ def compute_hg_build_descriptor(
                 target_sources += glob.glob(os.path.join(_tgt, "*split_hdimqk*_hdimv*_*.cpp"))
             else:
                 target_sources += glob.glob(os.path.join(_tgt, "*split_hdim*.cpp"))
-
-        if BUILD_FA_PERMUTE:
-            target_sources += glob.glob(os.path.join(_tgt, "*fwd_permute*.cpp"))
 
         cpp_sources = glob.glob(os.path.join(src_dir, "*.cpp"))
 
@@ -890,18 +853,6 @@ def _hg_mode_parts(mode: str):
     return [p for p in re.split(r"[,+]", str(mode)) if p]
 
 
-def _hg_core_mode() -> str:
-    """Feature groups for the torch-free core. Permute (4) is not allowed."""
-    mode = os.environ.get("FLASH_ATTN_HG_CORE_MODE", "").strip() or "1,2,3"
-    if "4" in _hg_mode_parts(mode):
-        raise RuntimeError(
-            "Error: FLASH_ATTN_HG_CORE_MODE must not include 4 (permute): those targets "
-            "include <ATen/ATen.h>, which is exactly what the torch-free core is there "
-            "to avoid. Permute is compiled into the adapter instead. Use e.g. 1,2,3."
-        )
-    return mode
-
-
 def _hg_adapter_mode(core_mode: str) -> str:
     """Core scope plus permute: the adapter is the only place at::Tensor is allowed."""
     parts = _hg_mode_parts(core_mode)
@@ -918,13 +869,6 @@ def _hg_core_stem(core_name: str) -> str:
     if stem.endswith(".so"):
         stem = stem[:-3]
     return stem
-
-
-def _hg_adapter_sources():
-    """Sources for the Tensor/pybind adapter; permute is ATen-only."""
-    return ["flash_api.cpp", "flash_core_bridge.cpp"] + [
-        rel for rel in _HG_EXPLICIT_SOURCES_BY_MODE["4"] if rel != "flash_api.cpp"
-    ]
 
 
 def _hg_split_extra_options(gfx_version: str, *extra: str) -> str:
@@ -995,7 +939,7 @@ def build_hg_adapter(adapter_name: str, core_name: str, mode: str, gfx_version: 
             mode=_hg_adapter_mode(mode),
             extra_options_raw=_hg_split_extra_options(gfx_version, "-DFLASH_C_API_EXTERN_ONLY"),
             out_name=adapter_name,
-            sources_override=_hg_adapter_sources(),
+            sources_override=["flash_api.cpp", "flash_core_bridge.cpp"],
             link_extra=(
                 f"-L{HG_LIB_DIR}",
                 f"-l{core_stem}",
@@ -1020,7 +964,7 @@ def build_hg_adapter(adapter_name: str, core_name: str, mode: str, gfx_version: 
 
 def build_hg_split() -> None:
     """Build and stage the pair: torch-free core + thin adapter."""
-    mode = _hg_core_mode()
+    mode = os.environ.get("FLASH_ATTN_HG_CORE_MODE", "").strip() or "1,2,3"
     core_name = HG_CORE_SO_NAME
     adapter_name = os.path.basename(HG_SO_PKG)
     gfx_version = FLASH_ATTN_HG_GFX_VERSION
@@ -1147,7 +1091,7 @@ if not SKIP_CUDA_BUILD:
 
     _sparse_gqa4_ext = CUDAExtension(
         name="flash_attn._sparse_gqa4",
-        sources=["csrc/flash_attn_cutlass/src/shared_page_gqa4.hip"],
+        sources=["csrc/flash_attn_cutlass/src/shared_page_gqa4.cu"],
         extra_compile_args={"cxx": ["-O3", "-std=c++20", "-DDTK_ENV"], "nvcc": []},
         extra_link_args=_libstdcpp_nonshared_link_args(),
     )

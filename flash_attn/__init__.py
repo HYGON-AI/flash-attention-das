@@ -8,8 +8,6 @@ if torch.cuda.is_available():
         flash_attn_qkvpacked_func,
         flash_attn_varlen_func,
         hg_flash_attn_varlen_func,
-        flash_mla_with_kvcache,
-        get_mla_metadata,
         vllm_flash_attn_varlen_func,
         flash_attn_varlen_kvpacked_func,
         flash_attn_varlen_qkvpacked_func,
@@ -39,14 +37,6 @@ if torch.cuda.is_available():
         # unified attn functions 
         varlen_fwd_unified,
     )
-    # triton fa interface
-    from flash_attn.flash_attn_triton_interface import flash_attn_func as triton_flash_attn_func
-    from flash_attn.flash_attn_triton_interface import flash_attn_kvpacked_func as triton_flash_attn_kvpacked_func
-    from flash_attn.flash_attn_triton_interface import flash_attn_qkvpacked_func as triton_flash_attn_qkvpacked_func
-    from flash_attn.flash_attn_triton_interface import flash_attn_varlen_func as triton_flash_attn_varlen_func
-    from flash_attn.flash_attn_triton_interface import flash_attn_varlen_kvpacked_func as triton_flash_attn_varlen_kvpacked_func
-    from flash_attn.flash_attn_triton_interface import flash_attn_varlen_qkvpacked_func as triton_flash_attn_varlen_qkvpacked_func
-
     try:
         from .version import version, git_hash, git_branch, dtk, abi, torch_version, hcu_version  # noqa: F401
         __version__, __hcu_version__, __git_hash__, __git_branch__ = version, hcu_version, git_hash, git_branch
