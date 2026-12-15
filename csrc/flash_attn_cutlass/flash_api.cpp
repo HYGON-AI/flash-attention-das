@@ -2854,7 +2854,8 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,
                         const float softcap,
                         const bool deterministic,
                         c10::optional<at::Generator> gen_,
-                        c10::optional<at::Tensor> &rng_state);
+                        c10::optional<at::Tensor> &rng_state,
+                        const c10::optional<at::Tensor> &seqused_k);
 
 extern "C"
 int flash_attn_api_changed() {
@@ -3125,7 +3126,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fwd_attnmask", &mha_fwd_attnmask, "Forward pass, with explicit attention mask");
     m.def("varlen_fwd_attnmask", &mha_varlen_fwd_attnmask, "Forward pass (variable length), with explicit attention mask");
     m.def("bwd_attnmask", &mha_bwd_attnmask, "Backward pass, with explicit attention mask");
-    m.def("varlen_bwd_attnmask", &mha_varlen_bwd_attnmask, "Backward pass (variable length), with explicit attention mask");
+    m.def("varlen_bwd_attnmask", &mha_varlen_bwd_attnmask,
+          "Backward pass (variable length), with explicit attention mask",
+          py::arg("dout"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"),
+          py::arg("softmax_lse"), py::arg("attn_mask"), py::arg("dq"), py::arg("dk"), py::arg("dv"),
+          py::arg("cu_seqlens_q"), py::arg("cu_seqlens_k"), py::arg("alibi_slopes"),
+          py::arg("max_seqlen_q"), py::arg("max_seqlen_k"), py::arg("dropout_p"),
+          py::arg("softmax_scale"), py::arg("zero_tensors"), py::arg("is_causal"),
+          py::arg("window_size_left"), py::arg("window_size_right"), py::arg("softcap"),
+          py::arg("deterministic"), py::arg("gen"), py::arg("rng_state"),
+          py::arg("seqused_k") = py::none());
     m.def("paged_attention", &paged_attention, "Forward pass, with KV-cache");
     m.def("paged_attention_partial", &paged_attention_partial,
           "Paged attention writing per-partition partials (out, max, exp_sum) to out_tmp; caller merges",

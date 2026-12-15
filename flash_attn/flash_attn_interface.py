@@ -692,6 +692,7 @@ def _flash_attn_varlen_attnmask_backward(
     deterministic,
     rng_state=None,
     zero_tensors=False,
+    seqused_k=None,
 ):
     """
     Variable-length backward pass for FlashAttention with explicit attention mask.
@@ -731,6 +732,7 @@ def _flash_attn_varlen_attnmask_backward(
         deterministic,
         None,  # generator
         rng_state,
+        seqused_k,
     )
     return dq, dk, dv, softmax_d
 
@@ -1213,13 +1215,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             cu_seqlens_k=cu_seqlens_k.clamp(max= k.shape[0])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
+        # With empty segments, total tokens == batch size does not imply max_seqlen == 1.
         # The torch.compile custom op path only exposes the reduced varlen_fwd schema
         # from flash_attn2_c_op::varlen_fwd. Keep using it for the supported subset,
         # but fall back to the original pybind path when extra features are requested.
-        if(q.shape[0]==cu_seqlens_q.shape[0]-1):
-            max_seqlen_q=1
-        if(k.shape[0]==cu_seqlens_k.shape[0]-1):
-            max_seqlen_k=1
         if any(x is not None for x in (q_descale, k_descale, v_descale, block_table, s_aux)):
             out, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_forward(
                 q,
@@ -1457,7 +1456,7 @@ class FlashAttnVarlenAttnmaskFunc(torch.autograd.Function):
         )
         ctx.qk_headdim = q.shape[-1]
         ctx.save_for_backward(
-            q, k, v, out_padded, softmax_lse, attn_mask, cu_seqlens_q, cu_seqlens_k, rng_state
+            q, k, v, out_padded, softmax_lse, attn_mask, cu_seqlens_q, cu_seqlens_k, rng_state, seqused_k
         )
         ctx.dropout_p = dropout_p
         ctx.max_seqlen_q = max_seqlen_q
@@ -1473,7 +1472,8 @@ class FlashAttnVarlenAttnmaskFunc(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, dout, *args):
-        q, k, v, out, softmax_lse, attn_mask, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
+        (q, k, v, out, softmax_lse, attn_mask, cu_seqlens_q, cu_seqlens_k,
+         rng_state, seqused_k) = ctx.saved_tensors
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _flash_attn_varlen_attnmask_backward(
             dout,
@@ -1499,6 +1499,7 @@ class FlashAttnVarlenAttnmaskFunc(torch.autograd.Function):
             ctx.deterministic,
             rng_state=rng_state,
             zero_tensors=ctx.zero_tensors,
+            seqused_k=seqused_k,
         )
         dq = dq[..., : ctx.qk_headdim]
         dk = dk[..., : ctx.qk_headdim]
