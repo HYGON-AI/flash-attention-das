@@ -495,9 +495,7 @@ def compute_hg_build_descriptor(
 
     BUILD_FA_FWD = BUILD_FA_BWD = BUILD_FA_KVCACHE = False
     BUILD_C_INTERFACE = False
-    BUILD_ASM = True
-    FA_DEBUG = True
-    FA_DEBUG_SUM_MAX = False
+    FA_DEBUG = False
     FP8_NO_SCALES = True
     HEADDIM_128_ONLY = False
     HEADDIM_192_128_ONLY = False
@@ -531,18 +529,10 @@ def compute_hg_build_descriptor(
             BUILD_C_INTERFACE = True
         elif _tok == "-DBUILD_C_INTERFACE=OFF":
             BUILD_C_INTERFACE = False
-        elif _tok == "-DBUILD_ASM=ON":
-            BUILD_ASM = True
-        elif _tok == "-DBUILD_ASM=OFF":
-            BUILD_ASM = False
         elif _tok == "-DFA_DEBUG=ON":
             FA_DEBUG = True
         elif _tok == "-DFA_DEBUG=OFF":
             FA_DEBUG = False
-        elif _tok == "-DFA_DEBUG_SUM_MAX=ON":
-            FA_DEBUG_SUM_MAX = True
-        elif _tok == "-DFA_DEBUG_SUM_MAX=OFF":
-            FA_DEBUG_SUM_MAX = False
         elif _tok in ("-DFP8_NO_SCALES", "-DFP8_NO_SCALES=ON"):
             FP8_NO_SCALES = True
         elif _tok == "-DFP8_NO_SCALES=OFF":
@@ -612,7 +602,7 @@ def compute_hg_build_descriptor(
         TORCH_LINK_FLAGS = [
             f"-L{_torch_libdir}",
             f"-L{_py_libdir}",
-            "-Wl,--no-as-needed",
+            "-w",
             "-ltorch_hip",
             "-ltorch_cpu",
             "-ltorch_python",
@@ -628,6 +618,7 @@ def compute_hg_build_descriptor(
         "-DUSE_ROCM=1",
         "-DCUDA_HAS_FP16=1",
         "-DNDEBUGING",
+        "-w"
     ]
     if BUILD_C_INTERFACE:
         DEFINES.append("-DBUILD_C_INTERFACE")
@@ -641,8 +632,6 @@ def compute_hg_build_descriptor(
             '-DPYBIND11_BUILD_ABI="_cxxabi1016"',
             "-D_GLIBCXX_USE_CXX11_ABI=1",
         ]
-    if BUILD_ASM:
-        DEFINES.append("-DBUILD_ASM")
     if BUILD_FA_FWD:
         DEFINES.append("-DBUILD_FA_FWD")
     if BUILD_FA_BWD:
@@ -651,8 +640,6 @@ def compute_hg_build_descriptor(
         DEFINES.append("-DBUILD_FA_KVCACHE")
     if FA_DEBUG:
         DEFINES.append("-DFA_DEBUG")
-    if FA_DEBUG_SUM_MAX:
-        DEFINES.append("-DFA_DEBUG_SUM_MAX")
     if FP8_NO_SCALES:
         DEFINES.append("-DFP8_NO_SCALES")
     if HEADDIM_128_ONLY:
