@@ -2749,9 +2749,9 @@ inline __device__ void compute_attn_mha_1rowblock_gfx92a(const Params &params, c
             apply_alibi_gfx938<vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q, g_alibi);
         }
 
-        // Attention 变体 local mask
+        // gfx92a QK fragments have interleaved columns, unlike gfx938.
         if constexpr (Is_local) {
-            apply_mask_local_gfx938</*HasWSLeft=*/Is_local, vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right);
+            apply_mask_local_gfx92a</*HasWSLeft=*/Is_local, vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right);
         }
 
         // 对 QK 输出做 softmax, 以及重放缩 acc_o/scores_sum
@@ -2788,6 +2788,10 @@ inline __device__ void compute_attn_mha_1rowblock_gfx92a(const Params &params, c
     int n_block_loop = max(n_block_max - n_masking_steps, n_block_min);
     #pragma unroll
     for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, ++n_block_loop) {
+        if constexpr (Is_local) {
+            // A narrow window can contain fewer tiles than n_masking_steps.
+            if (n_block_loop >= n_block_max) { break; }
+        }
 
         // 计算当前 loop 下 seqlen_kv 的数据起始位置和边界
         int warp_offset_in_seqkv    = n_block_loop * kBlockN;
@@ -2818,7 +2822,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx92a(const Params &params, c
             if constexpr (Is_causal) {
                 apply_mask_causal_gfx92a<vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q);
             } else if constexpr (Is_local) {
-                apply_mask_local_gfx938</*HasWSLeft=*/Is_local, vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right);
+                apply_mask_local_gfx92a</*HasWSLeft=*/Is_local, vec4_Accum<ElementAccum>, WARP_M, kBlockN>(s_reg, warp_offset_in_seqkv, binfo.actual_seqlen_k, warp_offset_in_seq_q, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right);
             }
         }
 

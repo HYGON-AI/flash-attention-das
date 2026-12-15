@@ -86,7 +86,7 @@ inline __device__ void apply_mask_local_gfx92a(DataType tensor[(WARP_M / 32) * (
         for(int min_tile_m = 0; min_tile_m < 2; ++min_tile_m) {
             const int row_idx = row_idx_base + min_tile_m * 16;
             const int col_idx_limit_left = std::max(0, row_idx + 1 + max_seqlen_k - max_seqlen_q - window_size_left);
-            const int col_idx_limit_right = std::min(max_seqlen_k, row_idx + max_seqlen_k - max_seqlen_q + window_size_right);
+            const int col_idx_limit_right = std::min(max_seqlen_k - 1, row_idx + max_seqlen_k - max_seqlen_q + window_size_right);
             #pragma unroll
             for (int ni = 0; ni < (WARP_N / 32); ++ni)  {
                 #pragma unroll
