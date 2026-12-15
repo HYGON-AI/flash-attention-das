@@ -55,7 +55,7 @@ Requires Python 3.8+, CMake 3.15+, Ninja or Make, and a DTK installation with a 
 
 The [FlashAttention API guide](docs/flash_attention_api.md) (in Chinese) explains the [attention computation](docs/flash_attention_api.md#attention算子介绍), lists the [APIs and their input constraints](docs/flash_attention_api.md#接口列表), and provides examples for [fixed-length attention](docs/flash_attention_api.md#flash_attn_func) and [variable-length GQA](docs/flash_attention_api.md#flash_attn_varlen_func).
 
-For sparse GQA, sparse prefill and decode, and MLA compatibility APIs, see the [Python exports](flash_attn/__init__.py) and [interface implementations](flash_attn/flash_attn_interface.py). A [Triton interface](flash_attn/flash_attn_triton_interface.py) is also available.
+For sparse GQA, sparse prefill and decode, and MLA compatibility APIs, see the [Python exports](flash_attn/__init__.py) and [interface implementations](flash_attn/flash_attn_interface.py). 
 
 HCU PyTorch uses the `torch.cuda` API and the `device="cuda"` device identifier. Before running the examples, make sure your Python environment can load the compiled package.
 
@@ -163,7 +163,7 @@ python -m pip show flash-attn
 
 [FlashAttention API 文档](docs/flash_attention_api.md)介绍了[算子原理与计算流程](docs/flash_attention_api.md#attention算子介绍)、[接口列表与输入约束](docs/flash_attention_api.md#接口列表)，并提供[定长注意力](docs/flash_attention_api.md#flash_attn_func)和[变长 GQA 示例](docs/flash_attention_api.md#flash_attn_varlen_func)的调用示例。
 
-稀疏 GQA、稀疏 prefill/decode 和 MLA 兼容接口可查阅 [Python 导出列表](flash_attn/__init__.py)及[接口实现](flash_attn/flash_attn_interface.py)。仓库也提供 [Triton 接口](flash_attn/flash_attn_triton_interface.py)。
+稀疏 GQA、稀疏 prefill/decode 和 MLA 兼容接口可查阅 [Python 导出列表](flash_attn/__init__.py)及[接口实现](flash_attn/flash_attn_interface.py)。
 
 HCU 版 PyTorch 沿用 `torch.cuda` 接口与 `device="cuda"` 标识。运行示例前，请确保当前 Python 环境可以加载已编译的包。
 

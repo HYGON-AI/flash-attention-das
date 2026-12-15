@@ -35,12 +35,6 @@ extern void (*run_mha_fwd_c)(Flash_fwd_params&, hipStream_t, bool);
 // ====================================================================================================================================
 void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_kernel=false) {
 #if defined(BUILD_FA_FWD)
-    if (params.is_e4m3 && params.seqlen_k > 0 && getArch() == 930) {
-        if (params.d == 192 && params.d_value == 128) {
-            throw std::runtime_error(
-                "FP8 MLA forward is not supported on gfx92a (Q/K=192, V=128)");
-        }
-    }
     const char* fa_debug = std::getenv("FA_DEBUG");
     if (fa_debug != nullptr) {
         if (std::strcmp(fa_debug, "5") == 0) return;

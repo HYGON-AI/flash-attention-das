@@ -149,45 +149,6 @@ if (args.load is None):
             block_table=None,
             layout="bshd",
         )
-else:
-    # demo: VARLEN_LOAD_PATH=/data/liuchang/FA_NV_GOLDEN/inference/fwd/llama-2-7b-bs10000/llama-2-7b-bs10000_id365.pt
-    packet = torch.load(serialization_path)
-    print("load inputs/golden from {}".format(serialization_path))
-    if ("bshd_output" in packet.keys() and "inputs" in packet.keys()):
-        golden = packet["bshd_output"]
-        (query, key, value, out_, cu_seqlens_q, cu_seqlens_k, seqused_k, alibi_slopes, max_seqlen_q, max_seqlen_k, p, softmax_scale, zero_tensors, is_causal, win_left, win_right, softcap, return_softmax, gen)\
-            = packet["inputs"]
-    else:
-        raise NotImplementedError("You need to write load pipeline codes for quick varlen test")
-    print("query: {}\nkey: {}\nvalue: {}".format(query.shape, key.shape, value.shape))
-    print("seqlen_kv       :", cu_seqlens_q)
-    print("batch_size      :", len(cu_seqlens_k) - 1)
-    print("seqlen_qkv_sum  :", cu_seqlens_q.sum().item())
-    print("seqlen_qkv_max  :", max_seqlen_q)
-    if (hasattr(flash_attn_hg_cuda, "varlen_fwd")):
-        outputs = flash_attn_hg_cuda.varlen_fwd(
-            query,
-            key,
-            value,
-            out_,
-            cu_seqlens_q,
-            cu_seqlens_k,
-            seqused_k,
-            alibi_slopes,
-            max_seqlen_q,
-            max_seqlen_k,
-            p,
-            softmax_scale,
-            zero_tensors,
-            is_causal,
-            win_left,
-            win_right,
-            softcap,
-            return_softmax,
-            gen,
-        )
-    else:
-        raise NotImplementedError("Please add '-DBUILD_FA_PERMUTE=ON' while building!")
 
 # 获取 output 和 lse
 if (isinstance(outputs, list) or isinstance(outputs, tuple)):
