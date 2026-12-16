@@ -129,7 +129,6 @@ void run_flash_fwd(Flash_fwd_params &params, hipStream_t stream) {
     const bool has_alibi = (params.alibi_slopes_ptr not_eq nullptr);
 
     BOOL_SWITCH(compact_varlen, CompactVarlen, [&] {
-#ifdef BUILD_ASM
         constexpr bool Has_Alibi = false;
         BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
             BOOL_SWITCH(is_gqa, Is_GQA, [&] {
@@ -152,35 +151,6 @@ void run_flash_fwd(Flash_fwd_params &params, hipStream_t stream) {
                 });
             });
         });
-#else
-        BOOL_SWITCH(has_alibi, Has_Alibi, [&]{
-            BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
-                BOOL_SWITCH(is_gqa, Is_GQA, [&] {
-                    constexpr int IsEvenKConst = true; // not used yet
-                    BOOL_SWITCH(is_swa, Is_local, [&] {
-                        LAYOUT_SWITCH(params.layout, [&]{
-                            auto launch = [&](auto return_softmax_const) {
-                                constexpr bool ReturnSoftmaxConst = decltype(return_softmax_const)::value;
-                                auto kernel = &flash_fwd_kernel<Kernel_traits, Is_dropout, Is_causal, Is_local&&!Is_causal, IsEvenMNConst && IsEvenKConst && !Is_local && Kernel_traits::kHeadDim <= 256, ReturnSoftmaxConst, Has_Alibi, Is_GQA, Layout, CompactVarlen, PhysicalHeadDim, PhysicalHeadDimV>;
-                                if (smem_size >= 64 * 1024) {
-                                    HIP_CHECK(hipFuncSetAttribute(
-                                        (const void*)(kernel), hipFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-                                }
-                                kernel<<<grid, Kernel_traits::kNThreads, smem_size, stream>>>(params);
-                            };
-                            if constexpr (Is_dropout) {
-                                BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
-                                    launch(std::integral_constant<bool, ReturnSoftmaxConst>{});
-                                });
-                            } else {
-                                launch(std::false_type{});
-                            }
-                        });
-                    });
-                });
-            });
-        });
-#endif // end of BUILD_ASM
     });
 }
 

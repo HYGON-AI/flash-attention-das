@@ -47,13 +47,6 @@ elseif (GFX_VERSION MATCHES "(936|938)")
 endif()
 message(STATUS "GFX_MAX_VGPRS: ${GFX_MAX_VGPRS}")
 
-# 如果编译多个目标, 则不编译出汇编
-string(REPLACE ";" "" NO_SEMICOLON "${GFX_VERSION}")
-option(BUILD_ASM "Build kernel asm" ON)
-if(NOT "${GFX_VERSION}" STREQUAL "${NO_SEMICOLON}")
-    set (BUILD_ASM OFF)
-endif()
-MESSAGE(STATUS "BUILD_ASM: ${BUILD_ASM}")
 
 set(HIP_COMPILE_FLAGS ${HIP_COMPILE_FLAGS} ${GFX_TARGET_STRING})
 
@@ -72,7 +65,7 @@ list(APPEND CMAKE_PREFIX_PATH ${CONDA_PREFIX_PATH})
 find_package(Python3 COMPONENTS Interpreter Development)
 
 # 是否只编译 C 接口, 简化编译流程
-# 常用在 migraphx 中, 编译命令: ../build.sh 1 "-DHEADDIM_128_ONLY=ON -DBUILD_C_INTERFACE=ON -DBUILD_ASM=OFF"
+# 常用在 migraphx 中, 编译命令: ../build.sh 1 "-DHEADDIM_128_ONLY=ON -DBUILD_C_INTERFACE=ON"
 option(BUILD_C_INTERFACE "whether compile c interface only" OFF)
 option(BUILD_FA_HDIM16_C_INTERFACE_ONLY
        "build only gfx936/gfx938 hdim16 FWD/BWD for the Torch-free C interface" OFF)
@@ -436,26 +429,13 @@ set(BIND_COMPILE_FLAGS ${BIND_COMPILE_FLAGS} -I${THIRD_PARTY_INC} -I${PYTORCH_IN
 foreach(CU_FILE ${CUDA_SOURCES})
     get_filename_component(CU_FILE_WE ${CU_FILE} NAME_WE)
     set(CU_OBJECT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CU_FILE_WE}.o")
-    if (${BUILD_ASM})
-        set(CU_ASM "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/${CU_FILE_WE}.asm")
-        add_custom_command(
-            OUTPUT ${CU_OBJECT}
-            DEPFILE "${CU_OBJECT}.d"
-            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS} -MMD -MF "${CU_OBJECT}.d" -MT "${CU_OBJECT}"
-            DEPENDS ${CU_FILE}
-            COMMAND ${CMAKE_CXX_COMPILER} -DBUILD_ASM=ON ${ASM_COMPILE_FLAGS} -S ${CU_FILE}  -o ${CU_ASM} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS}
-            DEPENDS ${CU_FILE}
-            COMMENT "Building ${CU_OBJECT} from ${CU_FILE}"
-        )
-    else()
-        add_custom_command(
-            OUTPUT ${CU_OBJECT}
-            DEPFILE "${CU_OBJECT}.d"
-            COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS} -MMD -MF "${CU_OBJECT}.d" -MT "${CU_OBJECT}"
-            DEPENDS ${CU_FILE}
-            COMMENT "Building ${CU_OBJECT} from ${CU_FILE}"
-        )
-    endif()
+    add_custom_command(
+        OUTPUT ${CU_OBJECT}
+        DEPFILE "${CU_OBJECT}.d"
+        COMMAND ${CC_WARPPER} -c ${CU_FILE} -o ${CU_OBJECT} ${HIP_COMPILE_FLAGS} ${LLVM_COMPILE_FLAGS} -MMD -MF "${CU_OBJECT}.d" -MT "${CU_OBJECT}"
+        DEPENDS ${CU_FILE}
+        COMMENT "Building ${CU_OBJECT} from ${CU_FILE}"
+    )
     set(CUDA_OBJECTS ${CUDA_OBJECTS} ${CU_OBJECT})
 endforeach()
 

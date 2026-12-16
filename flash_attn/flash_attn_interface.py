@@ -167,13 +167,14 @@ def _flash_attn_varlen_forward(
     block_table:Optional[torch.Tensor]=None,
     leftpad_k:Optional[torch.Tensor]=None,
     s_aux:Optional[torch.Tensor]=None,
+    out:Optional[torch.Tensor]=None,
 )-> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.varlen_fwd(
         q,
         k,
         v,
-        None,
+        out,
         cu_seqlens_q,
         cu_seqlens_k,
         None,
@@ -1207,7 +1208,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         v_descale,
         block_table,
         s_aux,
-        is_grad_enabled
+        is_grad_enabled,
+        out
     ):
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
         if is_grad:
@@ -1215,10 +1217,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             cu_seqlens_k=cu_seqlens_k.clamp(max= k.shape[0])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        # With empty segments, total tokens == batch size does not imply max_seqlen == 1.
-        # The torch.compile custom op path only exposes the reduced varlen_fwd schema
-        # from flash_attn2_c_op::varlen_fwd. Keep using it for the supported subset,
-        # but fall back to the original pybind path when extra features are requested.
+        if(q.shape[0]==cu_seqlens_q.shape[0]-1) and torch.all(torch.diff(cu_seqlens_q) == 1).item():
+            max_seqlen_q=1
+        if(k.shape[0]==cu_seqlens_k.shape[0]-1) and torch.all(torch.diff(cu_seqlens_k) == 1).item():
+            max_seqlen_k=1
         if any(x is not None for x in (q_descale, k_descale, v_descale, block_table, s_aux)):
             out, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_forward(
                 q,
@@ -1241,13 +1243,14 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 v_descale=v_descale,
                 block_table=block_table,
                 s_aux=s_aux,
+                out=out
             )
         else:
             out, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_varlen_forward(
                 q,
                 k,
                 v,
-                None,
+                out,
                 cu_seqlens_q,
                 cu_seqlens_k,
                 None,
@@ -1312,7 +1315,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         dq = dq[..., : ctx.qk_headdim]  # We could have padded the head dimension
         dk = dk[..., : ctx.qk_headdim]
         dv = dv[..., : dout.shape[-1]]
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 ####################################################################################################
@@ -2230,7 +2233,8 @@ def flash_attn_varlen_func(
             q_descale, k_descale, v_descale,
             block_table,
             s_aux,
-            torch.is_grad_enabled()
+            torch.is_grad_enabled(),
+            out
         )
     if layout=='custom':
         pa_layout = 0 
