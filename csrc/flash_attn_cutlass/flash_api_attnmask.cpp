@@ -456,6 +456,16 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Variable-length version
 
+static void check_seqused_k(const c10::optional<at::Tensor> &seqused_k, int batch_size,
+                            const at::Device &device) {
+    if (!seqused_k.has_value()) return;
+    const auto &used = *seqused_k;
+    TORCH_CHECK(used.dtype() == torch::kInt32, "seqused_k must have dtype int32");
+    TORCH_CHECK(used.device() == device, "seqused_k must be on the same device as q");
+    CHECK_CONTIGUOUS(used);
+    CHECK_SHAPE(used, batch_size);
+}
+
 extern "C"
 std::vector<at::Tensor>
 mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x head_size
@@ -539,13 +549,7 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
-    if (seqused_k.has_value()) {
-        auto seqused_k_ = seqused_k.value();
-        TORCH_CHECK(seqused_k_.dtype() == torch::kInt32, "seqused_k must have dtype int32");
-        TORCH_CHECK(seqused_k_.is_cuda(), "seqused_k must be on CUDA device");
-        TORCH_CHECK(seqused_k_.is_contiguous(), "seqused_k must be contiguous");
-        CHECK_SHAPE(seqused_k_, batch_size);
-    }
+    check_seqused_k(seqused_k, batch_size, q.device());
 
     at::Tensor q_padded, k_padded, v_padded;
     if (head_size_og % 8 != 0) {
@@ -1058,7 +1062,8 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
                         const float softcap,
                         const bool deterministic,
                         c10::optional<at::Generator> gen_,
-                        c10::optional<at::Tensor> &rng_state) {
+                        c10::optional<at::Tensor> &rng_state,
+                        const c10::optional<at::Tensor> &seqused_k) {
 
     if (is_causal) { window_size_right = 0; }
     auto dprops = at::cuda::getCurrentDeviceProperties();
@@ -1146,6 +1151,7 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
     CHECK_SHAPE(dout, total_q, num_heads, head_size_og);
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+    check_seqused_k(seqused_k, batch_size, q.device());
 
     at::Tensor dq, dk, dv;
     if (dq_.has_value()) {
@@ -1203,9 +1209,12 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
 
     if (zero_tensors) {
         dq.zero_();
+        softmax_d.zero_();
+    }
+    // The backward kernels skip K/V rows beyond each sample's used length.
+    if (zero_tensors || seqused_k.has_value()) {
         dk_expanded.zero_();
         dv_expanded.zero_();
-        softmax_d.zero_();
     }
 
     Flash_bwd_params_attnmask params;
@@ -1235,6 +1244,7 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
                               /*is_bhsd=*/false,
                               head_size_value,
                               head_size_value_rounded);
+    params.seqused_k = seqused_k.has_value() ? seqused_k->data_ptr<int>() : nullptr;
     params.dq_accum_split_stride = 0;
     params.total_q = total_q;
 
