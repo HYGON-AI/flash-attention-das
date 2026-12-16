@@ -50,6 +50,7 @@ struct DmaBufferGfx936 {
     uint32x4_t global_addr_;
     int offset_s_;
     int offset_v0_;
+    int interior_offset_;
     int stage_stride_bytes_;
     static constexpr int kStages = 4;
     int dst_addrs_[kStages];
@@ -76,6 +77,9 @@ struct DmaBufferGfx936 {
         if constexpr (IsKey) {
             const int row = (tidx % 16) * 4 + warp_id;
             offset_v0_ = (row * row_stride + lane / 16 * elements_per_thread) * element_size;
+            // Interior K tiles exchange row bits 0 and 5 to match the paired PV conversion.
+            const int src_row = row ^ (((row ^ (row >> 5)) & 1) * 33);
+            interior_offset_ = (src_row * row_stride + lane / 16 * elements_per_thread) * element_size;
             stage_stride_bytes_ = 32 * element_size;
         } else {
             int row = lane / 4;
@@ -101,7 +105,7 @@ struct DmaBufferGfx936 {
         int lane = tidx % warp_size;
 
         int soff = offset_s_ + k_idx * stage_stride_bytes_;
-        int offset_v = offset_v0_;
+        int offset_v = IsKey && Is_even_MN ? interior_offset_ : offset_v0_;
         if constexpr (!Is_even_MN) {
             const int row = IsKey ? (tidx % 16) * 4 + tidx / warp_size : lane / 4 + k_idx * 16;
             if (row >= max_MN) offset_v = -1;
@@ -141,30 +145,53 @@ __device__ __forceinline__ void fixed_shift_exp_pack_row(
         probs(Row, col) = hytlass::bfloat16_t::bitcast(uint16_t(words));
         probs(Row, col + 1) = hytlass::bfloat16_t::bitcast(uint16_t(words >> 16));
     };
-    Pair left, even;
-    uint64_t prev_lo, prev_hi;
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if constexpr (Row == 1) {
-            if (i == 2) __builtin_amdgcn_s_setprio(1);
+    Pair left;
+    if constexpr (Row == 0) {
+        Pair even_lo, even_hi;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const Pair a = scaled(i), b = scaled(i + 8);
+            const Pair lo = {__builtin_amdgcn_exp2f(a.x), __builtin_amdgcn_exp2f(a.y)};
+            const Pair hi = {__builtin_amdgcn_exp2f(b.x), __builtin_amdgcn_exp2f(b.y)};
+            const uint64_t x = round_pair(lo.x, lo.y), y = round_pair(hi.x, hi.y);
+            const int col = (i & 2) + 8 * (i & 1);
+            pack(uint32_t(x), uint32_t(y), col);
+            pack(uint32_t(x >> 32), uint32_t(y >> 32), col + 4);
+            if ((i & 1) == 0) {
+                even_lo = lo;
+                even_hi = hi;
+            } else {
+                const Pair sum = __builtin_hcu_pk_add_f32(__builtin_hcu_pk_add_f32(lo, even_lo),
+                                                          __builtin_hcu_pk_add_f32(hi, even_hi));
+                if (i == 1) left = sum;
+                else fold(Row, __builtin_hcu_pk_add_f32(left, sum));
+            }
         }
-        const Pair a = scaled(i), b = scaled(i + 8);
-        const Pair lo = {__builtin_amdgcn_exp2f(a.x), __builtin_amdgcn_exp2f(a.y)};
-        const Pair hi = {__builtin_amdgcn_exp2f(b.x), __builtin_amdgcn_exp2f(b.y)};
-        const uint64_t x = round_pair(lo.x, lo.y), y = round_pair(hi.x, hi.y);
-        const Pair partial = __builtin_hcu_pk_add_f32(hi, lo);
-        // Each PV pair uses adjacent columns of the unmodified K layout.
-        if ((i & 1) == 0) {
-            prev_lo = x;
-            prev_hi = y;
-            even = partial;
-        } else {
-            pack(uint32_t(prev_lo), uint32_t(x), i - 1);
-            pack(uint32_t(prev_lo >> 32), uint32_t(x >> 32), i + 3);
-            pack(uint32_t(prev_hi), uint32_t(y), i + 7);
-            pack(uint32_t(prev_hi >> 32), uint32_t(y >> 32), i + 11);
-            const Pair sum = __builtin_hcu_pk_add_f32(even, partial);
-            if (i == 1) left = sum;
+    } else {
+        // Issue independent exponentials from the second row between the paired FP32 multiplies.
+        #pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            if (i == 2) __builtin_amdgcn_s_setprio(1);
+            const Pair a = scaled(i), b = scaled(i + 8);
+            const float x0 = __builtin_amdgcn_exp2f(a.x), x4 = __builtin_amdgcn_exp2f(a.y);
+            const Pair c = scaled(i + 1);
+            const float x8 = __builtin_amdgcn_exp2f(b.x);
+            const Pair d = scaled(i + 9);
+            const float x12 = __builtin_amdgcn_exp2f(b.y);
+            const uint64_t xlo = round_pair(x4, x0);
+            const float y0 = __builtin_amdgcn_exp2f(c.x);
+            const uint64_t xhi = round_pair(x12, x8);
+            const float y4 = __builtin_amdgcn_exp2f(c.y);
+            pack(uint32_t(xlo), uint32_t(xhi), i + 4);
+            const float y8 = __builtin_amdgcn_exp2f(d.x);
+            pack(uint32_t(xlo >> 32), uint32_t(xhi >> 32), i);
+            const float y12 = __builtin_amdgcn_exp2f(d.y);
+            const uint64_t ylo = round_pair(y4, y0), yhi = round_pair(y12, y8);
+            pack(uint32_t(ylo), uint32_t(yhi), i + 12);
+            pack(uint32_t(ylo >> 32), uint32_t(yhi >> 32), i + 8);
+            const Pair sum = __builtin_hcu_pk_add_f32(__builtin_hcu_pk_add_f32(Pair{y4, y0}, Pair{x4, x0}),
+                                                      __builtin_hcu_pk_add_f32(Pair{y12, y8}, Pair{x12, x8}));
+            if (i == 0) left = sum;
             else fold(Row, __builtin_hcu_pk_add_f32(left, sum));
         }
     }
@@ -494,6 +521,8 @@ inline __device__ void compute_packed_d128(const Params &params) {
     };
     if (n_block >= n_block_min) start_qk();
     using RowPair = __attribute__((ext_vector_type(2))) float;
+    float delayed = 0.0f;
+    RowPair sums = {softmax.row_sum(0), softmax.row_sum(1)};
     for (; n_block > n_block_min; --n_block) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
         hute::copy(next_scores, acc_s_ori);
@@ -542,7 +571,10 @@ inline __device__ void compute_packed_d128(const Params &params) {
 
         Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
         auto save = [&](int row, RowPair tile) {
-            softmax.row_sum(row) += tile.x + tile.y;
+            // Complete the previous row's deferred add while accumulating the other row.
+            RowPair terms = row == 0 ? RowPair{tile.y, delayed} : RowPair{delayed, tile.x};
+            sums = __builtin_hcu_pk_add_f32(terms, sums);
+            delayed = row == 0 ? tile.x : tile.y;
         };
         Tensor staged_p = make_tensor<Element>(layout(acc_s));
         auto after_max_fn = [&]() {
@@ -627,6 +659,9 @@ inline __device__ void compute_packed_d128(const Params &params) {
         gemm_pv_slice_gfx936<3>(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 1), acc_o);
     }
 
+    softmax.row_sum(0) = sums.x;
+    softmax.row_sum(1) = sums.y + delayed;
+
     if (n_block >= n_block_min) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
         hute::copy(next_scores, acc_s_ori);
@@ -690,6 +725,16 @@ inline __device__ void compute_packed_d128(const Params &params) {
         __builtin_amdgcn_s_setprio(0);
         s_waitcnt_lgkm0<2>();
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+        // The final K block uses the same permutation as the interior. Restore columns for the epilogue.
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            #pragma unroll
+            for (int j = 1; j < 8; j += 2) {
+                const float t = scores(i, j);
+                scores(i, j) = scores(i, j + 7);
+                scores(i, j + 7) = t;
+            }
+        }
         flash::generic_sm_exp_sum_balanced(scores, softmax.row_max, softmax.row_sum, params.scale_softmax_log2);
         __ds_read_m32x16_row_col_slot<1, 1, 1>(tOsVt, tOrVt_copy_view);
         __ds_read_m32x16_row_col_slot<0, 1, 1>(tOsVt, tOrVt_copy_view);
