@@ -428,10 +428,19 @@ inline __device__ void compute_packed_d128(const Params &params) {
         --n_block;
     }
 
+    Tensor next_scores = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
+    // Keep the zero operand for the first QK MMAC live across K/V tiles.
+    float zero_acc = 0.0f;
+    asm("" : "+s"(zero_acc));
+    auto start_qk = [&]() {
+        #pragma unroll
+        for (int i = 0; i < size(next_scores); ++i) next_scores(i) = zero_acc;
+        gemm_qk_a0_gfx936(tGrQ(_, _, 0), tSrK(_, _, 0), next_scores);
+    };
+    if (n_block >= n_block_min) start_qk();
     for (; n_block > n_block_min; --n_block) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(acc_s_ori);
-        gemm_qk_a0_gfx936(tGrQ(_, _, 0), tSrK(_, _, 0), acc_s_ori);
+        hute::copy(next_scores, acc_s_ori);
 
         // QK_0
         s_waitcnt_lgkm0<2>();
@@ -544,14 +553,14 @@ inline __device__ void compute_packed_d128(const Params &params) {
         gemm_pv_slice_gfx936<1>(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 1), acc_o);
         hute::copy(smem_tiled_copy_K, tSsK(_, 3, 0), tSrK_copy_view(_, 3, 0));
         buffer_k.template load</*Is_even_MN=*/true>(3);
+        start_qk();
         gemm_pv_slice_gfx936<2>(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 1), acc_o);
         gemm_pv_slice_gfx936<3>(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 1), acc_o);
     }
 
     if (n_block >= n_block_min) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(acc_s_ori);
-        gemm_qk_a0_gfx936(tGrQ(_, _, 0), tSrK(_, _, 0), acc_s_ori);
+        hute::copy(next_scores, acc_s_ori);
 
         // QK_0
         s_waitcnt_lgkm0<2>();
