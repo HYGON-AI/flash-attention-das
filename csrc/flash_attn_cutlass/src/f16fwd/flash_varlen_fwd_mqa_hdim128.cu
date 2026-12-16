@@ -115,6 +115,61 @@ struct DmaBufferGfx936 {
     }
 };
 
+template<int Row, typename Scores, typename Probs, typename Fold>
+__device__ __forceinline__ void fixed_shift_exp_pack_row(
+    const Scores& scores, Probs& probs, float scale, Fold fold) {
+    static_assert(Row == 0 || Row == 1);
+    static_assert(decltype(size<0>(scores))::value == 2 && decltype(size<1>(scores))::value == 16);
+    using Pair = float __attribute__((ext_vector_type(2)));
+    const Pair scales = {scale, scale};
+    auto scaled = [&](int col) {
+        return __builtin_hcu_pk_mul_f32(Pair{scores(Row, col), scores(Row, col + 4)}, scales);
+    };
+    auto round_pair = [](float a, float b) {
+        const uint64_t bits = uint64_t(__float_as_uint(a)) | (uint64_t(__float_as_uint(b)) << 32);
+        uint64_t rounded;
+        // Bias both nonnegative FP32 probabilities for the BF16 PV input in one instruction.
+        static_assert(uint64_t(641u << 15) * 6700417u == 0x0000800000008000ull);
+        asm volatile("v_mad_u64_u32 %0, vcc, %1, %2, %3"
+            : "=v"(rounded) : "v"(641u << 15), "s"(6700417u), "v"(bits) : "vcc");
+        return rounded;
+    };
+    auto pack = [&](uint32_t lo, uint32_t hi, int col) {
+        uint32_t words;
+        asm volatile("v_perm_b32 %0, %1, %2, %3"
+            : "=v"(words) : "v"(hi), "v"(lo), "s"(0x07060302u));
+        probs(Row, col) = hytlass::bfloat16_t::bitcast(uint16_t(words));
+        probs(Row, col + 1) = hytlass::bfloat16_t::bitcast(uint16_t(words >> 16));
+    };
+    Pair left, even;
+    uint64_t prev_lo, prev_hi;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if constexpr (Row == 1) {
+            if (i == 2) __builtin_amdgcn_s_setprio(1);
+        }
+        const Pair a = scaled(i), b = scaled(i + 8);
+        const Pair lo = {__builtin_amdgcn_exp2f(a.x), __builtin_amdgcn_exp2f(a.y)};
+        const Pair hi = {__builtin_amdgcn_exp2f(b.x), __builtin_amdgcn_exp2f(b.y)};
+        const uint64_t x = round_pair(lo.x, lo.y), y = round_pair(hi.x, hi.y);
+        const Pair partial = __builtin_hcu_pk_add_f32(hi, lo);
+        // Each PV pair uses adjacent columns of the unmodified K layout.
+        if ((i & 1) == 0) {
+            prev_lo = x;
+            prev_hi = y;
+            even = partial;
+        } else {
+            pack(uint32_t(prev_lo), uint32_t(x), i - 1);
+            pack(uint32_t(prev_lo >> 32), uint32_t(x >> 32), i + 3);
+            pack(uint32_t(prev_hi), uint32_t(y), i + 7);
+            pack(uint32_t(prev_hi >> 32), uint32_t(y >> 32), i + 11);
+            const Pair sum = __builtin_hcu_pk_add_f32(even, partial);
+            if (i == 1) left = sum;
+            else fold(Row, __builtin_hcu_pk_add_f32(left, sum));
+        }
+    }
+}
+
 template<int First = 0, int Last = 4, int BeginRow = 0, int EndRow = -1, typename TensorA, typename TensorB, typename TensorC>
 __forceinline__ __device__ void gemm_qk_a0_gfx936(TensorA const& A, TensorB const& B, TensorC &C) {
     using Element = typename TensorA::value_type;
@@ -438,6 +493,7 @@ inline __device__ void compute_packed_d128(const Params &params) {
         gemm_qk_a0_gfx936(tGrQ(_, _, 0), tSrK(_, _, 0), next_scores);
     };
     if (n_block >= n_block_min) start_qk();
+    using RowPair = __attribute__((ext_vector_type(2))) float;
     for (; n_block > n_block_min; --n_block) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
         hute::copy(next_scores, acc_s_ori);
@@ -485,6 +541,10 @@ inline __device__ void compute_packed_d128(const Params &params) {
         s_barrier_gfx936();
 
         Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
+        auto save = [&](int row, RowPair tile) {
+            softmax.row_sum(row) += tile.x + tile.y;
+        };
+        Tensor staged_p = make_tensor<Element>(layout(acc_s));
         auto after_max_fn = [&]() {
             buffer_v.template load</*Is_even_MN=*/true>(3);
         };
@@ -498,22 +558,31 @@ inline __device__ void compute_packed_d128(const Params &params) {
             __ds_read_m32x16_row_col_slot<3, 1, 1>(tOsVt, tOrVt_copy_view);
             __ds_read_m32x16_row_col_slot<2, 1, 1>(tOsVt, tOrVt_copy_view);
         };
+        // Finish one independent Q row before the other to overlap FP32 exponentials with QK.
+        auto finish_qk_row = [&](auto r) {
+            constexpr int row = decltype(r)::value;
+            gemm_qk_a0_gfx936<0, 4, row, row + 1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+            gemm_qk_a1_slice_gfx936<0, row, row + 1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+            gemm_qk_a1_slice_gfx936<1, row, row + 1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+            gemm_qk_a1_slice_gfx936<2, row, row + 1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+            gemm_qk_a1_slice_gfx936<3, row, row + 1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+        };
         after_max_fn();
-        gemm_qk_a0_gfx936(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
-        gemm_qk_a1_slice_gfx936<0>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
-        __ds_read_m32x16_row_col_slot<1, 0, 0>(tOsVt, tOrVt_copy_view);
-        gemm_qk_a1_slice_gfx936<1>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
-        __ds_read_m32x16_row_col_slot<2, 0, 0>(tOsVt, tOrVt_copy_view);
-        gemm_qk_a1_slice_gfx936<2>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
-        __ds_read_m32x16_row_col_slot<3, 0, 0>(tOsVt, tOrVt_copy_view);
-        gemm_qk_a1_slice_gfx936<3>(tGrQ(_, _, 3), tSrK(_, _, 1), acc_s_ori);
+        finish_qk_row(Int<0>{});
         __ds_read_m32x16_row_col_slot<0, 0, 0>(tOsVt, tOrVt_copy_view);
-        __builtin_amdgcn_s_setprio(0);
+        __ds_read_m32x16_row_col_slot<1, 0, 0>(tOsVt, tOrVt_copy_view);
+        __ds_read_m32x16_row_col_slot<2, 0, 0>(tOsVt, tOrVt_copy_view);
+        __ds_read_m32x16_row_col_slot<3, 0, 0>(tOsVt, tOrVt_copy_view);
+        const auto rc = flash::convert_layout_acc_rowcol(acc_s.layout());
+        Tensor scores = make_tensor(acc_s.data(), rc);
+        Tensor probs = make_tensor(staged_p.data(), rc);
+        flash::fixed_shift_exp_pack_row<0>(scores, probs, params.scale_softmax_log2, save);
+        __builtin_amdgcn_sched_barrier(0);
         mid_exp2_fn();
-        Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
-        flash::generic_sm_exp_sum_balanced(scores, softmax.row_max, softmax.row_sum, params.scale_softmax_log2);
-        Tensor rP = flash::convert_type<Element>(acc_s);
-        __builtin_amdgcn_s_setprio(1);
+        finish_qk_row(Int<1>{});
+        __builtin_amdgcn_s_setprio(0);
+        flash::fixed_shift_exp_pack_row<1>(scores, probs, params.scale_softmax_log2, save);
+        Tensor rP = staged_p;
         // PV_0
         gemm_pv_slice_gfx936<0>(tiled_mma_for_gemm1, rP(_, _, 0), tOrVt(_, _, 0), acc_o);
         gemm_pv_slice_gfx936<1>(tiled_mma_for_gemm1, rP(_, _, 0), tOrVt(_, _, 0), acc_o);
