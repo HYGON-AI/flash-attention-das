@@ -1195,6 +1195,7 @@ if not SKIP_CUDA_BUILD:
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim96_bf16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim128_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim128_bf16_sm80.cu",
+                "csrc/flash_attn_cutlass/src/f16fwd/flash_varlen_fwd_mqa_hdim128.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_attnmask_hdim32_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_attnmask_hdim32_bf16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_attnmask_hdim32_fp16_causal_sm80.cu",

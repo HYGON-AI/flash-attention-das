@@ -281,6 +281,10 @@ void run_flash_fwd_16x64_prefetch(Flash_fwd_params &params, cudaStream_t stream)
     });
 }
 
+// Keep packed MQA in a separate device image from the original window kernels.
+template<typename Traits>
+bool try_packed_d128(const Flash_fwd_params& params, cudaStream_t stream);
+
 template<typename Traits, bool Is_dropout, bool Is_causal, bool CheckExtendedScoreRange>
 void launch_flash_fwd_fixed_shift(Flash_fwd_params &params, cudaStream_t stream) {
     using Layout = flash::FixedShiftWorkspaceLayout;
@@ -311,6 +315,9 @@ void launch_flash_fwd_fixed_shift(Flash_fwd_params &params, cudaStream_t stream)
 
     Flash_fwd_params guarded = params;
     guarded.oaccum_ptr = ptr;
+    if constexpr (kSeparateScoreCheck && Traits::kHeadDim == 128 && !Is_causal) {
+        if (try_packed_d128<Traits>(guarded, stream)) return;
+    }
     using GuardBase = std::conditional_t<kInlineClassification, Flash_fwd_d256_steady_traits<Traits>, Traits>;
     using GuardTraits = Flash_fwd_fixed_shift_guard_traits<GuardBase, kInlineClassification>;
     run_flash_fwd_16x64_prefetch<GuardTraits, Is_dropout, Is_causal>(guarded, stream);
