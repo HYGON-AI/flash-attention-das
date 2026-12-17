@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <c10/cuda/CUDAException.h>
@@ -443,9 +444,53 @@ void run_mha_fwd_padding_mask_hdim64(Flash_fwd_params &params, cudaStream_t stre
     });
 }
 
+// The vision tower uses contiguous [tokens, 16, 72] BF16 matrices.
+// Keep the original 96-wide tail predicates and specialize their bounds.
+inline bool use_gfx936_vision_d72(const Flash_fwd_params &p) {
+    if (p.d != 72 || p.d_value != 72 || p.h != 16 || p.h_k != 16 ||
+        p.h_h_k_ratio != 1 || !p.cu_seqlens_q || !p.cu_seqlens_k ||
+        !p.is_seqlens_k_cumulative || p.seqlen_q < 128 || p.seqlen_q != p.seqlen_k ||
+        p.q_row_stride != 1152 || p.k_row_stride != 1152 ||
+        p.v_row_stride != 1152 || p.o_row_stride != 1152 ||
+        p.q_head_stride != 72 || p.k_head_stride != 72 ||
+        p.v_head_stride != 72 || p.o_head_stride != 72 ||
+        p.is_causal || p.window_size_left >= 0 || p.window_size_right >= 0 ||
+        p.p_dropout != 1.f || p.p_ptr || p.softcap != 0.f || p.alibi_slopes_ptr ||
+        p.leftpad_k || p.seqused_k || p.block_table || p.s_aux_ptr ||
+        p.padding_mask || p.blockmask || p.qq_bias_ptr || p.mm_prefix_range_ptr) {
+        return false;
+    }
+    const char *flag = std::getenv("FLASH_ATTN_GFX936_VISION_D72");
+    return flag && flag[0] == '1' && flag[1] == '\0' && get_device_name() == "gfx936";
+}
+
+template<typename Traits>
+__global__ __launch_bounds__(Traits::kNThreads)
+void flash_fwd_vision_d72(Flash_fwd_params p) {
+#if defined(__gfx936__)
+    p.h = p.h_k = 16;
+    p.h_h_k_ratio = 1;
+    p.d = p.d_value = 72;
+    p.q_row_stride = p.k_row_stride = p.v_row_stride = p.o_row_stride = 1152;
+    p.q_head_stride = p.k_head_stride = p.v_head_stride = p.o_head_stride = 72;
+    flash::compute_attn_16x64_prefetch<Traits, false, false, false, false,
+                                       false, false, false, false>(p);
+#endif
+}
+
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 96;
+    if constexpr (!Is_causal && std::is_same_v<T, hytlass::bfloat16_t>) {
+        if (use_gfx936_vision_d72(params)) {
+            using Traits = Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>;
+            const dim3 grid((params.seqlen_q + Traits::kBlockM - 1) / Traits::kBlockM,
+                            params.h, params.b);
+            flash_fwd_vision_d72<Traits><<<grid, Traits::kNThreads, Traits::kSmemSize, stream>>>(params);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
+    }
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
             int mblocks = (params.seqlen_q + 64 - 1) / 64;

@@ -886,3 +886,19 @@ def _generate_block_kvcache(seqlen_k, paged_kv_block_size, batch_size, nheads_k,
 ```bash
 python -m pytest -q tests/paged_attention/test_gfx936_split_decode.py
 ```
+
+## gfx936 视觉变长注意力 D72
+
+服务启动前可设置 `FLASH_ATTN_GFX936_VISION_D72=1`。该开关默认关闭，
+与分页解码分区独立。适用于 gfx936 上非因果 BF16 变长前向，Q、K、V 与输出
+均为连续的 `[tokens, 16, 72]`，Q 与 K 的最大序列长度相等且至少为 128。
+使用累积序列偏移。带分页、局部窗口、dropout、ALiBi 或 softcap 的请求
+仍沿用原有分派。
+
+实现保留 96 维模板和尾部掩码，固定头数、有效列数和行步长，使用 128×64 分块。
+无需手动补齐输入。修改开关后重新捕图。可用以下测试比较默认路径和特化路径，
+覆盖变长、尾块、非连续输入和修改 Q 后的图回放。
+
+```bash
+python -m pytest -q tests/test_gfx936_vision_d72.py
+```
