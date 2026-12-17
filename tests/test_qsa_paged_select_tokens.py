@@ -116,6 +116,81 @@ def test_page800_multi_request_score_dispatch(select):
     check_indices(result, args, 2048, 4, rows_to_check=[0, 15, 16, 249, 250, 251, 252, 255, 256, 512])
 
 
+@pytest.mark.parametrize("page,rows", [(536, 127), (536, 128), (536, 193), (530, 193), (544, 193)])
+def test_prefill_runtime_page_boundaries(select, page, rows):
+    # A 16-column score tile can cross two unrelated physical pages.
+    # 536 splits it 8+8, 530 splits it 2+14, and 544 is aligned.
+    pages = [8, 2, 4, 12, 0, 7, 10, 11, 6, 1, 14, 3, 13, 5, 15, 9]
+    length = len(pages) * page * 4 - 1
+    # The boundary at row 73 cuts across a 64-row group and a 16-row subgroup.
+    requests = [int(i >= 73) for i in range(rows)]
+    positions = [length - 1 - i % 4 for i in range(rows)]
+    positions[:4] = [4 * page + delta for delta in (-1, 0, 3, 4)]
+    args = inputs(page, [pages, pages[::-1]], requests, positions, [length, length])
+    result = select(*args)
+    check_indices(result, args, 2048, 4)
+    ordered = select(*args, deterministic=True)
+    torch.testing.assert_close(ordered, result.sort(dim=1, descending=True).values)
+
+
+@pytest.mark.parametrize("page", [16, 800, 3200])
+@pytest.mark.parametrize("batch", [1, 3, 16, 33])
+def test_prefill_aligned_pages(select, page, batch):
+    # Three requests cut packets at rows 43 and 86. Larger batches exercise
+    # both column schedules on 33 four-row groups, with a partial stripe.
+    rows = 129
+    width = (8192 + page - 1) // page
+    length = width * page * 4
+    tables = [[(i + b) % width for i in range(width)] for b in range(batch)]
+    req = [i * batch // rows for i in range(rows)]
+    positions = [length - 1 - i % 4 for i in range(rows)]
+    args = inputs(page, tables, req, positions, [length] * batch)
+    check_indices(select(*args), args, 2048, 4)
+    if batch > 1:
+        args[3].copy_(torch.arange(rows, device=args[3].device) % batch)
+        check_indices(select(*args), args, 2048, 4)
+
+
+def test_prefill_runtime_page_scores(select):
+    from flash_attn.flash_attn_interface import _mqa_paged_score_func
+
+    page, rows = 536, 129
+    pages = [8, 2, 4, 12, 0, 7, 10, 11, 6, 1, 14, 3, 13, 5, 15, 9]
+    length = len(pages) * page * 4
+    positions = [length - 1] * rows
+    positions[:4] = [4 * page + delta for delta in (-1, 0, 3, 4)]
+    args = inputs(page, [pages], [0] * rows, positions, [length])
+    args[2][0, 3] = -1
+    scores, visible = _mqa_paged_score_func(*args, 4, num_columns=8193, score_scale=1.0)
+    expected_counts = (args[4] + 1) // 4
+    torch.testing.assert_close(visible, expected_counts.int())
+    # Check both sides of the first crossing, a hole and a partial final tile.
+    cols = torch.tensor([527, 528, 535, 536, 537, 543, 3 * page, 8192])
+    physical = args[2].cpu()[0, cols // page].long()
+    keys = args[1].cpu()[physical.clamp_min(0), cols % page, 0].float()
+    expected = (args[0].cpu().float() @ keys.T).relu().sum(1)
+    expected.masked_fill_((physical < 0) | (cols >= expected_counts.cpu()[:, None]), -torch.inf)
+    torch.testing.assert_close(scores.cpu()[:, cols], expected, rtol=0, atol=0)
+
+
+def test_prefill_runtime_page_replay(select):
+    # One captured graph must handle both shared K and mixed requests.
+    rows, page = 193, 536
+    pages = list(range(16))
+    length = len(pages) * page * 4
+    args = inputs(page, [pages, pages[::-1]], [0] * rows, [length - 1] * rows, [length] * 2)
+    out = torch.empty((rows, 2051), dtype=torch.int32, device=args[0].device)
+    select(*args, out=out)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        select(*args, out=out)
+    for group in (1, 64, 73, rows):
+        args[3].copy_(torch.arange(rows, device=out.device) // group % 2)
+        out.fill_(-1)
+        graph.replay()
+        check_indices(out, args, 2048, 4, rows_to_check=[0, 1, 63, 64, 72, 73, 127, 128, 192])
+
+
 def test_equal_scores_choose_legal_visible_groups(select):
     # 3000+ identical visible logits overflow the radix final-sort scratch.
     args = inputs(800, [[1, 0, 3, 2, 4]], [0, 0, 0], [2093, 12078, 15602], [16000])

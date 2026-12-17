@@ -163,9 +163,11 @@ at::Tensor select_tokens(
         const bool long_single = select_and_expand && rows == 1 && q.size(1) == 4 &&
             q.size(2) == 128 && !score_scale.has_value() &&
             columns >= qsa_paged_topk::kLongSingleRowMinBlocks;
-        const bool score_live_only = (long_prefill && k_cache.size(1) == 800) ||
+        // For a single long row, skipping the invisible tail only pays off on gfx936.
+        const bool score_live_only =
+            (long_prefill && qsa_paged_detail::runtime_score_page(k_cache.size(1))) ||
             (radix && compress_ratio == 4 && rows >= 8 && rows < 128) ||
-            (long_single && k_cache.size(1) == 800 && columns >= 32767);
+            (gfx936 && long_single && columns >= 32767);
         if (!select_and_expand) blocks = at::empty({rows, block_topk}, result.options());
         for (int64_t start = 0; start < rows; ) {
             const int64_t count = std::min(chunk, rows - start);

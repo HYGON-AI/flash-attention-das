@@ -3,9 +3,9 @@
 """Forward benchmarks for QSA and DMTP on HIP.
 
 Run all cases with python benchmarks/benchmark_qsa_dmtp.py, or select e.g.
---op dmtp --csv dmtp.csv. Graph times exclude setup and capture. Eager times
+--op selector_prefill. Graph times exclude setup and capture. Eager times
 include Python dispatch. M counts input rows, including padding in store_kv.
-Inputs are synthetic, with BF16 Q and E5M2 main KV.
+Inputs are synthetic, with BF16 Q, BF16 index K and E5M2 main KV.
 """
 
 import argparse
@@ -25,6 +25,14 @@ SELECTOR = [(1, 8192, False)] + [(b, 60000, False) for b in (4, 8, 16, 24)] + [
     (4, 250000, False), (8, 250000, False), (16, 250000, False),
     (4, 60000, True), (16, 60000, True), (16, 250000, True),
 ]
+# (rows, batch, sequence length, page size, table width) for long prefills.
+SELECTOR_PREFILL = [(m, b, length, 536, 124) for m, b, length in (
+    (128, 1, 60000), (128, 1, 250000), (256, 1, 250000),
+    (601, 1, 60000), (601, 1, 128000), (601, 1, 250000), (601, 2, 250000),
+    (8576, 1, 250000), (9856, 2, 250000),
+)]
+# Compare page sizes at a fixed 64000 score columns, including a mixed packet.
+SELECTOR_PREFILL += [(601, b, 250000, p, 64000 // p) for p in (16, 800, 3200) for b in (1, 2)]
 PREPARE_HEADS = [(16, 2), (8, 1), (4, 1)]
 PREPARE_BATCHES = [1, 2, 4, 8, 16, 32, 64]
 DMTP_LENGTHS = [(2048, 2048), (60000, -1), (250000, -1)]  # length, window
@@ -61,6 +69,21 @@ def selector():
         out = req.new_empty((rows, 2051))
         call = partial(fa.qsa_paged_select_tokens_func, q, k, table, req, positions, lens, out=out)
         yield f"B={batch} L={length} page={page} tied={tied}", rows, call
+
+
+def selector_prefill():
+    # Long prefill with a padded page table and disjoint, shuffled physical pages.
+    for rows, batch, length, page, width in SELECTOR_PREFILL:
+        q = torch.randn(rows, 4, 128, device="cuda", dtype=torch.bfloat16)
+        k = torch.randn(batch * width, page, 1, 128, device="cuda", dtype=q.dtype)
+        table = torch.randperm(batch * width, device="cuda", dtype=torch.int32).view(batch, width)
+        req = (ids(rows) // (rows // batch)).clamp_max(batch - 1)
+        ends = torch.where(req == batch - 1, rows, (req + 1) * (rows // batch))
+        positions = length + ids(rows).long() - ends
+        lens = req.new_full((batch,), length)
+        out = req.new_empty((rows, 2051))
+        call = partial(fa.qsa_paged_select_tokens_func, q, k, table, req, positions, lens, out=out)
+        yield f"B={batch} L={length} page={page}", rows, call
 
 
 def prepare():
@@ -156,6 +179,7 @@ def dmtp():
 
 SUITES = {
     "selector": selector,
+    "selector_prefill": selector_prefill,
     "prepare": prepare,
     "store_kv": store_kv,
     "gate": gate,
@@ -204,8 +228,9 @@ def main():
 
     mode = "eager_mean" if args.eager else "graph_median"
     arch = torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
-    print(f"{arch}  {mode}  repeats={args.repeats}  Q=BF16  main KV=E5M2")
-    print(f"{'op':<10} {'M':>6} {'time_us':>11} {'Mtoken/s':>10}  config")
+    kv = "index K=BF16" if args.op.startswith("selector") else "main KV=E5M2"
+    print(f"{arch}  {mode}  repeats={args.repeats}  Q=BF16  {kv}")
+    print(f"{'op':<16} {'M':>6} {'time_us':>11} {'Mtoken/s':>10}  config")
     results = []
     for name, cases in SUITES.items():
         if args.op not in ("all", name):
@@ -213,7 +238,7 @@ def main():
         torch.manual_seed(71)
         for config, rows, call in cases():
             us = time_forward(call, args.repeats, args.eager)
-            print(f"{name:<10} {rows:6d} {us:11.3f} {rows/us:10.4f}  {config}")
+            print(f"{name:<16} {rows:6d} {us:11.3f} {rows/us:10.4f}  {config}")
             results.append([arch, mode, args.repeats, name, rows, config, us, rows / us])
     if args.csv:
         with open(args.csv, "w", newline="") as f:
