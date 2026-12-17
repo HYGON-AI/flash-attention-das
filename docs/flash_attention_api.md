@@ -869,3 +869,20 @@ def _generate_block_kvcache(seqlen_k, paged_kv_block_size, batch_size, nheads_k,
     )[:, :seqlen_k]
     return k_cache, v_cache, block_table, k_cache_paged, v_cache_paged, num_blocks
 ```
+
+## gfx936 长上下文分页解码
+
+服务启动前设置 `FLASH_ATTN_GFX936_SPLIT_DECODE=1` 可在 64 CU 的 gfx936
+上增大长上下文解码的分区上限。适用于直接 BHSD 路径的 BF16 Q、E5M2 KV、
+16 个查询头、2 个 KV 头、头维度 256、每页 64 token、单 token 解码。
+批大小含捕图补齐，范围为 8 到 32，页表宽度至少 128。页表宽度表示容量，
+同一张图回放短请求也会采用此策略。
+
+每个 KV 头的分区上限为 16。主核和独立归约核沿用相同的有效页数计算，
+实际分区数由序列长度决定。分区改变 BF16 归约顺序，结果可能有舍入差异。
+默认关闭。切换时需重启服务并重新捕图。可运行以下测试检查尾页、补齐和
+页表变更后的图回放。
+
+```bash
+python -m pytest -q tests/paged_attention/test_gfx936_split_decode.py
+```

@@ -7,6 +7,7 @@
 #include "paged_attention_pipeline.h"
 #include "paged_attention_combine.h"
 #include "../paged_attention_features.h"
+#include <cstdlib>
 #include <type_traits>
 
 // gfx936 BHSD main kernels (single Q tile and Q-tiled) and the host entry
@@ -560,8 +561,37 @@ inline bool launch_direct(Paged_attention_kernel_params p, int num_cus, cudaStre
         auto *block_tables = const_cast<int *>(p.block_tables);
         auto *seq_lens = const_cast<int *>(p.seq_lens);
 
+        // On 64-CU gfx936 a 24/32-row graph normally budgets two partitions.
+        // LONG_SINGLE_STREAM halves that to one on long sequences, leaving the
+        // entire tail of a variable-length batch on just a few workgroups.
+        // Larger splits change the BF16 reduction order, so retain the original
+        // policy by default. Never read device sequence lengths during capture.
+        bool split_decode = false;
+        if constexpr (direct_path && std::is_same<scalar_t, uint16_t>::value &&
+                      HEAD_SIZE == 256 && HEAD_SIZE_V == 256 && REUSE_KV_TIMES == 8)
+        {
+            if (num_cus == 64 && p.mtp == 1 && num_heads == 16 && num_kv_heads == 2 &&
+                batch >= 8 && batch <= 32 && p.max_num_blocks_per_seq >= 128)
+            {
+                const char *flag = std::getenv("FLASH_ATTN_GFX936_SPLIT_DECODE");
+                split_decode = flag && flag[0] == '1' && flag[1] == '\0';
+                if (split_decode)
+                {
+                    constexpr int partitions = 16;
+                    constexpr int slots = 32 * 16 * partitions;
+                    // The unified PA entry reserves 200 MB, including the two
+                    // FP32 statistics regions before the BF16 partials.
+                    static_assert(slots * 2 <= max_tmp_offset);
+                    static_assert((out_tmp_offset + slots * 256) * sizeof(uint16_t) <= 200000000);
+                    balanced_seq_len_tile = partitions;
+                }
+            }
+        }
+
+        // Use the graph-safe separate reduction in both eager and replay modes
+        // for this configuration, keeping its launch order independent of CTA residency.
         unsigned int *combine_counters = nullptr;
-        if (direct_path && balanced_seq_len_tile > 1 &&
+        if (direct_path && !split_decode && balanced_seq_len_tile > 1 &&
             batch * num_kv_heads * launch_q_tiles <= DIRECT_COMBINE_MAX_GROUPS)
         {
             int device = 0;
