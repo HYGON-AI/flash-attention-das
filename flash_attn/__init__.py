@@ -27,7 +27,6 @@ if torch.cuda.is_available():
         fa_sparse_attention_decode,
         fa_sparse_attention_prefill_fp8,
         fa_sparse_attention_decode_fp8,
-        flash_attn_func_blasst,
         sparse_attn_with_sla,
         spas_fa2_attn_meansim_cuda,
         spas_fa2_attn_meansim_topk_cuda,

@@ -194,8 +194,6 @@ struct Flash_fwd_params : public Qkv_params {
 
     int d_value, d_value_rounded;
 
-    float skip_softmax_threshold_scale_factor;
-    void * skip_blocks_info_ptr;
     void * __restrict__ debug_ptr; // for debug
     void * __restrict__ qq_bias_ptr; 
     int qq_bias_stride_0;
@@ -252,7 +250,6 @@ struct Flash_bwd_params : public Flash_fwd_params {
 template<typename T, int Headdim, bool Is_causal> void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 template<typename T, int Headdim, int HeaddimV, bool Is_causal> void run_mha_fwd_mla_(Flash_fwd_params &params, cudaStream_t stream);
 template<typename T, int Headdim, bool Is_causal> void run_mha_fwd_padding_mask_(Flash_fwd_params &params, cudaStream_t stream);
-template<typename T, int Headdim, bool Is_causal> void run_mha_blasst_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 void run_mha_varlen_tiny_fwd_dim64(Flash_fwd_params &params, cudaStream_t stream, const int64_t total_k);
 
 

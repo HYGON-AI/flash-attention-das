@@ -93,7 +93,7 @@ def _flash_attn_forward(
     torch.Tensor,
 ]:
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state, skip_info = flash_attn_cuda.fwd(
+    out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.fwd(
         q,
         k,
         v,
@@ -106,7 +106,7 @@ def _flash_attn_forward(
         window_size_right,
         softcap,
         return_softmax,
-        None, bhsd, s_aux, 0.0 
+        None, bhsd, s_aux,
     )
     return out, softmax_lse, S_dmask, rng_state
 
@@ -1928,44 +1928,6 @@ def flash_attn_varlen_with_mask_func(
         s_aux,
     )
 
-
-def flash_attn_func_blasst(
-    q,
-    k,
-    v,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    window_size=(-1, -1),  # -1 means infinite context window
-    softcap=0.0, # 0.0 means deactivated
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    bhsd = False,
-    s_aux=None,  # Attention Sinks: [nheads]
-    blasst_threshold_scale_factor = 1.0e-9
-):
-    assert blasst_threshold_scale_factor > 0, "blasst_threshold_scale_factor must be great than 0.0f"
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-    return_softmax=return_attn_probs and dropout_p > 0
-    out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state, skip_info = flash_attn_cuda.fwd(
-        q,
-        k,
-        v,
-        None,
-        alibi_slopes,
-        dropout_p,
-        softmax_scale,
-        causal,
-        window_size[0],
-        window_size[1],
-        softcap,
-        return_softmax,
-        None, bhsd, s_aux,  # Attention Sinks
-        blasst_threshold_scale_factor
-    )
-    return (out, skip_info) if not return_attn_probs else (out, softmax_lse, S_dmask, skip_info)
 
 def flash_attn_varlen_qkvpacked_func(
     qkv,

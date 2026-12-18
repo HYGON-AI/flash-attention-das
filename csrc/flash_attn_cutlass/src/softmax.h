@@ -516,9 +516,6 @@ struct Softmax {
     
     using TensorT = decltype(make_tensor<float>(Shape<Int<kNRows>>{}));
     TensorT row_max, row_sum;
-    float skip_softmax_threshold;
-    uint32_t total_blocks;
-    uint32_t skipped_blocks;
 
     template<typename Element, bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ auto fast_softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, float softmax_scale_log2) {
@@ -680,9 +677,6 @@ struct Softmax {
         return lse;
     };
 
-
-    __forceinline__ __device__ Softmax() : skip_softmax_threshold(0.f), total_blocks(0), skipped_blocks(0)  {};
-
     template<bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ void softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, float softmax_scale_log2) {
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))
@@ -769,73 +763,6 @@ struct Softmax {
         
     };
  
-    template<bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1>
-    __forceinline__ __device__ bool softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, float softmax_scale_log2, uint32_t * skip_softmax_vote) {
-        Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
-        static_assert(decltype(size<0>(scores))::value == kNRows);
-        if (Is_first) {
-            total_blocks++;
-            flash::template reduce_max</*zero_init=*/true>(scores, row_max);
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
-            flash::reduce_sum</*zero_init=*/true>(scores, row_sum);
-            return false;
-        } else {
-            total_blocks++;
-            bool skip = true;
-            float scores_scale[kNRows];
-            Tensor scores_max_prev = make_fragment_like(row_max);
-            Tensor scores_max_local = make_fragment_like(row_max);
-            hute::copy(row_max, scores_max_prev);
-            flash::template reduce_max</*zero_init=*/true>(scores, scores_max_local);
-            Tensor acc_o_rowcol = make_tensor(acc_o.data(), flash::convert_layout_acc_rowcol(acc_o.layout()));
-            static_assert(decltype(size<0>(acc_o_rowcol))::value == kNRows);
-
-            MaxOp<float> max_op;
-            #pragma unroll
-            for (int mi = 0; mi < size(row_max); ++mi) {
-                skip &= (__builtin_amdgcn_exp2f((scores_max_local(mi) - scores_max_prev(mi)) * softmax_scale_log2) < skip_softmax_threshold);
-                scores_max_local(mi) = max_op(scores_max_local(mi), scores_max_prev(mi));
-            }
-
-            skip = __all_sync((uint64_t)0xffffffffffffffff, skip);
-            if (threadIdx.x % 64 == 0) {
-                // The leader of each warp votes.
-                atomicAnd(skip_softmax_vote, uint32_t(skip));
-            }
-            // __syncthreads();
-            s_barrier();
-            // asm volatile("s_waitcnt lgkmcnt(0); s_barrier\n");
-            // skip = *((uint32_t volatile*) skip_softmax_vote);
-            uint32_t skip_vote;
-            int skip_softmax_vote_addr = reinterpret_cast<size_t>(skip_softmax_vote);
-            asm volatile("ds_read_b32 %0, %1 offset:0\n" : "=v"(skip_vote) : "v"(skip_softmax_vote_addr) :);
-            asm volatile("s_waitcnt lgkmcnt(0); s_barrier\n");
-            if (skip_vote)
-            {
-                skipped_blocks++;
-                return true;
-            }
-
-            hute::copy(scores_max_local, row_max);
-            #pragma unroll
-            for (int mi = 0; mi < size(row_max); ++mi) {
-                float scores_max_cur = !Check_inf
-                    ? row_max(mi)
-                    : (row_max(mi) == -INFINITY ? 0.0f : row_max(mi));
-                float scores_scale = __builtin_amdgcn_exp2f((scores_max_prev(mi) - scores_max_cur) * softmax_scale_log2);
-                row_sum(mi) *= scores_scale;
-                #pragma unroll
-                for (int ni = 0; ni < size<1>(acc_o_rowcol); ++ni) { acc_o_rowcol(mi, ni) *= scores_scale; }
-            }
-            flash::scale_apply_exp2(scores, row_max, softmax_scale_log2);
-            // We don't do the reduce across threads here since we don't need to use the row_sum.
-            // We do that reduce at the end when we need to normalize the softmax.
-            flash::reduce_sum</*zero_init=*/false>(scores, row_sum);
-            return false;
-        }
-        
-    };
-
     template<bool Is_first, bool Check_inf=false, typename Tensor0, typename Tensor1, typename Tensor2>
     __forceinline__ __device__ void softmax_rescale_o(Tensor0 &acc_s, Tensor1 &acc_o, Tensor2 &acc_o_tail, float softmax_scale_log2) {
         // Reshape acc_s from (MMA=4, MMA_M, MMA_N) to (nrow=(2, MMA_M), ncol=(2, MMA_N))

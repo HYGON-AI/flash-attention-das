@@ -461,27 +461,22 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     });
 }
 
-template<typename T, bool Is_causal, bool Is_skip_softmax = false>
+template<typename T, bool Is_causal>
 void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 128;
-    // printf("run_mha_fwd_hdim128\n");
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") { 
-            int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count) {
-                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3, Is_skip_softmax>, Is_dropout, Is_causal>(params, stream);
+        const auto arch = get_device_name();
+        if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
+            const int mblocks = (params.seqlen_q + 63) / 64;
+            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count) {
+                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
+                run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
+            } else if (arch == "gfx92a" && fast_softmax) {
+                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, /*kLongContext=*/true>;
+                run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
             } else {
-                if constexpr (!Is_skip_softmax) {
-                    if(get_device_name() == "gfx92a" && fast_softmax){
-                        run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, Is_skip_softmax,true>, Is_dropout, Is_causal>(params, stream);
-                    }
-                    else{
-                        using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, false>;
-                        run_flash_fwd_fixed_shift_guarded<Traits, Is_dropout, Is_causal>(params, stream);
-                    }
-                } else {
-                    run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, Is_skip_softmax>, Is_dropout, Is_causal>(params, stream);
-                }
+                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3>;
+                run_flash_fwd_fixed_shift_guarded<Traits, Is_dropout, Is_causal>(params, stream);
             }
         } else {
             run_flash_fwd_16x64<Flash_fwd_kernel_16x64_traits<Headdim, 128, 64, 4, /*Is_Q_use_smem_=*/true, /*Share_K_V_smem_=*/false, T>, Is_dropout, Is_causal>(params, stream);
