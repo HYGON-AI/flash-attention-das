@@ -2225,7 +2225,7 @@ def flash_attn_varlen_func(
             dropout_p,
             softmax_scale,
             causal,
-            window_size,
+            (-1, -1) if window_size is None else window_size,
             softcap,
             alibi_slopes,
             deterministic,
