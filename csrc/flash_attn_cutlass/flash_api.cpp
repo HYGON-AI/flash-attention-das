@@ -3086,10 +3086,6 @@ at::Tensor qsa_paged_select_tokens(
     c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
     c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic);
 
-at::Tensor sparse_mqa_paged_attention_fp8(
-    const at::Tensor &q, const at::Tensor &pages, const at::Tensor &block_ids,
-    const at::Tensor &positions, const at::Tensor &page_ids);
-
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
     const at::Tensor &logical_indices, const at::Tensor &block_table,
@@ -3171,10 +3167,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false);
     m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
-    m.def("sparse_mqa_paged_attention_fp8", &sparse_mqa_paged_attention_fp8,
-          "MSA2 sparse MQA forward with shared paged E4M3FN KV",
-          pybind11::arg("q"), pybind11::arg("pages"), pybind11::arg("block_ids"),
-          pybind11::arg("positions"), pybind11::arg("page_ids"));
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,
           "Sparse GQA forward directly over paged BF16 KV",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("v_cache"),
