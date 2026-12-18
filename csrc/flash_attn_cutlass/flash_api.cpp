@@ -320,15 +320,13 @@ static inline bool can_use_hg_hdim16_fwd(
         const float softcap,
         const bool return_softmax,
         const int window_size_left,
-        const int window_size_right,
-        const float skip_softmax_threshold_scale_factor) {
+        const int window_size_right) {
     return is_hg_hdim16_arch()
         && is_hg_f16bf16(dtype)
         && head_size_qk == 16
         && head_size_v == 16
         && !alibi_slopes_.has_value()
-        && softcap == 0.f
-        && skip_softmax_threshold_scale_factor <= 0.f;
+        && softcap == 0.f;
 }
 
 static inline bool can_use_hg_hdim16_bwd(
@@ -893,19 +891,6 @@ void run_mha_fwd_mla(Flash_fwd_params &params, cudaStream_t stream, bool force_s
     }
 }
 
-void run_mha_blasst_fwd(Flash_fwd_params &params, cudaStream_t stream) {
-    FP16_SWITCH(!params.is_bf16, [&] {
-        // using elem_type = cutlass::bfloat16_t;
-        // HEADDIM_SWITCH(params.d, [&] {
-            constexpr static int kHeadDim = 128;
-            BOOL_SWITCH(params.is_causal, Is_causal, [&] {
-                // constexpr static bool Is_causal = false; 
-                run_mha_blasst_fwd_<elem_type, kHeadDim, Is_causal>(params, stream);
-            });
-        // });
-    });
-}
-
 // Find the number of splits that maximizes the occupancy. For example, if we have
 // batch * n_heads = 48 and we have 108 SMs, having 2 splits (efficiency = 0.89) is
 // better than having 3 splits (efficiency = 0.67). However, we also don't want too many
@@ -984,8 +969,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         const bool return_softmax,
         c10::optional<at::Generator> gen_,
         bool is_bhsd = false,
-        const c10::optional<at::Tensor> &s_aux_ = c10::nullopt, 
-        float skip_softmax_threshold_scale_factor = 0.0f) {  // Attention Sinks: precomputed LSE for sink tokens
+        const c10::optional<at::Tensor> &s_aux_ = c10::nullopt) {  // Attention Sinks: precomputed LSE for sink tokens
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     auto q_dtype = q.dtype();
@@ -1032,11 +1016,10 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
             can_use_hg_hdim16_fwd(
                 q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
                 alibi_slopes_, s_aux_, softcap, return_softmax,
-                hg_window_size_left, hg_window_size_right,
-                skip_softmax_threshold_scale_factor),
+                hg_window_size_left, hg_window_size_right),
             "hdim16 Python path phase 1 supports only fp16/bf16 dense attention "
             "without alibi or softcap");
-        auto hg_result = is_bhsd
+        return is_bhsd
             ? hg_fwd_bhsd(q, k, v, out_, alibi_slopes_, p_dropout, softmax_scale,
                           hg_is_causal, hg_window_size_left, hg_window_size_right,
                           softcap, return_softmax, gen_, c10::nullopt, c10::nullopt,
@@ -1045,8 +1028,6 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
                           hg_is_causal, hg_window_size_left, hg_window_size_right,
                           softcap, return_softmax, gen_, c10::nullopt, c10::nullopt,
                           c10::nullopt, s_aux_, true);
-        hg_result.push_back(at::Tensor());
-        return hg_result;
     }
 #endif
     if(print_param){
@@ -1153,13 +1134,6 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
                      /*unpadded_lse*/false,
                      head_size_v,
                      head_size_v_rounded);
-    params.skip_softmax_threshold_scale_factor = skip_softmax_threshold_scale_factor;
-    params.skip_blocks_info_ptr = nullptr;
-    at::Tensor skip_blocks_info;
-    if (skip_softmax_threshold_scale_factor > 0) {
-        skip_blocks_info = torch::zeros({batch_size, num_heads, 2}, opts.dtype(at::kInt));
-        params.skip_blocks_info_ptr = skip_blocks_info.data_ptr();
-    }
     // We use a custom RNG that increases the offset by batch_size * nheads * 32.
     int64_t counter_offset = params.b * params.h * 32;
     auto options = torch::TensorOptions().dtype(torch::kFloat32).device(torch::kCUDA);
@@ -1195,13 +1169,10 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
     if (seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (!is_mla) {
-            if (skip_softmax_threshold_scale_factor > 0.f)
-                run_mha_blasst_fwd(params, stream);
-            else
-                run_mha_fwd(params, stream);
-        }
-        else
+            run_mha_fwd(params, stream);
+        } else {
             run_mha_fwd_mla(params, stream);
+        }
     } else {
         // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
         out.zero_();
@@ -1214,7 +1185,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         if (out_.has_value()) { out_.value().copy_(out); }
     }
 
-    return {out, q_padded, k_padded, v_padded, out_padded, softmax_lse, p, rng_state, skip_blocks_info};
+    return {out, q_padded, k_padded, v_padded, out_padded, softmax_lse, p, rng_state};
 }
 extern "C"
 std::vector<at::Tensor>
