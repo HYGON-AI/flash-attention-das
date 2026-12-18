@@ -508,7 +508,7 @@ inline bool launch_direct(Paged_attention_kernel_params p, int num_cus, cudaStre
         const int num_kv_heads = p.num_kv_heads;
         const int real_reuse_times = num_heads / num_kv_heads;
         const int nums_simd = 4 * num_cus;
-        const int base_blocks = batch * num_kv_heads;
+        const int base_blocks = pa_budget_batch(batch) * num_kv_heads;
         int balanced_seq_len_tile = MAX_T(1, DIVIDE_ROUND_UP(nums_simd, base_blocks));
         if constexpr (std::is_same<scalar_t, uint16_t>::value &&
                       std::is_same<cache_t, uint8_t>::value)

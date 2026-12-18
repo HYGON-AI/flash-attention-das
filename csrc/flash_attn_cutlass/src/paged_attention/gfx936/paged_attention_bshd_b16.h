@@ -635,7 +635,7 @@ inline bool launch_direct(Paged_attention_kernel_params p, int num_cus,
         const int group_rows = num_heads / num_kv_heads;
         const bool wide = group_rows > 16;
         const int row_groups = DIVIDE_ROUND_UP(group_rows, wide ? 32 : 16);
-        const int base_ctas = batch * num_kv_heads * row_groups;
+        const int base_ctas = pa_budget_batch(batch) * num_kv_heads * row_groups;
         constexpr int S = 4;
         const int one_wave_parts = MAX_T(1, MIN_T(1024, num_cus / MAX_T(1, base_ctas)));
         const int min_chunks = 2;

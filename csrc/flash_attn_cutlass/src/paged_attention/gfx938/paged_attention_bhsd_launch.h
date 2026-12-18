@@ -77,9 +77,10 @@ inline bool launch_direct(Paged_attention_kernel_params p,
         const int num_kv_heads = p.num_kv_heads;
         const int num_q_heads = num_heads / p.mtp;      // kernel wants this without mtp
         const int base_ctas = batch * num_kv_heads * ROW_GROUPS;
+        const int budget_ctas = pa_budget_batch(batch) * num_kv_heads * ROW_GROUPS;
         // One wave of CTAs gives enough parallelism; more only adds partial
         // output and combine traffic.
-        const int one_wave_parts = MAX_T(1, num_cus / base_ctas);
+        const int one_wave_parts = MAX_T(1, num_cus / budget_ctas);
 
         auto *out_ptr = static_cast<scalar_t *>(p.out);
         auto *out_tmp = static_cast<scalar_t *>(p.out_tmp);
