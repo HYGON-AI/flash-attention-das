@@ -164,8 +164,8 @@ __device__ __forceinline__ Half4 transpose_v_dpp(Half4 value, int g, int r) {
 }
 
 // Transpose packed FP8 bytes without changing their encoding.
-__device__ __forceinline__ uint32_t transpose_v_fp8_from_lane(uint32_t bits, int source, int r) {
-    uint32_t word = __shfl(bits, source, 64);
+__device__ __forceinline__ uint32_t transpose_v_fp8(uint32_t bits, int g, int r) {
+    uint32_t word = __shfl(bits, g * 16 + (r & 3) * 4 + (r >> 2), 64);
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx938__) || defined(__gfx936__) || defined(__gfx92a__))
     uint32_t other = __builtin_amdgcn_mov_dpp(word, 0xb1, 15, 15, false);
     word = __builtin_amdgcn_perm(other, word, (r & 1) ? 0x03070105u : 0x06020400u);
@@ -179,10 +179,6 @@ __device__ __forceinline__ uint32_t transpose_v_fp8_from_lane(uint32_t bits, int
     return (r & 2) ? ((word & 0xffff0000u) | (other >> 16))
                    : ((word & 0xffffu) | (other << 16));
 #endif
-}
-
-__device__ __forceinline__ uint32_t transpose_v_fp8(uint32_t bits, int g, int r) {
-    return transpose_v_fp8_from_lane(bits, g * 16 + (r & 3) * 4 + (r >> 2), r);
 }
 
 }  // namespace sparse_attention_detail::mmac

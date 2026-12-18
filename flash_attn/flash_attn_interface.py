@@ -3409,30 +3409,6 @@ def qsa_prepare_fp8_func(
     return main_q_out, main_gate_out
 
 
-def sparse_mqa_paged_attn_fp8_func(
-    q: torch.Tensor,
-    pages: torch.Tensor,
-    block_ids: torch.Tensor,
-    positions: torch.Tensor,
-    page_ids: torch.Tensor,
-) -> torch.Tensor:
-    """MSA2 forward for one request on gfx936 or gfx938, with shared, paged FP8 KV.
-
-    Q is BF16 or FP32 [M, H, 256] with H divisible by 16. Pages are
-    contiguous [P, 16, 256] E4M3FN or their raw uint8 storage (scale 1).
-    The last 192 channels of each key supply V. page_ids is a strictly
-    increasing int32 vector mapping resident slots to logical block IDs.
-    block_ids is int32 [M, K] in logical blocks, shared by all heads.
-    positions is int64 [M] in zero-based absolute tokens (inclusive).
-    Negative, unavailable and future blocks are masked. Duplicates count
-    separately. Fully masked rows return NaN as in the reference softmax.
-    Returns [M, H * 192] in the Q dtype. QK scale is 1/16.
-    """
-    return flash_attn_cuda.sparse_mqa_paged_attention_fp8(
-        q, pages, block_ids, positions, page_ids
-    )
-
-
 def sparse_gqa_paged_attn_func(
     q: torch.Tensor,
     k_cache: torch.Tensor,
