@@ -1169,6 +1169,7 @@ if not SKIP_CUDA_BUILD:
                 "csrc/flash_attn_cutlass/src/sparse/dmtp_paged_attention_fp8.cu",
                 "csrc/flash_attn_cutlass/src/sparse/qsa_prepare_fp8.cu",
                 "csrc/flash_attn_cutlass/src/sparse/sparse_gqa_attention_bwd.cu",
+                "csrc/flash_attn_cutlass/src/sparse/sparse_mqa_paged_attention_fp8.cu",
                 "csrc/flash_attn_cutlass/src/sparse/sparse_gqa_paged_attention.cu",
                 "csrc/flash_attn_cutlass/src/sparse/sparse_gqa_paged_attention_fp8.cu",
                 "csrc/flash_attn_cutlass/src/sparse/sparse_region_attention.cu",

@@ -7,6 +7,11 @@
 
 namespace qsa_paged_detail {
 
+// A 16-column MMAC subtile can span at most two pages of this size.
+inline bool runtime_score_page(int64_t size) {
+    return size >= 16 && size <= INT32_MAX;
+}
+
 // Validate the full batch before the selector narrows tensors into row chunks.
 double validate_score_inputs(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& page_table,
