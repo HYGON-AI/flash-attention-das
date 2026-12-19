@@ -290,6 +290,7 @@ static __device__ float4_t to_fp32_from_fp8(int val) {
 extern const std::string device_name;
 extern const int PA_PRINT_PARAM ;
 extern const int PA_PARTITION_SIZE ;
+extern const int PA_PARTITION_SIZE_FIXED ;
 
 
 template<int vec> 

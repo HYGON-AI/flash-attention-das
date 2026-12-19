@@ -233,7 +233,8 @@ void paged_attention_impl(torch::Tensor &out,
 
     params.reuse_kv = get_reusekv(params.num_heads, params.num_kv_heads);
     const int64_t target_blocks = 4LL * params.num_cus;
-    int partitions = int(std::max<int64_t>(1, pa_simple::ceil_div(target_blocks, batch * kv_heads)));
+    const int64_t budget_batch = pa_budget_batch(int(batch));
+    int partitions = int(std::max<int64_t>(1, pa_simple::ceil_div(target_blocks, budget_batch * kv_heads)));
     if (params.use_simple && window_size_left >= 0)
     {
         const int64_t window_pages = pa_simple::ceil_div(int64_t(window_size_left) + mtp + 63, 64);
@@ -247,11 +248,30 @@ void paged_attention_impl(torch::Tensor &out,
     TORCH_CHECK(slots <= int_max / value_dim, "PA partition output exceeds kernel indexing limits");
 #endif
 
-    int temp_out_size = 200000000;
+    const int64_t temp_out_size = pa_temp_out_bytes();
+    if (PA_PARTITION_SIZE_FIXED == 1 && partitions > 1)
+    {
+        if (params.use_simple)
+        {
+            const int64_t required_bytes = slots * (8LL + value_dim * 2LL);
+            TORCH_CHECK(required_bytes <= temp_out_size,
+                        "PA_PARTITION_SIZE_FIXED=1 simple workspace overflow: required ", required_bytes,
+                        " bytes, allocated ", temp_out_size, " bytes");
+        }
+        else
+        {
+            const int64_t required_bytes = static_cast<int64_t>(out_tmp_offset) * 2LL + slots * value_dim * 2LL;
+            TORCH_CHECK(slots <= max_tmp_offset / 2 && required_bytes <= temp_out_size,
+                        "PA_PARTITION_SIZE_FIXED=1 workspace overflow: slots=", slots,
+                        " (max ", max_tmp_offset / 2, "), required ", required_bytes,
+                        " bytes (max ", temp_out_size, ")");
+        }
+    }
     static float *tmp_out_ptr = nullptr;
     if (tmp_out_ptr == nullptr)
     {
-        hipMalloc(&tmp_out_ptr, temp_out_size);
+        TORCH_CHECK(hipMalloc(&tmp_out_ptr, static_cast<size_t>(temp_out_size)) == hipSuccess,
+                    "PA failed to allocate workspace of ", temp_out_size, " bytes");
     }
 
     // Own normalized inputs, output and scratch until all launches are enqueued

@@ -29,6 +29,16 @@ __forceinline__ int get_num_simds()
     return 4 * prop.multiProcessorCount;
 }
 
+inline int pa_budget_batch(int batch)
+{
+    return PA_PARTITION_SIZE_FIXED == 1 ? 1 : batch;
+}
+
+inline int64_t pa_temp_out_bytes()
+{
+    return PA_PARTITION_SIZE_FIXED == 1 ? 500LL * 1024 * 1024 : 200000000LL;
+}
+
 __forceinline__ std::string get_arch_name()
 {
     int device = 0;

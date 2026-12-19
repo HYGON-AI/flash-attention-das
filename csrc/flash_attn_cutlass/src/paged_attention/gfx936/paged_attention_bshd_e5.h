@@ -1001,7 +1001,7 @@ inline bool launch_direct(Paged_attention_kernel_params p, int num_cus,
         // device side hands out in proportion to each sequence's page count, and the
         // budget each batch owns.
         const int total_tile = MAX_T(1, ctas_per_cu * num_cus / (num_kv_heads * num_q_tiles));
-        const int own_tile = MAX_T(1, ctas_per_cu * num_cus / (base_blocks * num_q_tiles));
+        const int own_tile = MAX_T(1, ctas_per_cu * num_cus / (pa_budget_batch(batch) * num_kv_heads * num_q_tiles));
         // The partial output and max/sum have to fit the caller's workspace.
         auto fits = [&](int tile) {
             const int64_t partial_rows = static_cast<int64_t>(batch) * num_heads * tile;
