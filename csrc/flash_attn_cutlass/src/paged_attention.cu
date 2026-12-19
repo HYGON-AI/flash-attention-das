@@ -42,6 +42,7 @@ static inline int get_env_(const char *env_var)
 const int PA_PRINT_PARAM = get_env_("PA_PRINT_PARAM");
 const int PA_PARTITION_SIZE = get_env_("PA_PARTITION_SIZE");
 const int PA_REFACTORING_DISABLE = get_env_("PA_REFACTORING_DISABLE");
+const int PA_PARTITION_SIZE_FIXED =  get_env_("PA_PARTITION_SIZE_FIXED");
 
 int get_reusekv(int qhead, int kv_head)
 {

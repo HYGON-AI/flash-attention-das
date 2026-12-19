@@ -10,6 +10,7 @@ from flash_attn.utils.sparse_utils import (get_block_map_meansim, block_map_to_b
 import flash_attn_2_cuda as flash_attn_cuda
 
 DEFAULT_FA_VERSION = 2
+PA_PARTITION_SIZE_FIXED = os.environ.get("PA_PARTITION_SIZE_FIXED", "0") == "1"
 
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
@@ -2360,6 +2361,128 @@ def flash_attn_varlen_func(
                 seqused_k,alibi_slopes,"",q_descale,k_descale,v_descale,max_seqlen_k,s_aux,pa_layout,
                 real_window_size[0],real_window_size[1],causal)
         return out
+    if (
+        PA_PARTITION_SIZE_FIXED
+        and bs > 1
+        and block_size == 64
+        and head_dim_qk == head_dim_v
+        and seqused_k is not None
+        and not return_softmax_lse
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        cu_q_cpu = cu_seqlens_q.tolist()
+        q_lens = [cu_q_cpu[i + 1] - cu_q_cpu[i] for i in range(bs)]
+        dec_idx = [i for i, l in enumerate(q_lens) if l == 1]
+        pre_idx = [i for i, l in enumerate(q_lens) if l != 1]
+        if dec_idx and pre_idx:
+            if out is None:
+                out_dtype = (
+                    torch.bfloat16
+                    if q.dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
+                    else q.dtype
+                )
+                out = torch.empty(
+                    (total_q, nheads_q, head_dim_v), device=q.device, dtype=out_dtype
+                )
+
+            def _slice_batch(t, b_idx, min_dim=1):
+                if t is not None and t.dim() >= min_dim and t.shape[0] == bs:
+                    return t.index_select(0, b_idx)
+                return t
+
+            dec_b = torch.tensor(dec_idx, device=q.device, dtype=torch.long)
+            dec_pos = cu_seqlens_q.index_select(0, dec_b).to(torch.long)
+            dec_q = q.index_select(0, dec_pos)
+            dec_cu_q = torch.arange(
+                len(dec_idx) + 1, device=q.device, dtype=cu_seqlens_q.dtype
+            )
+            dec_out = torch.empty(
+                (len(dec_idx), nheads_q, head_dim_v), device=q.device, dtype=out.dtype
+            )
+            flash_attn_varlen_func(
+                q=dec_q,
+                k=k,
+                v=v,
+                cu_seqlens_q=dec_cu_q,
+                max_seqlen_q=1,
+                max_seqlen_k=max_seqlen_k,
+                dropout_p=dropout_p,
+                seqused_k=seqused_k.index_select(0, dec_b),
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=real_window_size,
+                softcap=softcap,
+                alibi_slopes=_slice_batch(alibi_slopes, dec_b, min_dim=2),
+                deterministic=deterministic,
+                return_attn_probs=False,
+                block_table=block_table.index_select(0, dec_b),
+                return_softmax_lse=False,
+                out=dec_out,
+                layout=layout,
+                scheduler_metadata=scheduler_metadata,
+                q_descale=_slice_batch(q_descale, dec_b, min_dim=2),
+                k_descale=_slice_batch(k_descale, dec_b, min_dim=2),
+                v_descale=_slice_batch(v_descale, dec_b, min_dim=2),
+                num_splits=num_splits,
+                fa_version=fa_version,
+                s_aux=s_aux,
+                cp_world_size=cp_world_size,
+                cp_rank=cp_rank,
+                cp_tot_seqused_k=_slice_batch(cp_tot_seqused_k, dec_b, min_dim=1),
+            )
+            out.index_copy_(0, dec_pos, dec_out)
+
+            pre_b = torch.tensor(pre_idx, device=q.device, dtype=torch.long)
+            pre_cu_q_list = [0]
+            for i in pre_idx:
+                pre_cu_q_list.append(pre_cu_q_list[-1] + q_lens[i])
+            pre_cu_q = torch.tensor(
+                pre_cu_q_list, device=q.device, dtype=cu_seqlens_q.dtype
+            )
+            pre_max_q = max(q_lens[i] for i in pre_idx)
+            q_lens_gpu = cu_seqlens_q[1:] - cu_seqlens_q[:-1]
+            pre_mask = torch.repeat_interleave(
+                q_lens_gpu != 1, q_lens_gpu, output_size=total_q
+            )
+            pre_q = q[pre_mask]
+            pre_out = torch.empty(
+                (total_q - len(dec_idx), nheads_q, head_dim_v),
+                device=q.device,
+                dtype=out.dtype,
+            )
+            flash_attn_varlen_func(
+                q=pre_q,
+                k=k,
+                v=v,
+                cu_seqlens_q=pre_cu_q,
+                max_seqlen_q=pre_max_q,
+                max_seqlen_k=max_seqlen_k,
+                dropout_p=dropout_p,
+                seqused_k=seqused_k.index_select(0, pre_b),
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=real_window_size,
+                softcap=softcap,
+                alibi_slopes=_slice_batch(alibi_slopes, pre_b, min_dim=2),
+                deterministic=deterministic,
+                return_attn_probs=False,
+                block_table=block_table.index_select(0, pre_b),
+                return_softmax_lse=False,
+                out=pre_out,
+                layout=layout,
+                scheduler_metadata=scheduler_metadata,
+                q_descale=_slice_batch(q_descale, pre_b, min_dim=2),
+                k_descale=_slice_batch(k_descale, pre_b, min_dim=2),
+                v_descale=_slice_batch(v_descale, pre_b, min_dim=2),
+                num_splits=num_splits,
+                fa_version=fa_version,
+                s_aux=s_aux,
+                cp_world_size=cp_world_size,
+                cp_rank=cp_rank,
+                cp_tot_seqused_k=_slice_batch(cp_tot_seqused_k, pre_b, min_dim=1),
+            )
+            out[pre_mask] = pre_out
+            return out
     use_kv_contiguous = (
         block_size == 64 and head_dim_qk == head_dim_v
     ) or use_b16_d192_contiguous_prefill or use_fp8_d192_d128_contiguous_prefill or (head_dim_qk==512 and block_size==32)

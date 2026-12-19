@@ -829,7 +829,7 @@ inline bool launch_direct(Paged_attention_kernel_params p,
         const int num_heads = p.num_heads;              // mtp included
         const int num_kv_heads = p.num_kv_heads;
         const int num_q_heads = num_heads / p.mtp;      // kernel wants this without mtp
-        const int base_ctas = batch * num_kv_heads * ROW_GROUPS;
+        const int base_ctas = pa_budget_batch(batch) * num_kv_heads * ROW_GROUPS;
         // One CTA per CU. Wide row groups relax the partitioning on long
         // sequences; the device side clamps by effective length, so seq_lens
         // need not be read here.
@@ -842,7 +842,7 @@ inline bool launch_direct(Paged_attention_kernel_params p,
         if (partial_slots * static_cast<int64_t>(sizeof(float)) >
                 static_cast<int64_t>(max_tmp_offset) * sizeof(uint16_t) ||
             static_cast<int64_t>(out_tmp_offset) * sizeof(uint16_t) +
-                partial_slots * HEAD_SIZE * static_cast<int64_t>(sizeof(uint16_t)) > 210000000)
+                partial_slots * HEAD_SIZE * static_cast<int64_t>(sizeof(uint16_t)) > pa_temp_out_bytes())
         {
             return false;
         }

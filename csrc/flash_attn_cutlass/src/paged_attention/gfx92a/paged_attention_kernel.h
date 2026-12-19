@@ -197,7 +197,7 @@ template <typename C, int KV_DTYPE>
 inline bool launch_rowsplit(Paged_attention_kernel_params p, int num_cus, cudaStream_t stream)
 {
     if (!C::eligible(p)) return false;
-    const int budget = C::partition_budget(num_cus, p.batch, p.num_kv_heads);
+    const int budget = C::partition_budget(num_cus, pa_budget_batch(p.batch), p.num_kv_heads);
     p.balanced_seq_len_tile = budget;
     const dim3 grid(p.num_kv_heads, budget, p.batch);
     if (DefaultScale<C::HEAD_SIZE>::matches(p))
@@ -217,7 +217,7 @@ inline bool launch_direct(Paged_attention_kernel_params p, int num_cus, cudaStre
                   (LAYOUT == PA_LAYOUT_BHSD || LAYOUT == PA_LAYOUT_BSHD))
     {
         if (!Policy::can_use(p.num_heads / p.num_kv_heads)) return false;
-        p.balanced_seq_len_tile = Policy::partition_budget(num_cus, p.batch, p.num_kv_heads);
+        p.balanced_seq_len_tile = Policy::partition_budget(num_cus, pa_budget_batch(p.batch), p.num_kv_heads);
         constexpr int Q_BYTES = Policy::q_tile * (D + 8) * sizeof(scalar_t);
         constexpr int SMEM = direct::DirectEpilogueShape<Policy::mloop, DV, 4>::smem_bytes(Q_BYTES, Policy::q_tile);
 
