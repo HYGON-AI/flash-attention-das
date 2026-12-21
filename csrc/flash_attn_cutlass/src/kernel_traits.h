@@ -962,7 +962,7 @@ struct Flash_fwd_kernel_16x64_traits_splitkv : public Base {
 };
 
 template<int kHeadDim_, int kBlockM_, int kBlockN_, int kNWarps_, typename elem_type=hytlass::half_t,
-        int kStages_=1, bool ENABLE_SKIP_SOFTMAX_ = false, bool kLongContext_ = false, int kHeadDimV_ = kHeadDim_, 
+        int kStages_=1, bool kLongContext_ = false, int kHeadDimV_ = kHeadDim_,
         typename Base=Flash_kernel_traits<kHeadDim_, kBlockM_, kBlockN_, kNWarps_, elem_type> >
 struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
     using Element = typename Base::Element;
@@ -986,12 +986,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
     static_assert(kHeadDim % 32 == 0);
     static_assert(kHeadDimV % 32 == 0);
     static constexpr int kStages = kStages_;
-    static constexpr int ENABLE_SKIP_SOFTMAX = ENABLE_SKIP_SOFTMAX_;
-
-    // struct __align__(128) Shared {
-    //     // 4 warps in a warpgroup vote to an atomic variable in shared memory
-    //     uint32_t skip_softmax_votes;
-    // };
 
     using MMA_Atom_Arch_16x64 = std::conditional_t<
         std::is_same_v<elem_type, hytlass::half_t>,
@@ -1029,7 +1023,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
     static constexpr int kSmemKSize = size(SmemLayoutKsplit{}) * sizeof(Element);
     static constexpr int kSmemVSize = size(SmemLayoutVsplit{}) * sizeof(Element);
     static constexpr int kSmemSize = kLongContext ? kSmemKSize + kSmemVSize : std::max(kSmemKSize, kSmemVSize);
-    // static constexpr int kSmemSize = ENABLE_SKIP_SOFTMAX ? std::max(kSmemKSize, kSmemVSize) + sizeof(Shared) : std::max(kSmemKSize, kSmemVSize);
     
     using GmemLayoutAtom = Layout<Shape <_32, _8>, Stride< _8, _1>>;
     using GmemTiledCopyO = decltype(
