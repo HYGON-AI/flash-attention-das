@@ -468,16 +468,18 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
         const auto arch = get_device_name();
         if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
             const int mblocks = (params.seqlen_q + 63) / 64;
-            // Fixed-shift bounds read a full head. Use online softmax for tails.
-            if (params.d != Headdim || params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count) {
+            // The long-context and fixed-shift kernels require full-width heads.
+            if (params.d == Headdim && params.seqlen_q > 64 && params.h * params.b * mblocks >= 4 * sm_count) {
+                if (arch == "gfx92a" && fast_softmax) {
+                    using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, /*kLongContext=*/true>;
+                    run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
+                } else {
+                    using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3>;
+                    run_flash_fwd_fixed_shift_guarded<Traits, Is_dropout, Is_causal>(params, stream);
+                }
+            } else {
                 using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
                 run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
-            } else if (arch == "gfx92a" && fast_softmax) {
-                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, /*kLongContext=*/true>;
-                run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
-            } else {
-                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3>;
-                run_flash_fwd_fixed_shift_guarded<Traits, Is_dropout, Is_causal>(params, stream);
             }
         } else {
             run_flash_fwd_16x64<Flash_fwd_kernel_16x64_traits<Headdim, 128, 64, 4, /*Is_Q_use_smem_=*/true, /*Share_K_V_smem_=*/false, T>, Is_dropout, Is_causal>(params, stream);
