@@ -3,8 +3,6 @@
 name: FlashAttention CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
@@ -12,12 +10,6 @@ on:
     branches: [main]
     types: [labeled]
   workflow_dispatch:
-    inputs:
-      pipeline:
-        description: Pipeline to run
-        type: choice
-        options: [pr, nightly]
-        default: pr
 
 permissions:
   contents: read
@@ -26,12 +18,8 @@ permissions:
 
 concurrency:
   # Fork pull_request events and unrelated labels must not cancel an approved run.
-  group: >-
-    ${{ (github.event_name == 'push' || inputs.pipeline == 'nightly')
-        && format('flashattn-nightly-{0}', github.ref)
-        || format('flashattn-ci-{0}-{1}', github.event.pull_request.number || github.ref,
-                  github.event_name == 'pull_request_target' && github.event.label.name || github.event_name) }}
-  cancel-in-progress: ${{ github.event_name != 'push' && inputs.pipeline != 'nightly' }}
+  group: flashattn-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
+  cancel-in-progress: true
 
 env:
   PYPI_URL: ${{ vars.PYPI_URL }}
@@ -41,7 +29,7 @@ jobs:
   authorize:
     name: Authorize CI
     if: >
-      (github.event_name == 'workflow_dispatch' && inputs.pipeline == 'pr') ||
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository) ||
       (github.event_name == 'pull_request_target' &&
@@ -124,13 +112,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          mode="$GITHUB_JOB"
-          case "${mode}" in
-            build|publish) ;;
-            test) source /opt/dtk/env.sh ;;
-            *) echo "Unknown HCU environment mode: ${mode}" >&2; exit 2 ;;
-          esac
-
           : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
 
           python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
@@ -147,16 +128,8 @@ jobs:
               --trusted-host "${PIP_TRUSTED_HOST}" "$@"
           }
 
-          if [[ "${mode}" == publish ]]; then
-            export PIP_CONSTRAINT="${RUNNER_TEMP}/flashattn-pip-constraints.txt"
-            : > "${PIP_CONSTRAINT}"
-            printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\nPIP_CONSTRAINT=%s\n' \
-              "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" "${PIP_CONSTRAINT}" >> "${GITHUB_ENV}"
-            pip_install "torch==${TORCH_VERSION}"
-          else
-            pip_install "torch==${TORCH_VERSION}" triton
-            pip_install --no-deps vllm
-          fi
+          pip_install "torch==${TORCH_VERSION}" triton
+          pip_install --no-deps vllm
 
           installer="$(mktemp)"
           trap 'rm -f -- "${installer}"' EXIT
@@ -165,9 +138,6 @@ jobs:
           bash "${installer}"
           source /opt/dtk/env.sh
 
-          if [[ "${mode}" == test ]]; then
-            pip_install optest
-          fi
           python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
 
       - name: Build manylinux wheel
@@ -270,13 +240,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
-          mode="$GITHUB_JOB"
-          case "${mode}" in
-            build|publish) ;;
-            test) source /opt/dtk/env.sh ;;
-            *) echo "Unknown HCU environment mode: ${mode}" >&2; exit 2 ;;
-          esac
+          source /opt/dtk/env.sh
 
           : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
 
@@ -294,16 +258,8 @@ jobs:
               --trusted-host "${PIP_TRUSTED_HOST}" "$@"
           }
 
-          if [[ "${mode}" == publish ]]; then
-            export PIP_CONSTRAINT="${RUNNER_TEMP}/flashattn-pip-constraints.txt"
-            : > "${PIP_CONSTRAINT}"
-            printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\nPIP_CONSTRAINT=%s\n' \
-              "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" "${PIP_CONSTRAINT}" >> "${GITHUB_ENV}"
-            pip_install "torch==${TORCH_VERSION}"
-          else
-            pip_install "torch==${TORCH_VERSION}" triton
-            pip_install --no-deps vllm
-          fi
+          pip_install "torch==${TORCH_VERSION}" triton
+          pip_install --no-deps vllm
 
           installer="$(mktemp)"
           trap 'rm -f -- "${installer}"' EXIT
@@ -312,9 +268,7 @@ jobs:
           bash "${installer}"
           source /opt/dtk/env.sh
 
-          if [[ "${mode}" == test ]]; then
-            pip_install optest
-          fi
+          pip_install optest
           python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
 
       - name: Run operator tests
@@ -442,135 +396,3 @@ jobs:
             echo "::error::Removing run-hygon-ci returned HTTP ${status}."
             exit 1
           fi
-
-  publish:
-    name: Publish (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
-    if: >
-      github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.pipeline == 'nightly'))
-    runs-on: hygon-build
-    timeout-minutes: 360
-    container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
-      options: --volume /opt/hyhal:/opt/hyhal:ro
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ${{ fromJSON(vars.FLASHATTN_NIGHTLY_MATRIX) }}
-    env:
-      DTK_VERSION: ${{ matrix.version.dtk }}
-      PY_VERSION: ${{ matrix.version.python }}
-      TORCH_VERSION: ${{ matrix.version.torch }}
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4.4.0
-        with:
-          persist-credentials: false
-
-      - name: Mark workspace safe for git
-        shell: bash
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - name: Prepare DTK and Python environment
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mode="$GITHUB_JOB"
-          case "${mode}" in
-            build|publish) ;;
-            test) source /opt/dtk/env.sh ;;
-            *) echo "Unknown HCU environment mode: ${mode}" >&2; exit 2 ;;
-          esac
-
-          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
-
-          python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-          if [[ "${python_version}" != "${PY_VERSION}" ]]; then
-            echo "::error::Expected Python ${PY_VERSION}, found ${python_version}."
-            exit 1
-          fi
-          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
-          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
-          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
-
-          pip_install() {
-            python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
-              --trusted-host "${PIP_TRUSTED_HOST}" "$@"
-          }
-
-          if [[ "${mode}" == publish ]]; then
-            export PIP_CONSTRAINT="${RUNNER_TEMP}/flashattn-pip-constraints.txt"
-            : > "${PIP_CONSTRAINT}"
-            printf 'PIP_TRUSTED_HOST=%s\nDTK_PIP_INDEX_URL=%s\nPIP_CONSTRAINT=%s\n' \
-              "${PIP_TRUSTED_HOST}" "${DTK_PIP_INDEX_URL}" "${PIP_CONSTRAINT}" >> "${GITHUB_ENV}"
-            pip_install "torch==${TORCH_VERSION}"
-          else
-            pip_install "torch==${TORCH_VERSION}" triton
-            pip_install --no-deps vllm
-          fi
-
-          installer="$(mktemp)"
-          trap 'rm -f -- "${installer}"' EXIT
-          curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
-            "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
-          bash "${installer}"
-          source /opt/dtk/env.sh
-
-          if [[ "${mode}" == test ]]; then
-            pip_install optest
-          fi
-          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
-      - name: Build manylinux wheel
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          source /opt/dtk/env.sh
-          bash ci_script/build_wheel_and_manylinux.sh
-          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
-          git rev-parse HEAD > dist/ci-merge-sha
-
-      - name: Repair the wheel for DevPI
-        shell: bash
-        run: |
-          set -euo pipefail
-          source /opt/dtk/env.sh
-          python -m pip install ciupload -i "${DTK_PIP_INDEX_URL}" --trusted-host "${PIP_TRUSTED_HOST}"
-          CIUpload REPAIR \
-            --dtk_version "${DTK_VERSION//./}" \
-            --torch_version "${TORCH_VERSION}" \
-            --git_commit "$(git rev-parse --short=6 HEAD)" \
-            --outputdir output \
-            -f dist/*manylinux*.whl
-          test -f output/*.whl
-
-      - name: Publish wheel to DevPI
-        shell: bash
-        env:
-          PYPI_NIGHTLY_PASSWORD: ${{ secrets.PYPI_NIGHTLY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          : "${PYPI_NIGHTLY_PASSWORD:?missing PYPI_NIGHTLY_PASSWORD secret}"
-          CIUpload NIGHTLY \
-            --devpi_url "${PYPI_URL}" \
-            --password "${PYPI_NIGHTLY_PASSWORD}" \
-            --dtk_version "${DTK_VERSION//./}" \
-            -f output/*.whl \
-            --record
-
-      - name: Upload published wheel
-        uses: actions/upload-artifact@v4
-        with:
-          name: flashattn-dtk${{ matrix.version.dtk }}-torch${{ matrix.version.torch }}-py${{ matrix.version.python }}
-          path: output/*.whl
-          if-no-files-found: error
-          overwrite: true
-          retention-days: 30
-
-      - name: Cleanup build tree
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf -- build dist output flash_attn.egg-info
-          if [[ -n "${PIP_CONSTRAINT:-}" ]]; then rm -f -- "${PIP_CONSTRAINT}"; fi
