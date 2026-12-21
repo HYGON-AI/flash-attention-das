@@ -468,7 +468,8 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
         const auto arch = get_device_name();
         if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
             const int mblocks = (params.seqlen_q + 63) / 64;
-            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count) {
+            // Fixed-shift bounds read a full head. Use online softmax for tails.
+            if (params.d != Headdim || params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count) {
                 using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
                 run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
             } else if (arch == "gfx92a" && fast_softmax) {
@@ -561,7 +562,8 @@ void run_mha_fwd_hdim256(Flash_fwd_params &params, cudaStream_t stream) {
     const auto arch = get_device_name();
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
-            if (params.seqlen_q <= 64) {
+            // The fixed-shift bounds pass assumes all 256 columns are valid.
+            if (params.d != Headdim || params.seqlen_q <= 64) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim256<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
             }
             else {

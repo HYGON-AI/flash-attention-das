@@ -3143,6 +3143,25 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch_long_context(const 
 }
 
 
+// Each MMAC lane owns four pairs eight columns apart. Test each pair, not
+// just the first one in the 32-column tile. The API pads head sizes to 8.
+template<bool Is_even_K, typename Element, typename Acc, typename Output>
+inline __device__ void store_mmac_output_pair_tile(const Acc &acc, Output &out,
+                                                  int mi, int ni, int row, int lane, int dim) {
+    using Pair = hytlass::Array<Element, 2>;
+    const int base = ni * 32 + (lane / 16) * 2;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int col = base + i * 8;
+        if (Is_even_K || col < dim) {
+            Pair pair;
+            pair[0] = flash::convert_type<Element>(acc(i, mi, ni));
+            pair[1] = flash::convert_type<Element>(acc(i + 4, mi, ni));
+            *reinterpret_cast<Pair *>(&out(row, col)) = pair;
+        }
+    }
+}
+
 #define S_WAITCNT asm volatile("s_waitcnt vmcnt(3) \n s_barrier")
 #define S_BARRIER asm volatile("s_barrier")
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
@@ -3655,56 +3674,18 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         }
     }
 
-    int row, col;
     const int warpId = tidx / 64;
     const int laneId = tidx % 64;
     #pragma unroll
     for (int mi = 0; mi < size<1>(acc_o); ++mi) {
-        row = (mi*kNWarps + warpId) * 16 + (laneId % 16);
+        const int row = (mi * kNWarps + warpId) * 16 + (laneId % 16);
         if (Is_even_MN || row < binfo.actual_seqlen_q - m_block * kBlockM) {
             #pragma unroll
             for (int ni = 0; ni < size<2>(acc_o); ++ni) {
-                col = (laneId / 16) + ni * 32;
-                #pragma unroll
-                for (int ei = 0; ei < size<0>(acc_o); ++ei) {
-                    // wangaq debug
-                    // if(thread(0, 0)) {
-                    //     printf("mi:%d ni:%d ei:%d row:%d col:%d acc_o:%.4f\n", 
-                    //     mi, ni, ei, row, col, acc_o(ei, mi, ni));
-                    // }
-                    if constexpr (Is_even_K) {
-                        col = (laneId / 16) * 2 + ni * 32;
-                        using result_type = hytlass::Array<Element, 2>;
-                        for (int ei = 0; ei < 4; ++ei)
-                        {
-                            result_type res;
-                            res[0] = flash::convert_type<Element>(acc_o(ei, mi, ni));
-                            res[1] = flash::convert_type<Element>(acc_o(ei + 4, mi, ni));
-                            *(result_type*)(&gO(row, col)) = res;
-                            col += 8;
-                        }
-                    } else {
-                        col = (laneId / 16) * 2 + ni * 32;
-                        if (col < params.d_value) {
-                            using result_type = hytlass::Array<Element, 2>;
-                            for (int ei = 0; ei < 4; ++ei)
-                            {
-                                result_type res;
-                                res[0] = flash::convert_type<Element>(acc_o(ei, mi, ni));
-                                res[1] = flash::convert_type<Element>(acc_o(ei + 4, mi, ni));
-                                *(result_type*)(&gO(row, col)) = res;
-                                col += 8;
-                            }
-                        }
-                    }
-                    // TODO dim!=128 with risk
-                    //  else 
-                    //     gO(row, col) = Element(0.0);
-                    // col += 4;
-                }
+                store_mmac_output_pair_tile<Is_even_K, Element>(acc_o, gO, mi, ni, row, laneId, params.d_value);
             }
         }
-    } 
+    }
 #endif
 }
 
@@ -5727,6 +5708,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     auto acc_o_temp0 = acc_o_split(_, _, _, 0);
     auto acc_o_temp1 = acc_o_split(_, _, _, 1);
     clear(acc_o);
+    // Eight K slices reuse four LDS slots on both aligned and partial heads.
     constexpr static int K_BUFF_SIZE = 4;
     flash::Softmax<size<1>(acc_o), kTuneD256 && !Is_causal, kFixedShiftGuard, kTuneD256 && Is_causal> softmax;
     if constexpr (kFixedShiftGuard && !kInlineRetry) {
@@ -5762,7 +5744,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     if constexpr(!Is_even_K) {
         #pragma unroll
         for (int i = 0; i < 3; i++) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         }
     } else {
         lds_direct_copy_even_k_dim256<0, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
@@ -5778,7 +5760,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
         
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<3, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5787,7 +5769,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<4, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5796,7 +5778,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<5, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5805,7 +5787,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<6, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5814,7 +5796,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<7, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5962,7 +5944,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
             if constexpr(!Is_even_K) {
                 #pragma unroll 
                 for (int i = 0; i < 3; i ++) {
-                    lds_direct_copy<Is_even_K>(gK, sK, i, params.k_row_stride, params.d);
+                    lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, i, params.k_row_stride, params.d);
                 }
             } else {
                 lds_direct_copy_even_k_dim256<0, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
@@ -5990,7 +5972,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         else __builtin_amdgcn_sched_barrier(0);
         
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, true>(gK, sK, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<3, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -5999,7 +5981,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, true>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<4, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -6008,7 +5990,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, true>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<5, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -6017,7 +5999,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, true>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<6, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -6026,7 +6008,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, true>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<7, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -6219,7 +6201,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
                 if constexpr(!Is_even_K) {
                     #pragma unroll
                     for (int i = 0; i < 3; i ++) {
-                        lds_direct_copy<Is_even_K>(gK, sK, i, params.k_row_stride, params.d);
+                        lds_direct_copy<Is_even_K, true, _64x32, K_BUFF_SIZE>(gK, sK, i, params.k_row_stride, params.d);
                     }
                 } else {
                     lds_direct_copy_even_k_dim256<0, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
@@ -6276,49 +6258,18 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         }
     }
 
-    // __builtin_amdgcn_sched_barrier(0);
-    int row, col;
     const int warpId = tidx / 64;
     const int laneId = tidx % 64;
-    const int qo_len = binfo.actual_seqlen_q - m_block * kBlockM;
-
     #pragma unroll
     for (int mi = 0; mi < size<1>(acc_o); ++mi) {
-        row = (mi*kNWarps + warpId) * 16 + (laneId % 16);
-        if (row < binfo.actual_seqlen_q - m_block * kBlockM) {
-            // asm volatile("v_cmpx_lt_i32 exec, %0, %1":: "v"(row), "v"(qo_len) :);
+        const int row = (mi * kNWarps + warpId) * 16 + (laneId % 16);
+        if (Is_even_MN || row < binfo.actual_seqlen_q - m_block * kBlockM) {
             #pragma unroll
             for (int ni = 0; ni < size<2>(acc_o); ++ni) {
-                if constexpr (Is_even_K) {
-                    col = (laneId / 16) * 2 + ni * 32;
-                    using result_type = hytlass::Array<Element, 2>;
-                    for (int ei = 0; ei < 4; ++ei)
-                    {
-                        result_type res;
-                        res[0] = flash::convert_type<Element>(acc_o(ei, mi, ni));
-                        res[1] = flash::convert_type<Element>(acc_o(ei + 4, mi, ni));
-                        *(result_type*)(&gO(row, col)) = res;
-                        col += 8;
-                    }
-                } else {
-                    #pragma unroll
-                    for (int ei = 0; ei < size<0>(acc_o); ++ei) {
-                        col = (laneId / 16) + ni * 32 + ei * 4;
-                        // wangaq debug
-                        // printf("bidx:%d bidy:%d bidz:%d tid:%d mi:%d ni:%d ei:%d row:%d col:%d acc_o:%10.4f\n", 
-                        // blockIdx.x, blockIdx.y, blockIdx.z, tidx, mi, ni, ei, row, col, acc_o(ei, mi, ni));
-                        if (col < params.d_value) {
-                            gO(row, col) = flash::convert_type<Element>(acc_o(ei, mi, ni));
-                        } 
-                        // else 
-                        //     gO(row, col) = Element(0.0);
-                    }
-                }
+                store_mmac_output_pair_tile<Is_even_K, Element>(acc_o, gO, mi, ni, row, laneId, params.d_value);
             }
-            // asm volatile("s_mov_b64 exec, 0xFFFFFFFFFFFFFFFF");
         }
-    } 
-    // __builtin_amdgcn_sched_barrier(0);
+    }
     __builtin_amdgcn_s_barrier();
 
 #endif
