@@ -42,7 +42,7 @@ jobs:
     steps:
       - name: Check out trusted base for fork merge resolution
         if: github.event_name == 'pull_request_target'
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -98,7 +98,7 @@ jobs:
       TORCH_VERSION: ${{ matrix.version.torch }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.authorize.outputs.source_sha }}
           persist-credentials: false
@@ -166,7 +166,7 @@ jobs:
           test -f "${staging}/ci-merge-sha"
 
       - name: Upload wheel
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: flashattn-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
           path: |
@@ -204,7 +204,7 @@ jobs:
       CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner.tag, matrix.version.dtk, matrix.version.torch, matrix.version.python) }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ needs.authorize.outputs.source_sha }}
           persist-credentials: false
@@ -331,7 +331,7 @@ jobs:
 
       - name: Upload test report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: flashattn-test-${{ env.CI_NAME }}
           path: tests/${{ env.CI_NAME }}_flashattn_performance_output.xml
