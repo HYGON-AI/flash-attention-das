@@ -10,6 +10,7 @@ from flash_attn.utils.sparse_utils import (get_block_map_meansim, block_map_to_b
 import flash_attn_2_cuda as flash_attn_cuda
 
 DEFAULT_FA_VERSION = 2
+FA_BATCH_INVARIANCE_ENABLE = os.environ.get("FA_BATCH_INVARIANCE_ENABLE", "0") == "1"
 
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
@@ -2294,7 +2295,7 @@ def flash_attn_varlen_func(
         and block_size == 64
         and head_dim_qk == head_dim_v
     ) or use_mixed_pa_192_128
-    if use_direct_paged:
+    if use_direct_paged and not FA_BATCH_INVARIANCE_ENABLE:
         # Preserve legacy behavior: direct PA ignores softcap.
         if out==None:
             if q.dtype == torch.float8_e4m3fn or q.dtype == torch.float8_e5m2:
