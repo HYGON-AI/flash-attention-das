@@ -99,6 +99,56 @@ def test_mr326_mr342_forward_tails(fa, rng, dim, dtype):
     compare(out, reference(q, k, v, causal=dim == 16), "tail")
 
 
+@pytest.mark.parametrize("dim", [*range(96, 129), *range(224, 257)])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("causal", [False, True])
+@torch.no_grad()
+def test_forward_head_dim_tails(fa, rng, dim, dtype, causal):
+    # Cover every input width that can reach a partial D128/D256 tile, plus
+    # its neighbours. Keep the original scale when the API pads to 8.
+    q, k, v = [sample(rng, 2, 261, 4, dim, dtype=dtype) for _ in range(3)]
+    out = fa.flash_attn_func(q, k, v, causal=causal)
+    assert out.dtype == dtype
+    compare(out, reference(q, k, v, causal=causal), f"head_dim={dim}")
+
+
+@pytest.mark.parametrize("dim", [104, 232])
+@torch.no_grad()
+def test_forward_head_dim_tail_large_grid(fa, dim):
+    # Large enough to trigger the fixed-shift guard for full heads. Make the
+    # score depend only on the last valid column of the partial tile.
+    q = torch.zeros((2, 2048, 24, dim), dtype=torch.bfloat16, device="cuda")
+    k = q.new_zeros((2, 129, 24, dim))
+    v = torch.zeros_like(k)
+    q[..., -1] = 1
+    k[:, -1, :, -1] = 5 * math.sqrt(dim)
+    v[:, -1] = 1
+    out, lse, _ = fa.flash_attn_func(q, k, v, return_attn_probs=True)
+    score = k[0, -1, 0, -1].float() / math.sqrt(dim)
+    expected_lse = torch.logaddexp(score, score.new_tensor(math.log(k.size(1) - 1)))
+    expected = (score - expected_lse).exp()
+    torch.testing.assert_close(out.float(), expected.expand_as(out), rtol=0, atol=0.005)
+    torch.testing.assert_close(lse, expected_lse.expand_as(lse), rtol=0, atol=1e-4)
+
+
+@pytest.mark.parametrize("dim", [104, 112, 120, 232, 240, 248])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_varlen_head_dim_tail_stores(fa, rng, dim, dtype):
+    # Guard each head separately so an out-of-range store cannot be hidden
+    # by the next head writing its own output.
+    cu = torch.tensor([0, 63, 192], dtype=torch.int32, device="cuda")
+    q, k, v = [sample(rng, 192, 4, dim, dtype=dtype) for _ in range(3)]
+    storage = q.new_full((192, 4, dim + 32), 42)
+    out = storage[..., :dim]
+    result = fa.flash_attn_varlen_func(q, k, v, cu, cu, 129, 129, causal=True, out=out)
+    assert result.data_ptr() == out.data_ptr()
+    assert (storage[..., dim:] == 42).all()
+    for start, end in [(0, 63), (63, 192)]:
+        inputs = [t[None, start:end] for t in (q, k, v)]
+        compare(out[None, start:end], reference(*inputs, causal=True), f"varlen head_dim={dim}")
+
+
 @pytest.mark.parametrize("length,heads", [(8191, 16), (8192, 15), (8192, 16), (8193, 16)])
 @torch.no_grad()
 def test_mr346_long_key_padding(fa, rng, length, heads):
