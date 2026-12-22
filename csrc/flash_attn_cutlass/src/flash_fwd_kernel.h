@@ -29,22 +29,93 @@ namespace flash {
 
 using namespace hute;
 
+// The guard fixes the shift to zero. Keep the original balanced FP32
+// reduction and pack adjacent columns in the existing transposed PV layout.
+template<int Row, bool Use936, typename Scores, typename Probs, typename Sum>
+__device__ __forceinline__ void d128_exp_row(const Scores& rc, Probs& probs, Sum& sum, float scale) {
+    static_assert(decltype(size<0>(rc))::value == 2 && decltype(size<1>(rc))::value == 16);
+    using Pair = float __attribute__((ext_vector_type(2)));
+    const Pair scales = {scale, scale};
+    auto exponentiate = [&](int col) {
+        const Pair a = __builtin_hcu_pk_mul_f32(Pair{rc(Row,col), rc(Row,col+4)}, scales);
+        return Pair{__builtin_amdgcn_exp2f(a.x), __builtin_amdgcn_exp2f(a.y)};
+    };
+    auto round_pair = [](Pair p) {
+        // For nonnegative probabilities adding the BF16 bias cannot carry
+        // from the low FP32 word into the high one.
+        static_assert(uint64_t(641u << 15) * 6700417u == 0x0000800000008000ull);
+        const uint64_t bits = uint64_t(__float_as_uint(p.x)) | (uint64_t(__float_as_uint(p.y)) << 32);
+        uint64_t rounded;
+        asm volatile("v_mad_u64_u32 %0, vcc, %1, %2, %3"
+            : "=v"(rounded) : "v"(641u << 15), "s"(6700417u), "v"(bits) : "vcc");
+        return rounded;
+    };
+    // Keep the same packed rounding as the generic PV path (RTZ for FP16).
+    auto pack = [&](int col, auto a, auto b) {
+        if constexpr (Use936) {
+            const uint32_t pair = __builtin_amdgcn_perm(b, a, 0x07060302u);
+            probs(Row,col) = hytlass::bfloat16_t::bitcast(uint16_t(pair));
+            probs(Row,col+1) = hytlass::bfloat16_t::bitcast(uint16_t(pair >> 16));
+        } else {
+            using Element = typename Probs::value_type;
+            hytlass::Array<float, 2> src;
+            src[0] = a;
+            src[1] = b;
+            const auto pair = flash::NumericArrayConverter<Element, float, 2>{}(src);
+            probs(Row,col) = pair[0];
+            probs(Row,col+1) = pair[1];
+        }
+    };
+
+    Pair left;
+    #pragma unroll
+    for (int i = 0; i < 4; i += 2) {
+        const Pair lo0 = exponentiate(i), hi0 = exponentiate(i+8);
+        // Round (i, i+4) in the same VGPR pairs used for the FP32 sum.
+        uint64_t x0, y0;
+        if constexpr (Use936) { x0 = round_pair(lo0); y0 = round_pair(hi0); }
+        const Pair a = __builtin_hcu_pk_add_f32(hi0, lo0);
+        const Pair lo1 = exponentiate(i+1), hi1 = exponentiate(i+9);
+        if constexpr (Use936) {
+            const uint64_t x1 = round_pair(lo1), y1 = round_pair(hi1);
+            pack(i, uint32_t(x0), uint32_t(x1));
+            pack(i+4, uint32_t(x0 >> 32), uint32_t(x1 >> 32));
+            pack(i+8, uint32_t(y0), uint32_t(y1));
+            pack(i+12, uint32_t(y0 >> 32), uint32_t(y1 >> 32));
+        } else {
+            pack(i, lo0.x, lo1.x);
+            pack(i+4, lo0.y, lo1.y);
+            pack(i+8, hi0.x, hi1.x);
+            pack(i+12, hi0.y, hi1.y);
+        }
+        const Pair b = __builtin_hcu_pk_add_f32(hi1, lo1);
+        const Pair partial = __builtin_hcu_pk_add_f32(a, b);
+        if (i == 0) left = partial;
+        else {
+            const Pair total = __builtin_hcu_pk_add_f32(left, partial);
+            sum(Row) += total.x + total.y;
+        }
+    }
+}
+
+// K and V reuse the same four LDS slices. Complete all waves' reads before
+// releasing a slice to DMA; leave the two newest transfers in flight.
+template<int Pending>
+__device__ __forceinline__ void fixed_shift_advance_stage() {
+    __builtin_amdgcn_sched_barrier(0);
+    __builtin_amdgcn_s_waitcnt(0x0070 | Pending);
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_sched_barrier(0);
+}
+
 // Private tag: only the guarded launcher may use oaccum_ptr as bound scratch.
 template<typename T, typename = void> struct fixed_shift_guard_traits : std::false_type {};
 template<typename T> struct fixed_shift_guard_traits<T, std::void_t<decltype(T::kFixedShiftGuard)>>
     : std::bool_constant<T::kFixedShiftGuard> {};
 
-template<typename T, typename = void> struct fixed_shift_inline_retry_traits : std::false_type {};
-template<typename T> struct fixed_shift_inline_retry_traits<T, std::void_t<decltype(T::kFixedShiftInlineRetry)>>
-    : std::bool_constant<T::kFixedShiftInlineRetry> {};
-
 template<typename T, typename = void> struct d256_steady_schedule_traits : std::false_type {};
 template<typename T> struct d256_steady_schedule_traits<T, std::void_t<decltype(T::kTuneD256Steady)>>
     : std::bool_constant<T::kTuneD256Steady> {};
-
-template<typename T, typename = void> struct fixed_shift_retry_traits : std::false_type {};
-template<typename T> struct fixed_shift_retry_traits<T, std::void_t<decltype(T::kFixedShiftRetry)>>
-    : std::bool_constant<T::kFixedShiftRetry> {};
 
 struct FixedShiftWorkspaceLayout {
     static constexpr int kQueryTile = 128;
@@ -58,22 +129,64 @@ struct FixedShiftWorkspaceLayout {
           bounds_count(int64_t(p.b) * p.h_k * key_tiles * kBoundsPerTile),
           query_tile_count(int64_t(p.b) * p.h * query_tiles) {}
 
-    __host__ __device__ int64_t score_offset(bool separate_retry) const {
-        return bounds_count + (separate_retry ? query_tile_count : 0);
-    }
-
     int key_tiles;
     int query_tiles;
     int64_t bounds_count;
     int64_t query_tile_count;
 };
 
-// Bounds and scores use logical batch/head order. Retry flags use launch order.
-template<typename Params>
-__device__ __forceinline__ float* fixed_shift_retry_flag(const Params& params) {
+// Host and device must agree on whether score flags are present in the workspace.
+template<typename Element>
+struct FixedShiftPolicy {
+    static constexpr bool kExtendedScores = std::is_same_v<Element, hytlass::bfloat16_t>;
+    static constexpr bool kCheckPVRange = std::is_same_v<Element, hytlass::half_t>;
+};
+
+// Decide before loading Q so the online fallback can reuse the row offsets
+// without keeping Q and the DMA addresses live across both paths.
+template<typename Element, bool Is_dropout>
+inline constexpr bool kEarlyBf16Guard =
+#if defined(__gfx936__) || defined(__gfx938__)
+    !Is_dropout && FixedShiftPolicy<Element>::kExtendedScores;
+#else
+    false;
+#endif
+
+// gfx938 shares the early guard, but has native packed BF16 conversion.
+#if defined(__gfx936__)
+inline constexpr bool kIsGfx936 = true;
+#else
+inline constexpr bool kIsGfx936 = false;
+#endif
+
+template<typename Traits, bool Is_causal, typename Params, typename Binfo>
+__device__ __forceinline__ bool fixed_shift_bf16_flag(
+    const Params& params, int bidb, int bidh, int m_block, const Binfo& binfo) {
+    static_assert(FixedShiftPolicy<typename Traits::Element>::kExtendedScores);
+    const int remaining_q = binfo.actual_seqlen_q - m_block * Traits::kBlockM;
+    const int64_t first_visible = Is_causal ? int64_t(binfo.actual_seqlen_k) - remaining_q + 1
+                                           : binfo.actual_seqlen_k;
+    if (first_visible < Traits::kBlockN) return false;
     const FixedShiftWorkspaceLayout layout(params);
-    const int64_t cta = (int64_t(blockIdx.z) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x;
-    return static_cast<float*>(params.oaccum_ptr) + layout.bounds_count + cta;
+    const auto* flags = static_cast<const float*>(params.oaccum_ptr) + layout.bounds_count;
+    return flags[(int64_t(bidb) * params.h + bidh) * layout.query_tiles + m_block] != 0.f;
+}
+
+// D256 PV consumes adjacent BF16 columns. Separate bias adds
+// avoid forcing the exponentials into consecutive VGPR pairs on gfx936.
+template<typename TensorS>
+__device__ __forceinline__ auto d256_pack_probabilities_936(const TensorS& scores) {
+    constexpr int count = decltype(size(scores))::value;
+    static_assert(count % 2 == 0);
+    Tensor packed = make_tensor<hytlass::bfloat16_t>(layout(scores));
+    #pragma unroll
+    for (int i = 0; i < count; i += 2) {
+        const uint32_t a = __float_as_uint(scores.data()[i]) + 0x8000u;
+        const uint32_t b = __float_as_uint(scores.data()[i + 1]) + 0x8000u;
+        const uint32_t pair = __builtin_amdgcn_perm(b, a, 0x07060302u);
+        __builtin_memcpy(packed.data() + i, &pair, sizeof(pair));
+    }
+    return packed;
 }
 
 template<bool Is_causal, int BlockM, typename TensorSum>
@@ -97,26 +210,8 @@ __device__ __forceinline__ bool fixed_shift_fp16_probabilities_safe(
     return !__syncthreads_or(unsafe);
 }
 
-constexpr int kBf16ExtendedMinKeys = 8192;
 constexpr float kFixedShiftBaseScoreLimit = 57.707801635558535f;
 constexpr float kBf16ExtendedScoreLimit = 88.f;
-
-template<int HeadDim, bool Is_causal>
-__host__ __device__ inline bool can_classify_bf16_score_range(const Flash_fwd_params& params) {
-    const bool fixed_length = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr;
-    const bool packed_varlen = params.cu_seqlens_q != nullptr && params.cu_seqlens_k != nullptr
-        && params.is_seqlens_k_cumulative;
-    const bool full_window = Is_causal
-        ? params.is_causal && params.window_size_right == 0
-            && (params.window_size_left < 0 || params.window_size_left >= params.seqlen_k)
-        : !params.is_causal && params.window_size_left < 0 && params.window_size_right < 0;
-    return full_window && (fixed_length || packed_varlen)
-        && params.seqlen_k >= kBf16ExtendedMinKeys
-        && params.d == HeadDim && params.d_value == HeadDim && params.block_table == nullptr
-        && params.leftpad_k == nullptr && params.knew_ptr == nullptr && params.s_aux_ptr == nullptr && params.p_dropout == 1.f
-        && params.alibi_slopes_ptr == nullptr && params.p_ptr == nullptr
-        && params.softcap <= 0.f;
-}
 
 struct Bf16ScoreRangeScratch {
     float norms[12];
@@ -198,7 +293,7 @@ __device__ __forceinline__ bool classify_bf16_score_range(
     // abs(score) <= 88 and K * max(1, max_abs_V) < 2^32 keep FP32 sums below 2^120.
     // Excluding tiny nonzero V also keeps individual BF16 products in the normal FP32 range.
     const bool extended_range =
-        admissible && k_length >= kBf16ExtendedMinKeys && !has_tiny_v
+        admissible && !has_tiny_v
         && float(k_length) * fmaxf(1.f, vmax) < 0x1p32f;
     if (!extended_range || score_bound <= kBf16ExtendedScoreLimit || score_bound > 192.f) {
         return admissible && (score_bound <= kFixedShiftBaseScoreLimit
@@ -264,21 +359,22 @@ __device__ __forceinline__ bool classify_bf16_score_range(
     return !__syncthreads_or(!isfinite(max_abs_score) || max_abs_score * scale > kBf16ExtendedScoreLimit - 0.5f);
 }
 
-template<int HeadDim = 128, bool Is_fp16 = false, bool CheckLongRange = false, bool Is_causal = false, typename TensorQ, typename Params>
+template<typename Traits, bool Is_causal, typename TensorQ, typename Params, typename Binfo>
 __device__ __forceinline__ bool fixed_shift_cta_guard(
     TensorQ const& q, char* scratch, Params const& params,
-    int bidb, int bidh, int m_block, int actual_seqlen_k, int remaining_q) {
-    const FixedShiftWorkspaceLayout layout(params);
-    // The launcher allocates and fills per-tile BF16 score flags only on gfx936.
-#if defined(__gfx936__)
-    if constexpr (CheckLongRange) {
-        if (can_classify_bf16_score_range<HeadDim, Is_causal>(params)) {
-            // D256 stores retry flags between the K/V bounds and the score flags.
-            const auto* flags = static_cast<const float*>(params.oaccum_ptr) + layout.score_offset(HeadDim == 256);
-            return flags[(int64_t(bidb) * params.h + bidh) * layout.query_tiles + m_block] != 0.f;
-        }
+    int bidb, int bidh, int m_block, const Binfo& binfo) {
+    using Policy = FixedShiftPolicy<typename Traits::Element>;
+    if constexpr (Policy::kExtendedScores) {
+        return fixed_shift_bf16_flag<Traits, Is_causal>(params, bidb, bidh, m_block, binfo);
     }
-#endif
+    constexpr int HeadDim = Traits::kHeadDim;
+    const int actual_seqlen_k = binfo.actual_seqlen_k;
+    const int remaining_q = binfo.actual_seqlen_q - m_block * Traits::kBlockM;
+    // Bottom-right causal alignment: keep short prefixes on online softmax.
+    const int64_t first_visible = Is_causal ? int64_t(actual_seqlen_k) - remaining_q + 1 : actual_seqlen_k;
+    if (first_visible < Traits::kBlockN) return false;
+
+    const FixedShiftWorkspaceLayout layout(params);
     static_assert(decltype(size<0>(q))::value * decltype(size<2>(q))::value == HeadDim / 4,
                   "The Q fragment must contain one quarter of each row per lane");
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -343,9 +439,9 @@ __device__ __forceinline__ bool fixed_shift_cta_guard(
     const float log2_bound = unscaled_bound * fabsf(params.scale_softmax_log2);
     const float acc_bound = float(actual_seqlen_k) * 2.353852668370199854e17f
         * fmaxf(1.f, vmax);
-    // For FP16 leave headroom for normalized output rounding before converting O.
+    // Include inverted dropout in the FP16 output bound (p_dropout is the keep probability).
     const bool safe = actual_seqlen_k > 0 && isfinite(qmax) && isfinite(kmax) && isfinite(vmax)
-        && (!Is_fp16 || vmax <= 32768.f)
+        && (!Policy::kCheckPVRange || vmax <= 32768.f * params.p_dropout)
         && isfinite(unscaled_bound) && unscaled_bound < 2.1267646664908054e37f
         && isfinite(log2_bound) && log2_bound <= kFixedShiftBaseScoreLimit
         && isfinite(acc_bound) && acc_bound < 2.1267646664908054e37f;
@@ -2507,646 +2603,12 @@ inline __device__ void compute_attn_1rowblock_16x64_mla(const Params &params, co
 #endif
 }
 
-template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
-inline __device__ void compute_attn_1rowblock_16x64_prefetch_long_context(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
-
-    using Element = typename Kernel_traits::Element;
-    using ElementAccum = typename Kernel_traits::ElementAccum;
-    // using index_t = typename Kernel_traits::index_t;
-
-    // Shared memory.
-    extern __shared__ char smem_[];
-
-    // The thread index.
-    const int tidx = threadIdx.x;
-
-    constexpr int kBlockM = Kernel_traits::kBlockM;
-    constexpr int kBlockN = Kernel_traits::kBlockN;
-    constexpr int kHeadDim = Kernel_traits::kHeadDim;
-    constexpr int kHeadDimV = Kernel_traits::kHeadDimV;
-    constexpr int kNWarps = Kernel_traits::kNWarps;
-    // Maximun stage number is 8 - 1 = 7 since we have 4 tiles of K/V each, and minus 1 for the current tile.
-    // Here we use 6 to avoid introducing extra s_barrier instructions between LDS-load and DMA-transfer on the same stage.
-    constexpr int kStages = 6;
-
-    auto seed_offset = at::cuda::philox::unpack(params.philox_args);
-    flash::Dropout dropout(std::get<0>(seed_offset), std::get<1>(seed_offset), params.p_dropout_in_uint8_t,
-                           bidb, bidh, tidx, params.h);
-
-    // Save seed and offset for backward, before any early exiting. Otherwise the 0-th thread block might
-    // exit early and no one saves the rng states.
-    if (Is_dropout && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tidx == 0) {
-        params.rng_state[0] = std::get<0>(seed_offset);
-        params.rng_state[1] = std::get<1>(seed_offset);
-    }
-
-    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
-
-    const int n_block_min = !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
-    int n_block_max = hute::ceil_div(binfo.actual_seqlen_k, kBlockN);
-    if constexpr (Is_causal || Is_local) {
-        n_block_max = std::min(n_block_max, hute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
-    }
-    if ((Is_causal || Is_local || !Is_even_MN) && n_block_max <= n_block_min) {
-        Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr)
-                                              + binfo_o_offset),
-                                make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
-                                make_stride(params.o_row_stride, params.o_head_stride, _1{}));
-        Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDimV>>{},
-                              make_coord(m_block, 0));  // (kBlockM, kHeadDim)
-
-        Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
-
-        typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
-        auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
-        Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
-        Tensor tOrO = make_tensor<Element>(shape(tOgO));
-        clear(tOrO);
-        // Construct identity layout for sO
-        Tensor cO = make_identity_tensor(make_shape(size<0>(gO), size<1>(gO)));    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-        // Repeat the partitioning with identity layouts
-        Tensor tOcO = gmem_thr_copy_O.partition_D(cO);
-        Tensor tOpO = make_tensor<bool>(make_shape(size<2>(tOgO)));
-        if (!Is_even_K) {
-            #pragma unroll
-            for (int k = 0; k < size(tOpO); ++k) { tOpO(k) = get<1>(tOcO(0, 0, k)) < params.d_value; }
-        }
-        // Clear_OOB_K must be false since we don't want to write zeros to gmem
-        flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-            gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
-        );
-        #pragma unroll
-        for (int m = 0; m < size<1>(tOgO); ++m) {
-            const int row = get<0>(tOcO(0, m, 0));
-            if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
-        }
-        return;
-    }
-
-    const index_t row_offset_p = ((bidb * params.h + bidh) * params.seqlen_q_rounded
-        + m_block * kBlockM) * params.seqlen_k_rounded + (n_block_max - 1) * kBlockN;
-
-    Tensor mQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr)
-                                          + binfo_q_offset),
-                            make_shape(binfo.actual_seqlen_q, params.h, params.d),
-                            make_stride(params.q_row_stride, params.q_head_stride, _1{}));
-    Tensor gQ = local_tile(mQ(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
-                           make_coord(m_block, 0));  // (kBlockM, kHeadDim)
-
-    const index_t row_offset_k = binfo_k_offset + (bidh / params.h_h_k_ratio) * params.k_head_stride;
-    Tensor gK = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.k_ptr) + row_offset_k),
-                            Shape<Int<kBlockN>, Int<kHeadDim>>{},
-                            make_stride(params.k_row_stride, _1{}));
-
-    const index_t row_offset_v = binfo_v_offset + (bidh / params.h_h_k_ratio) * params.v_head_stride;
-    Tensor gV = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.v_ptr) + row_offset_v),
-                            Shape<Int<kBlockN>, Int<kHeadDimV>>{},
-                            make_stride(params.v_row_stride, _1{}));
-
-    Tensor gP = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.p_ptr) + row_offset_p),
-                            Shape<Int<kBlockM>, Int<kBlockN>>{},
-                            make_stride(params.seqlen_k_rounded, _1{}));
-
-    Tensor sK = make_tensor(make_smem_ptr(reinterpret_cast<Element *>(smem_)), typename Kernel_traits::SmemLayoutK{});
-    Tensor sV = make_tensor(sK.data() + size(sK), typename Kernel_traits::SmemLayoutV{});
-    Tensor sVt = make_tensor(sV.data(), typename Kernel_traits::SmemLayoutVtransposed{});
-    Tensor sVtSplit = make_tensor(sV.data(), typename Kernel_traits::SmemLayoutVtransSplit{});
-
-    typename Kernel_traits::TiledMma16x64  tiled_mma;
-    auto thr_mma = tiled_mma.get_thread_slice(tidx);
-    typename Kernel_traits::TiledMma16x32 tiled_mma_for_gemm1;
-    auto thr_mma_for_gemm1 = tiled_mma_for_gemm1.get_thread_slice(tidx);
-    Tensor tGrQ  = thr_mma.partition_fragment_A(gQ);                           // (MMA,MMA_M,MMA_K)
-    Tensor tSrK  = thr_mma.partition_fragment_B(gK);                           // (MMA,MMA_N,MMA_K)
-    Tensor tOrVt = thr_mma_for_gemm1.partition_fragment_B(sVt);                // (MMA, MMA_K,MMA_N)
-
-    Tensor tSgS  = thr_mma.partition_C(gP);
-
-    //
-    // Copy Atom retiling
-    //
-
-    auto gmem_tiled_copy_Q = make_tiled_copy_A(Copy_Atom<DefaultCopy, Element>{}, tiled_mma);
-    auto gmem_thr_copy_Q = gmem_tiled_copy_Q.get_thread_slice(tidx);
-    Tensor tSgQ = gmem_thr_copy_Q.partition_S(gQ);
-
-    // auto smem_tiled_copy_K = make_tiled_copy_B(Copy_Atom<GFX928_DS_READ_B128, Element>{}, tiled_mma);
-    auto smem_tiled_copy_K = make_tiled_copy_B(Copy_Atom<DefaultCopy, Element>{}, tiled_mma);
-    auto smem_thr_copy_K = smem_tiled_copy_K.get_thread_slice(tidx);
-    Tensor tSsK = smem_thr_copy_K.partition_S(sK);
-
-    auto smem_tiled_copy_V = make_tiled_copy_B(Copy_Atom<flash::hytlass_ext::GFX928_DS_READ_DS_M32x16_B16, Element>{}, tiled_mma_for_gemm1);
-    auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx);
-    Tensor tOsVt8x64 = smem_thr_copy_V.partition_S(sVtSplit);
-    Tensor tOsVt = make_tensor(tOsVt8x64.data(), convert_layout_B_rowcol_<_16x128, kHeadDimV/32>(tOsVt8x64.layout()));
-
-    // Construct identity layout for sQ and sK
-    Tensor cQ = make_identity_tensor(make_shape(size<0>(gQ), size<1>(gQ)));    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-
-    // Repeat the partitioning with identity layouts
-    Tensor tQcQ = gmem_thr_copy_Q.partition_S(cQ);       // (ACPY,ACPY_M,ACPY_K) -> (blk_m,blk_k)
-
-    // Allocate predicate tensors for k
-    Tensor tQpQ = make_tensor<bool>(make_shape(size<2>(tSgQ)));
-
-    // Set predicates for k bounds
-    if constexpr (!Is_even_K) {
-        #pragma unroll
-        for (int k = 0; k < size(tQpQ); ++k) { tQpQ(k) = get<1>(tQcQ(0, 0, k)) < params.d; }
-    }
-
-    // Prologue
-    flash::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_Q, tSgQ, tGrQ, tQcQ, tQpQ, binfo.actual_seqlen_q - m_block * kBlockM);
-
-    int n_block = n_block_max - 1;
-    // We don't need to clear the sK smem tiles since we'll mask out the scores anyway.
-    Tensor acc_o = partition_fragment_C(tiled_mma_for_gemm1, Shape<Int<kBlockM>, Int<kHeadDimV>>{});  // MMA, MMA_M, MMA_K
-    clear(acc_o);
-
-    flash::Softmax<size<1>(acc_o)> softmax;
-
-    const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
-    flash::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
-
-    constexpr int n_masking_steps = (!Is_causal && !Is_local)
-        ? 1
-        : ((Is_even_MN && Is_causal) ? hute::ceil_div(kBlockM, kBlockN) : hute::ceil_div(kBlockM, kBlockN) + 1);
-
-    constexpr int k0_loops = size<2>(tSsK);
-    constexpr int k1_loops = size<2>(tOsVt);
-    auto buffer_k = DmaBuffer<4, _64x32, Is_even_K>(gK.data().get(), sK.data().get(), (n_block_max - 1) * kBlockN * params.k_row_stride, params.k_row_stride, params.d);
-    auto buffer_v = DmaBuffer<4, _16x128, Is_even_K>(gV.data().get(), sV.data().get(), (n_block_max - 1) * kBlockN * params.v_row_stride, params.v_row_stride, params.d_value);
-    // Prefetch K0-K3/V0-V2, 7 stages in total.
-    buffer_k.template load<Is_even_MN>(0, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_k.template load<Is_even_MN>(1, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_k.template load<Is_even_MN>(2, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_k.template load<Is_even_MN>(3, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_v.template load<Is_even_MN>(0, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_v.template load<Is_even_MN>(1, binfo.actual_seqlen_k - n_block * kBlockN);
-    buffer_v.template load<Is_even_MN>(2, binfo.actual_seqlen_k - n_block * kBlockN);
-    Tensor tSrK_copy_view = smem_thr_copy_K.retile_D(tSrK);
-    Tensor tOrVt_copy_view = smem_thr_copy_V.retile_D(tOrVt);
-    // LDS load K0
-    s_waitcnt<kStages>();
-    hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), tSrK_copy_view(_, _, 0));
-#if 1
-    #pragma unroll
-    for (int masking_step = 0; masking_step < n_masking_steps; ++masking_step, --n_block) {
-        Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(acc_s_ori);
-
-        // Prefetch V3.
-        buffer_v.template load<Is_even_MN>(3, binfo.actual_seqlen_k - n_block * kBlockN);
-        if (n_block > n_block_min) {
-            buffer_k.offset(-kBlockN * params.k_row_stride);
-            buffer_v.offset(-kBlockN * params.v_row_stride);
-        }
-        // LDS load K1, MMA K0.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 1), tSrK_copy_view(_, _, 1));
-        hute::gemm(tiled_mma, tGrQ(_, _, 0), tSrK(_, _, 0), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K0.
-        buffer_k.template load</*Is_even_MN=*/true>(0);
-        // LDS load K2, MMA K1.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 2), tSrK_copy_view(_, _, 2));
-        hute::gemm(tiled_mma, tGrQ(_, _, 1), tSrK(_, _, 1), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K1.
-        buffer_k.template load</*Is_even_MN=*/true>(1);
-        // LDS load K3, MMA K2.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 3), tSrK_copy_view(_, _, 3));
-        hute::gemm(tiled_mma, tGrQ(_, _, 2), tSrK(_, _, 2), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K2.
-        buffer_k.template load</*Is_even_MN=*/true>(2);
-        // LDS load V0, MMA K3.
-        s_waitcnt<kStages>();
-        // The earliest used data is loaded the latest to reduce s_wait instructions
-        __ds_read_m32x16_row_col<1, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 0>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma, tGrQ(_, _, 3), tSrK(_, _, 3), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-
-
-        Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
-
-        #if 1
-        if constexpr (Is_softcap){
-            apply_softcap(acc_s, params.softcap);
-        }
-
-        {
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-            mask.template apply_mask_continuous<Is_causal, Is_even_MN>(
-                acc_s, n_block * kBlockN, row_idx_offset_, (kNWarps << 4)
-            );
-        }
-        
-        Tensor rP =
-            masking_step == 0
-            ? (softmax.template fast_softmax_rescale_o<Element, /*Is_first=*/true,  /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2))
-            : (softmax.template fast_softmax_rescale_o<Element, /*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2));
-        {   // dropout
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-
-            const int block_row_idx = row_idx_offset_;
-            const int block_col_idx = n_block * (kBlockN);
-            if constexpr (Return_softmax) {
-                Tensor rP_drop = make_fragment_like(rP);
-                hute::copy(rP, rP_drop);
-                if constexpr (kHeadDim==128){
-                    dropout.template apply_dropout_continuous_opt</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, m_block * kBlockM , block_col_idx, kNWarps * 16
-                    );
-                }else{
-                    dropout.template apply_dropout_continuous</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, block_row_idx, block_col_idx, kNWarps * 16
-                    );
-                }
-                Tensor rP_drop_back = make_tensor(rP_drop.data(), convert_layout_acc_back(rP_drop.layout()));
-                hute::copy(rP_drop_back, tSgS);
-                tSgS.data() = tSgS.data() + (-kBlockN);
-            }
-            if constexpr (Is_dropout) {
-                if constexpr (kHeadDim==128){
-                    dropout.apply_dropout_continuous_opt(rP, m_block * kBlockM , block_col_idx, kNWarps * 16);
-                }else{
-                    dropout.apply_dropout_continuous(rP, block_row_idx, block_col_idx, kNWarps * 16);
-                }
-            }
-        }
-
-        // Prefetch K3.
-        buffer_k.template load</*Is_even_MN=*/true>(3);
-        // LDS load V1, MMA V0.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 1>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 0), tOrVt(_, _, 0), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V0.
-        buffer_v.template load</*Is_even_MN=*/true>(0);
-        // LDS load V2, MMA V1.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 2>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 1), tOrVt(_, _, 1), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V1.
-        buffer_v.template load</*Is_even_MN=*/true>(1);
-        // LDS load V3, MMA V2.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 3>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 2), tOrVt(_, _, 2), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V2.
-        buffer_v.template load</*Is_even_MN=*/true>(2);
-        // LDS load K0, MMA V3.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), tSrK_copy_view(_, _, 0));
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 3), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-
-        if (n_masking_steps > 1 && n_block <= n_block_min) {
-            --n_block;
-            break;
-        }
-        #endif
-    }
-
-    #pragma unroll
-    for (; n_block > n_block_min; n_block--) {
-        Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(acc_s_ori);
-
-        // Prefetch V3.
-        buffer_v.template load</*Is_even_MN=*/true>(3);
-        buffer_k.offset(-kBlockN * params.k_row_stride);
-        buffer_v.offset(-kBlockN * params.v_row_stride);
-        // LDS load K1, MMA K0.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 1), tSrK_copy_view(_, _, 1));
-        hute::gemm(tiled_mma, tGrQ(_, _, 0), tSrK(_, _, 0), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K0.
-        buffer_k.template load</*Is_even_MN=*/true>(0);
-        // LDS load K2, MMA K1.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 2), tSrK_copy_view(_, _, 2));
-        hute::gemm(tiled_mma, tGrQ(_, _, 1), tSrK(_, _, 1), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K1.
-        buffer_k.template load</*Is_even_MN=*/true>(1);
-        // LDS load K3, MMA K2.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 3), tSrK_copy_view(_, _, 3));
-        hute::gemm(tiled_mma, tGrQ(_, _, 2), tSrK(_, _, 2), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch K2.
-        buffer_k.template load</*Is_even_MN=*/true>(2);
-        // LDS load V0, MMA K3.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 0>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma, tGrQ(_, _, 3), tSrK(_, _, 3), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-
-        Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
-
-        if constexpr (Is_softcap) {
-            apply_softcap(acc_s, params.softcap);
-        }
-
-        {
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-            mask.template apply_mask_continuous<false>(
-                acc_s, n_block * kBlockN, row_idx_offset_,  (kNWarps << 4)
-            );
-        }
-
-        Tensor rP = softmax.template fast_softmax_rescale_o<Element, /*Is_first=*/false, /*Check_inf=*/ Is_local>(acc_s, acc_o, params.scale_softmax_log2);
-
-        {   // dropout
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-
-            const int block_row_idx = row_idx_offset_;
-            const int block_col_idx = n_block * (kBlockN);
-            if constexpr (Return_softmax) {
-                Tensor rP_drop = make_fragment_like(rP);
-                hute::copy(rP, rP_drop);
-                if constexpr (kHeadDim==128){
-                    dropout.template apply_dropout_continuous_opt</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, m_block * kBlockM , block_col_idx, kNWarps * 16
-                    );
-                }else{
-                    dropout.template apply_dropout_continuous</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, block_row_idx, block_col_idx, kNWarps * 16
-                    );
-                }
-                Tensor rP_drop_back = make_tensor(rP_drop.data(), convert_layout_acc_back(rP_drop.layout()));
-                hute::copy(rP_drop_back, tSgS);
-                tSgS.data() = tSgS.data() + (-kBlockN);
-            }
-            if constexpr (Is_dropout) {
-                if constexpr (kHeadDim==128){
-                    dropout.apply_dropout_continuous_opt(rP, m_block * kBlockM , block_col_idx, kNWarps * 16);
-                }else{
-                    dropout.apply_dropout_continuous(rP, block_row_idx, block_col_idx, kNWarps * 16);
-                }
-            }
-        }
-
-        // Prefetch K3.
-        buffer_k.template load</*Is_even_MN=*/true>(3);
-        // LDS load V1, MMA V0.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 1>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 0), tOrVt(_, _, 0), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V0.
-        buffer_v.template load</*Is_even_MN=*/true>(0);
-        // LDS load V2, MMA V1.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 2>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 1), tOrVt(_, _, 1), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V1.
-        buffer_v.template load</*Is_even_MN=*/true>(1);
-        // LDS load V3, MMA V2.
-        s_waitcnt<kStages>();
-        __ds_read_m32x16_row_col<1, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 3>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 2), tOrVt(_, _, 2), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // Prefetch V2.
-        buffer_v.template load</*Is_even_MN=*/true>(2);
-        // LDS load K0, MMA V3.
-        s_waitcnt<kStages>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), tSrK_copy_view(_, _, 0));
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 3), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-    }
-    if (n_block >= n_block_min) {
-        Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(acc_s_ori);
-
-        // Prefetch V3.
-        buffer_v.template load</*Is_even_MN=*/true>(3);
-        // LDS load K1, MMA K0.
-        s_waitcnt<6>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 1), tSrK_copy_view(_, _, 1));
-        hute::gemm(tiled_mma, tGrQ(_, _, 0), tSrK(_, _, 0), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // LDS load K2, MMA K1.
-        s_waitcnt<5>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 2), tSrK_copy_view(_, _, 2));
-        hute::gemm(tiled_mma, tGrQ(_, _, 1), tSrK(_, _, 1), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // LDS load K3, MMA K2.
-        s_waitcnt<4>();
-        hute::copy(smem_tiled_copy_K, tSsK(_, _, 3), tSrK_copy_view(_, _, 3));
-        hute::gemm(tiled_mma, tGrQ(_, _, 2), tSrK(_, _, 2), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-        // LDS load V0, MMA K3.
-        s_waitcnt<3>();
-        __ds_read_m32x16_row_col<1, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 0>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 0>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma, tGrQ(_, _, 3), tSrK(_, _, 3), acc_s_ori);
-        __builtin_amdgcn_sched_barrier(0);
-
-        Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
-
-        if constexpr (Is_softcap) {
-            apply_softcap(acc_s, params.softcap);
-        }
-
-        {
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-            mask.template apply_mask_continuous<false>(
-                acc_s, n_block * kBlockN, row_idx_offset_,  (kNWarps << 4)
-            );
-        }
-
-        Tensor rP = softmax.template fast_softmax_rescale_o<Element, /*Is_first=*/false, /*Check_inf=*/ Is_local>(acc_s, acc_o, params.scale_softmax_log2);
-
-        {   // dropout
-            const int wave_id = (tidx >> 6);
-            const int wave_id_to_row_block_id = wave_id;
-            const int warp_row_stride = 16;
-            const int row_idx_offset_in_block = (tidx & (warp_row_stride - 1)) + (wave_id_to_row_block_id << 4);
-            const int row_idx_offset_ = m_block * kBlockM + row_idx_offset_in_block;
-
-            const int block_row_idx = row_idx_offset_;
-            const int block_col_idx = n_block * (kBlockN);
-            if constexpr (Return_softmax) {
-                Tensor rP_drop = make_fragment_like(rP);
-                hute::copy(rP, rP_drop);
-                if constexpr (kHeadDim==128){
-                    dropout.template apply_dropout_continuous_opt</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, m_block * kBlockM , block_col_idx, kNWarps * 16
-                    );
-                }else{
-                    dropout.template apply_dropout_continuous</*encode_dropout_in_sign_bit=*/true>(
-                        rP_drop, block_row_idx, block_col_idx, kNWarps * 16
-                    );
-                }
-                Tensor rP_drop_back = make_tensor(rP_drop.data(), convert_layout_acc_back(rP_drop.layout()));
-                hute::copy(rP_drop_back, tSgS);
-                tSgS.data() = tSgS.data() + (-kBlockN);
-            }
-            if constexpr (Is_dropout) {
-                if constexpr (kHeadDim==128){
-                    dropout.apply_dropout_continuous_opt(rP, m_block * kBlockM , block_col_idx, kNWarps * 16);
-                }else{
-                    dropout.apply_dropout_continuous(rP, block_row_idx, block_col_idx, kNWarps * 16);
-                }
-            }
-        }
-
-        // LDS load V1, MMA V0.
-        s_waitcnt<2>();
-        __ds_read_m32x16_row_col<1, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 1>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 1>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 0), tOrVt(_, _, 0), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // LDS load V2, MMA V1.
-        s_waitcnt<1>();
-        __ds_read_m32x16_row_col<1, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 2>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 2>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 1), tOrVt(_, _, 1), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // LDS load V3, MMA V2.
-        s_waitcnt<0>();
-        __ds_read_m32x16_row_col<1, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<2, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<3, 3>(tOsVt, tOrVt_copy_view);
-        __ds_read_m32x16_row_col<0, 3>(tOsVt, tOrVt_copy_view);
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 2), tOrVt(_, _, 2), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-        // MMA V3.
-        hute::gemm(tiled_mma_for_gemm1, rP(_, _, 3), tOrVt(_, _, 3), acc_o);
-        __builtin_amdgcn_sched_barrier(0);
-    }
-
-    // Epilogue
-
-    // ★ Attention Sinks: conditional normalize (direct global memory load) ★
-    typename decltype(softmax)::TensorT lse;
-    if (params.s_aux_ptr != nullptr) {
-        using TensorT = typename decltype(softmax)::TensorT;
-        TensorT tSrS_aux;
-        // Load s_aux directly from global memory (no shared-memory staging).
-        float s_aux_val = static_cast<float>(reinterpret_cast<Element const*>(params.s_aux_ptr)[bidh]);
-        #pragma unroll
-        for (int mi = 0; mi < size(tSrS_aux); ++mi) {
-            tSrS_aux(mi) = s_aux_val;
-        }
-        lse = softmax.template fast_normalize_softmax_lse_with_sinks<Element, Is_dropout>(
-            acc_o, tSrS_aux, params.scale_softmax, params.scale_softmax_log2, params.rp_dropout);
-    } else {
-        lse = softmax.template fast_normalize_softmax_lse<Element, Is_dropout>(acc_o, params.scale_softmax, params.rp_dropout);
-    }
-
-    Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr) + binfo_o_offset),
-                            make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
-                            make_stride(params.o_row_stride, params.o_head_stride, _1{}));
-    Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDimV>>{},
-                           make_coord(m_block, 0));  // (kBlockM, kHeadDim)
-    Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
-
-    Tensor caccO = make_identity_tensor(Shape<Int<kBlockM>, Int<kHeadDimV>>{});    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-    Tensor taccOcO = thr_mma.partition_C(caccO);                           // (MMA,MMA_M,MMA_K)
-    if (get<1>(taccOcO(0)) == 0) {
-        #pragma unroll
-        for (int mi = 0; mi < size(lse); ++mi) {
-            const int row = get<0>(taccOcO(0, mi, 0));
-            if (row < binfo.actual_seqlen_q - m_block * kBlockM) { gLSE(row) = lse(mi); }
-        }
-    }
-
-    int row, col;
-    const int warpId = tidx / 64;
-    const int laneId = tidx % 64;
-    #pragma unroll
-    for (int mi = 0; mi < size<1>(acc_o); ++mi) {
-        row = (mi*kNWarps + warpId) * 16 + (laneId % 16);
-        if (Is_even_MN || row < binfo.actual_seqlen_q - m_block * kBlockM) {
-            #pragma unroll
-            for (int ni = 0; ni < size<2>(acc_o); ++ni) {
-                col = (laneId / 16) + ni * 32;
-                #pragma unroll
-                for (int ei = 0; ei < size<0>(acc_o); ++ei) {
-                    // wangaq debug
-                    // if(thread(0, 0)) {
-                    //     printf("mi:%d ni:%d ei:%d row:%d col:%d acc_o:%.4f\n",
-                    //     mi, ni, ei, row, col, acc_o(ei, mi, ni));
-                    // }
-                    if (Is_even_K || col < params.d_value) {
-                        gO(row, col) = flash::convert_type<Element>(acc_o(ei, mi, ni));
-                    }
-                    //  else
-                    //     gO(row, col) = Element(0.0);
-                    col += 4;
-                }
-            }
-        }
-    }
-#endif
-}
-
-
 #define S_WAITCNT asm volatile("s_waitcnt vmcnt(3) \n s_barrier")
 #define S_BARRIER asm volatile("s_barrier")
+// False means the whole CTA must recompute this tile with online softmax.
+// Empty tiles are already complete; never publish a guarded result on failure.
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
-inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
+inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     // using index_t = typename Kernel_traits::index_t;
@@ -3175,21 +2637,14 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         params.rng_state[1] = std::get<1>(seed_offset);
     }
 
-    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return true;
 
     constexpr bool kPlainD128 = kHeadDim == 128
-        && Is_even_K && !Is_dropout && !Is_local
+        && Is_even_K && (!Is_dropout || fixed_shift_guard_traits<Kernel_traits>::value) && !Is_local
         && !Has_alibi && !Is_softcap && !Return_softmax ;
     constexpr bool kFixedShiftGuard = fixed_shift_guard_traits<Kernel_traits>::value && kPlainD128;
-    constexpr bool kFp16Guard = kFixedShiftGuard && std::is_same_v<Element, hytlass::half_t>;
-    constexpr bool kFixedShiftRetry = fixed_shift_retry_traits<Kernel_traits>::value && kPlainD128;
-    float* retry = nullptr;
-    if constexpr (kFp16Guard || kFixedShiftRetry) {
-        retry = fixed_shift_retry_flag(params);
-        if constexpr (kFixedShiftRetry) {
-            if (*retry == 0.f) return;
-        }
-    }
+    constexpr bool kEarlyGuard = kFixedShiftGuard && kEarlyBf16Guard<Element, Is_dropout>;
+    constexpr bool kPack936 = kEarlyGuard && kIsGfx936;
 
     const int n_block_min = !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
     int n_block_max = hute::ceil_div(binfo.actual_seqlen_k, kBlockN);
@@ -3197,9 +2652,6 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         n_block_max = std::min(n_block_max, hute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
     }
     if ((Is_causal || Is_local || !Is_even_MN) && n_block_max <= n_block_min) {
-        if constexpr (kFp16Guard) {
-            if (tidx == 0) *retry = 0.f;
-        }
         Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr)
                                               + binfo_o_offset),
                                 make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
@@ -3232,7 +2684,18 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
             const int row = get<0>(tOcO(0, m, 0));
             if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
         }
-        return;
+        return true;
+    }
+
+    if constexpr (kEarlyGuard) {
+        if (!fixed_shift_bf16_flag<Kernel_traits, Is_causal>(params, bidb, bidh, m_block, binfo)) {
+            using Online = typename Kernel_traits::FixedShiftFallbackTraits;
+            static_assert(!fixed_shift_guard_traits<Online>::value);
+            return flash::compute_attn_1rowblock_16x64_prefetch<Online, Is_dropout, Is_causal,
+                Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(
+                    params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset,
+                    binfo_o_offset, binfo);
+        }
     }
 
     const index_t row_offset_p = ((bidb * params.h + bidh) * params.seqlen_q_rounded
@@ -3325,35 +2788,163 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
     flash::Softmax<size<1>(acc_o), kSkipIdentityRescale, kFixedShiftGuard> softmax;
     static_assert(!kFixedShiftGuard || (kBlockM == 128
                   && kHeadDimV == 128 && kNWarps == 4 && kBlockN == 64 && kStages == 3));
-    if constexpr (kFixedShiftGuard) {
-        // Bottom-right causal alignment gives this many keys to the first row.
-        // Preserve the online-softmax rounding for short visible prefixes.
-        const int64_t first_visible = int64_t(m_block) * kBlockM
-            + binfo.actual_seqlen_k - binfo.actual_seqlen_q + 1;
-        const bool short_prefix = Is_causal ? first_visible < kBlockN
-            : (kFp16Guard && binfo.actual_seqlen_k < kBlockN);
-        constexpr bool kCheckBf16ScoreRange = std::is_same_v<Element, hytlass::bfloat16_t>;
-        if (short_prefix
-            || !fixed_shift_cta_guard<kHeadDim, kFp16Guard, kCheckBf16ScoreRange, Is_causal>(
-                tGrQ, smem_, params, bidb, bidh, m_block, binfo.actual_seqlen_k,
-                binfo.actual_seqlen_q - m_block * kBlockM)) {
-            if constexpr (kFp16Guard) {
-                if (tidx == 0) *retry = 1.f;
-            } else {
-                // This is a distinct, untagged V3 instantiation. Its constexpr
-                // guard is false, so this call graph is acyclic. No K DMA has
-                // started; reloading Q on the uncommon fallback is safe.
-                using Fallback = typename Kernel_traits::FixedShiftFallbackTraits;
-                static_assert(!fixed_shift_guard_traits<Fallback>::value);
-                flash::compute_attn_1rowblock_16x64_prefetch<Fallback, Is_dropout, Is_causal,
-                    Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(
-                        params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset,
-                        binfo_v_offset, binfo_o_offset, binfo);
-            }
-            return;
+    if constexpr (kFixedShiftGuard && !kEarlyGuard) {
+        if (!fixed_shift_cta_guard<Kernel_traits, Is_causal>(tGrQ, smem_, params, bidb, bidh, m_block, binfo)) {
+            return false;
         }
     }
 
+    constexpr bool kDirect = kFixedShiftGuard && Is_even_MN && !Is_causal;
+    auto run_pipeline = [&]() {
+      if constexpr (kFixedShiftGuard) {
+        static_assert(size<2>(tSsK) == 4 && size<2>(tOsVt) == 4);
+        // Offsets are relative to each sequence, not to the entire packed buffer.
+        const int ks = kDirect ? kHeadDim : int(params.k_row_stride);
+        const int vs = kDirect ? kHeadDimV : int(params.v_row_stride);
+        const int start_k = n_block * kBlockN * ks, start_v = n_block * kBlockN * vs;
+        DmaBuffer<4, _64x32, true> keys(gK.data().get() - start_k, sK.data().get(), start_k, ks);
+        DmaBuffer<4, _16x128, true> values(gV.data().get() - start_v, sV.data().get(), start_v, vs);
+        Tensor kr = smem_thr_copy_K.retile_D(tSrK);
+        Tensor vr = smem_thr_copy_V.retile_D(tOrVt);
+        // The shared epilogue stores pairs of adjacent output columns.
+        // Use the same transposed register layout as the generic PV path.
+        auto read_v = [&](auto stage) {
+            constexpr int i = decltype(stage)::value;
+            __ds_read_m32x16_row_col_alt<0, i>(tOsVt, vr);
+            __ds_read_m32x16_row_col_alt<1, i>(tOsVt, vr);
+            __ds_read_m32x16_row_col_alt<2, i>(tOsVt, vr);
+            __ds_read_m32x16_row_col_alt<3, i>(tOsVt, vr);
+        };
+        // The masked prologue already issued K0..2 for the next complete tile.
+        if constexpr (kDirect) {
+            keys.template load<true>(0);
+            keys.template load<true>(1);
+            keys.template load<true>(2);
+        }
+        fixed_shift_advance_stage<2>();
+        hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), kr(_, _, 0));
+        keys.template load<true>(3);
+
+        // Each MMA consumes a register fragment while the next fragment is
+        // read from LDS and a future tile replaces the consumed LDS slice.
+        auto step = [&](auto first, auto next) {
+            constexpr bool has_next = decltype(next)::value;
+            Tensor scores = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
+            clear(scores);
+            #pragma unroll
+            for (int i = 0; i < 3; ++i) {
+                fixed_shift_advance_stage<2>();
+                if (i == 0) __builtin_amdgcn_s_setprio(2);
+                values.template load<true>(i);
+                hute::copy(smem_tiled_copy_K, tSsK(_, _, i + 1), kr(_, _, i + 1));
+                hute::gemm(tiled_mma, tGrQ(_, _, i), tSrK(_, _, i), scores);
+            }
+            fixed_shift_advance_stage<2>();
+            values.template load<true>(3);
+            read_v(Int<0>{});
+            Tensor acc_s = make_tensor(scores.data(), convert_layout_acc(scores.layout()));
+            auto advance_v = [&]() {
+                __builtin_amdgcn_s_setprio(0);
+                fixed_shift_advance_stage<2>();
+                if constexpr (has_next) {
+                    keys.offset(-kBlockN * ks);
+                    values.offset(-kBlockN * vs);
+                    keys.template load<true>(0);
+                }
+                read_v(Int<1>{});
+            };
+            auto probabilities = [&]() {
+                if constexpr (!decltype(first)::value && has_next) {
+                    Tensor rc = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
+                    Tensor packed = make_tensor<Element>(layout(acc_s));
+                    Tensor prc = make_tensor(packed.data(), rc.layout());
+                    hute::gemm(tiled_mma, tGrQ(_, 0, 3), tSrK(_, 0, 3), scores(_, 0, 0));
+                    d128_exp_row<0, kPack936>(rc, prc, softmax.row_sum, params.scale_softmax_log2);
+                    advance_v();
+                    hute::gemm(tiled_mma, tGrQ(_, 1, 3), tSrK(_, 0, 3), scores(_, 1, 0));
+                    d128_exp_row<1, kPack936>(rc, prc, softmax.row_sum, params.scale_softmax_log2);
+                    return packed;
+                } else {
+                    hute::gemm(tiled_mma, tGrQ(_, _, 3), tSrK(_, _, 3), scores);
+                    advance_v();
+                    softmax.template softmax_rescale_o<decltype(first)::value, false>(acc_s, acc_o, params.scale_softmax_log2);
+                    return flash::convert_type<Element>(acc_s);
+                }
+            };
+            Tensor p = probabilities();
+            if constexpr (Is_dropout) {
+                // Mask only PV, using the current score tile, not the prefetched K/V tile.
+                dropout.apply_dropout_continuous_opt(p, m_block * kBlockM, n_block * kBlockN, kNWarps * 16);
+            }
+            __builtin_amdgcn_s_setprio(1);
+            if constexpr (!decltype(first)::value && has_next) {
+                // Move the transition earlier, after all reads of the old LDS
+                // slice. Remaining columns consume only the resident fragments.
+                auto pv_slice = [&](auto k, auto n) {
+                    #pragma unroll
+                    for (int m = 0; m < 2; ++m) {
+                        hute::gemm(tiled_mma_for_gemm1, p(_,m,k), tOrVt(_,n,k), acc_o(_,m,n));
+                    }
+                };
+                pv_slice(Int<0>{}, Int<0>{});
+                pv_slice(Int<0>{}, Int<1>{});
+                fixed_shift_advance_stage<2>();
+                keys.template load<true>(1);
+                __ds_read_m32x16_row_col_alt<0, 2>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<1, 2>(tOsVt, vr);
+                pv_slice(Int<0>{}, Int<2>{});
+                __ds_read_m32x16_row_col_alt<2, 2>(tOsVt, vr);
+                pv_slice(Int<0>{}, Int<3>{});
+                __ds_read_m32x16_row_col_alt<3, 2>(tOsVt, vr);
+                pv_slice(Int<1>{}, Int<0>{});
+                pv_slice(Int<1>{}, Int<1>{});
+                pv_slice(Int<1>{}, Int<2>{});
+                fixed_shift_advance_stage<2>();
+                keys.template load<true>(2);
+                __ds_read_m32x16_row_col_alt<0, 3>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<1, 3>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<2, 3>(tOsVt, vr);
+                pv_slice(Int<1>{}, Int<3>{});
+                __ds_read_m32x16_row_col_alt<3, 3>(tOsVt, vr);
+                pv_slice(Int<2>{}, Int<0>{});
+                pv_slice(Int<2>{}, Int<1>{});
+                pv_slice(Int<2>{}, Int<2>{});
+                fixed_shift_advance_stage<2>();
+                hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), kr(_, _, 0));
+                pv_slice(Int<2>{}, Int<3>{});
+                keys.template load<true>(3);
+            } else {
+                hute::gemm(tiled_mma_for_gemm1, p(_, _, 0), tOrVt(_, _, 0), acc_o);
+                fixed_shift_advance_stage<has_next ? 2 : 1>();
+                if constexpr (has_next) keys.template load<true>(1);
+                read_v(Int<2>{});
+                hute::gemm(tiled_mma_for_gemm1, p(_, _, 1), tOrVt(_, _, 1), acc_o);
+                fixed_shift_advance_stage<has_next ? 2 : 0>();
+                if constexpr (has_next) keys.template load<true>(2);
+                read_v(Int<3>{});
+                hute::gemm(tiled_mma_for_gemm1, p(_, _, 2), tOrVt(_, _, 2), acc_o);
+                if constexpr (has_next) {
+                    fixed_shift_advance_stage<2>();
+                    hute::copy(smem_tiled_copy_K, tSsK(_, _, 0), kr(_, _, 0));
+                    keys.template load<true>(3);
+                }
+            }
+            hute::gemm(tiled_mma_for_gemm1, p(_, _, 3), tOrVt(_, _, 3), acc_o);
+        };
+        // Only the aligned fixed-length entry has not initialized row_sum.
+        if constexpr (kDirect) {
+            step(Int<1>{}, Int<1>{});
+            --n_block;
+        }
+        #pragma unroll 1
+        for (; n_block > 0; --n_block) step(Int<0>{}, Int<1>{});
+        step(Int<0>{}, Int<0>{});
+        __builtin_amdgcn_s_setprio(0);
+      }
+    };
+    if constexpr (kDirect) {
+        run_pipeline();
+    } else {
     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
     flash::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
 
@@ -3482,6 +3073,10 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         #endif
     }
 
+    if constexpr (kFixedShiftGuard) {
+        // Short sequences and the first causal CTAs can end in the prologue.
+        if (n_block >= 0) run_pipeline();
+    } else {
     #pragma unroll
     for (; n_block >= n_block_min; n_block--) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
@@ -3611,13 +3206,16 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         }
     }
 
+    } // generic steady state
+    } // masked entry
+
     // Epilogue
 
-    if constexpr (kFp16Guard) {
-        const bool needs_retry = !fixed_shift_fp16_probabilities_safe<Is_causal, kBlockM>(
-            softmax.row_sum, m_block, binfo.actual_seqlen_q, binfo.actual_seqlen_k);
-        if (tidx == 0) *retry = float(needs_retry);
-        if (needs_retry) return;
+    if constexpr (kFixedShiftGuard && FixedShiftPolicy<Element>::kCheckPVRange) {
+        if (!fixed_shift_fp16_probabilities_safe<Is_causal, kBlockM>(
+                softmax.row_sum, m_block, binfo.actual_seqlen_q, binfo.actual_seqlen_k)) {
+            return false;
+        }
     }
 
     // ★ Attention Sinks: conditional normalize (direct global memory load) ★
@@ -3683,7 +3281,7 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
                             *(result_type*)(&gO(row, col)) = res;
                             col += 8;
                         }
-                    } else if (ei == 0) {
+                    } else if (ei == 0){
                         col = (laneId / 16) * 2 + ni * 32;
                         if (col < params.d_value) {
                             using result_type = hytlass::Array<Element, 2>;
@@ -3692,7 +3290,7 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
                                 result_type res;
                                 res[0] = flash::convert_type<Element>(acc_o(ei, mi, ni));
                                 res[1] = flash::convert_type<Element>(acc_o(ei + 4, mi, ni));
-                                if (col < params.d_value) *(result_type*)(&gO(row, col)) = res;
+                                 if (col < params.d_value)*(result_type*)(&gO(row, col)) = res;
                                 col += 8;
                             }
                         }
@@ -3706,378 +3304,8 @@ inline __device__ void compute_attn_1rowblock_16x64_prefetch(const Params &param
         }
     } 
 #endif
+    return true;
 }
-
-template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
-inline __device__ void compute_attn_1rowblock_128x128_prefetch_fp8(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
-
-    using Element = typename Kernel_traits::Element;
-    using ElementOUT = typename Kernel_traits::ElementO;
-    using ElementAccum = typename Kernel_traits::ElementAccum;
-    // using index_t = typename Kernel_traits::index_t;
-
-    // Shared memory.
-    extern __shared__ char smem_[];
-
-    // The thread index.
-    const int tidx = threadIdx.x;
-
-    constexpr int kBlockM = Kernel_traits::kBlockM;
-    constexpr int kBlockN = Kernel_traits::kBlockN;
-    constexpr int kLoadN = 64;
-    constexpr int kHeadDim = Kernel_traits::kHeadDim;
-    constexpr int kHeadDimV = Kernel_traits::kHeadDimV;
-    constexpr int kNWarps = Kernel_traits::kNWarps;
-
-    auto seed_offset = at::cuda::philox::unpack(params.philox_args);
-    flash::Dropout dropout(std::get<0>(seed_offset), std::get<1>(seed_offset), params.p_dropout_in_uint8_t,
-                           bidb, bidh, tidx, params.h);
-
-    // Save seed and offset for backward, before any early exiting. Otherwise the 0-th thread block might
-    // exit early and no one saves the rng states.
-    if (Is_dropout && blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && tidx == 0) {
-        params.rng_state[0] = std::get<0>(seed_offset);
-        params.rng_state[1] = std::get<1>(seed_offset);
-    }
-
-    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
-
-    const int n_block_min = !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
-    int n_block_max = hute::ceil_div(binfo.actual_seqlen_k, kBlockN);
-    if constexpr (Is_causal || Is_local) {
-        n_block_max = std::min(n_block_max, hute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
-    }
-    if ((Is_causal || Is_local || !Is_even_MN) && n_block_max <= n_block_min) {
-        Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<ElementOUT*>(params.o_ptr)
-                                              + binfo_o_offset),
-                                make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
-                                make_stride(params.o_row_stride, params.o_head_stride, _1{}));
-        Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDimV>>{},
-                              make_coord(m_block, 0));  // (kBlockM, kHeadDim)
-
-        Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
-
-        typename Kernel_traits::GmemTiledCopyO gmem_tiled_copy_O;
-        auto gmem_thr_copy_O = gmem_tiled_copy_O.get_thread_slice(tidx);
-        Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
-        Tensor tOrO = make_tensor<ElementOUT>(shape(tOgO));
-        clear(tOrO);
-        // Construct identity layout for sO
-        Tensor cO = make_identity_tensor(make_shape(size<0>(gO), size<1>(gO)));    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-        // Repeat the partitioning with identity layouts
-        Tensor tOcO = gmem_thr_copy_O.partition_D(cO);
-        Tensor tOpO = make_tensor<bool>(make_shape(size<2>(tOgO)));
-        if (!Is_even_K) {
-            #pragma unroll
-            for (int k = 0; k < size(tOpO); ++k) { tOpO(k) = get<1>(tOcO(0, 0, k)) < params.d_value; }
-        }
-        // Clear_OOB_K must be false since we don't want to write zeros to gmem
-        flash::copy<Is_even_MN, Is_even_K, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-            gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, binfo.actual_seqlen_q - m_block * kBlockM
-        );
-        #pragma unroll
-        for (int m = 0; m < size<1>(tOgO); ++m) {
-            const int row = get<0>(tOcO(0, m, 0));
-            if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
-        }
-        return;
-    }
-
-    const index_t row_offset_p = ((bidb * params.h + bidh) * params.seqlen_q_rounded
-        + m_block * kBlockM) * params.seqlen_k_rounded + (n_block_max - 1) * kBlockN;
-
-    Tensor mQ = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.q_ptr)
-                                          + binfo_q_offset),
-                            make_shape(binfo.actual_seqlen_q, params.h, params.d),
-                            make_stride(params.q_row_stride, params.q_head_stride, _1{}));
-    Tensor gQ = local_tile(mQ(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDim>>{},
-                           make_coord(m_block, 0));  // (kBlockM, kHeadDim)128,128
-
-    const index_t row_offset_k = binfo_k_offset + (n_block_max - 1) * kBlockN * params.k_row_stride 
-                                + (bidh / params.h_h_k_ratio) * params.k_head_stride;
-    Tensor gK = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.k_ptr) + row_offset_k),
-                            Shape<Int<kLoadN>, Int<kHeadDim>>{},
-                            make_stride(params.k_row_stride, _1{}));//64,128
-
-    const index_t row_offset_v = binfo_v_offset + (n_block_max - 1) * kBlockN * params.v_row_stride 
-                                + (bidh / params.h_h_k_ratio) * params.v_head_stride;
-    Tensor gV = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.v_ptr) + row_offset_v),
-                            Shape<Int<kLoadN>, Int<kHeadDimV>>{},
-                            make_stride(params.v_row_stride, _1{}));
-
-    Tensor gP = make_tensor(make_gmem_ptr(reinterpret_cast<Element *>(params.p_ptr) + row_offset_p),
-                            Shape<Int<kBlockM>, Int<kBlockN>>{},
-                            make_stride(params.seqlen_k_rounded, _1{}));
-    
-    Tensor sK = make_tensor(make_smem_ptr(reinterpret_cast<Element *>(smem_)),
-                            typename Kernel_traits::SmemLayoutKV{});
-    Tensor sV = make_tensor(sK.data(), typename Kernel_traits::SmemLayoutV{});
-    Tensor sVt = make_tensor(sV.data(), typename Kernel_traits::SmemLayoutVtransposed{});
-    // Tensor sVtSplit = make_tensor(sV.data(), typename Kernel_traits::SmemLayoutVtransSplit{});
-
-    typename Kernel_traits::TiledMma16x64  tiled_mma;
-    auto thr_mma = tiled_mma.get_thread_slice(tidx);
-    typename Kernel_traits::TiledMma16x32 tiled_mma_for_gemm1;
-    auto thr_mma_for_gemm1 = tiled_mma_for_gemm1.get_thread_slice(tidx);
-    Tensor tGrQ  = thr_mma.partition_fragment_A(gQ);                           // (MMA,MMA_M,MMA_K)
-    Tensor tSrK  = thr_mma.partition_fragment_B(gK);                           // (MMA,MMA_N,MMA_K)
-    Tensor tOrVt = thr_mma_for_gemm1.partition_fragment_B(sVt);                // (MMA, MMA_K,MMA_N)
-
-    Tensor tSgS  = thr_mma.partition_C(gP);
-   
-    //
-    // Copy Atom retiling
-    //
-
-    auto gmem_tiled_copy_Q = make_tiled_copy_A(Copy_Atom<DefaultCopy, Element>{}, tiled_mma);
-    auto gmem_thr_copy_Q = gmem_tiled_copy_Q.get_thread_slice(tidx);
-    Tensor tSgQ = gmem_thr_copy_Q.partition_S(gQ);
-
-    // auto smem_tiled_copy_K = make_tiled_copy_B(Copy_Atom<GFX928_DS_READ_B128, Element>{}, tiled_mma);
-    auto smem_tiled_copy_K = make_tiled_copy_B(Copy_Atom<DefaultCopy, Element>{}, tiled_mma);
-    auto smem_thr_copy_K = smem_tiled_copy_K.get_thread_slice(tidx);
-
-    typename Kernel_traits::TiledMma16x64BLayout tiled_mma_BLayout;
-    auto smem_tiled_copy_BLayout = make_tiled_copy_B(Copy_Atom<DefaultCopy, Element>{}, tiled_mma_BLayout);
-    auto smem_thr_copy_BLayout = smem_tiled_copy_BLayout.get_thread_slice(tidx);
-    Tensor sKtemp = make_tensor(sK.data(), typename Kernel_traits::SmemLayoutK{});
-    Tensor tSsKBLayout = smem_thr_copy_BLayout.partition_S(sKtemp);
-    Tensor tSsK = make_tensor(tSsKBLayout.data(), convert_layout_B_rowcol_fp8<_64x64, 128/64>(tSsKBLayout.layout()));
-
-    auto smem_tiled_copy_V = make_tiled_copy_B(Copy_Atom<flash::hytlass_ext::GFX928_DS_READ_DS_M32x32_B8, Element>{}, tiled_mma_for_gemm1);
-    auto smem_thr_copy_V = smem_tiled_copy_V.get_thread_slice(tidx);
-    Tensor tOsVt8x64 = smem_thr_copy_V.partition_S(sVt);
-    Tensor tOsVt = make_tensor(tOsVt8x64.data(), convert_layout_B_rowcol_fp8<_32x128>(tOsVt8x64.layout()));
-
-    // Construct identity layout for sQ and sK
-    Tensor cQ = make_identity_tensor(make_shape(size<0>(gQ), size<1>(gQ)));    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-
-    // Repeat the partitioning with identity layouts
-    Tensor tQcQ = gmem_thr_copy_Q.partition_S(cQ);       // (ACPY,ACPY_M,ACPY_K) -> (blk_m,blk_k)
-
-    // Allocate predicate tensors for k
-    Tensor tQpQ = make_tensor<bool>(make_shape(size<2>(tSgQ)));
-
-    // Set predicates for k bounds
-    if constexpr (!Is_even_K) {
-        #pragma unroll
-        for (int k = 0; k < size(tQpQ); ++k) { tQpQ(k) = get<1>(tQcQ(0, 0, k)) < params.d; }
-    }
-
-    // Prologue
-    flash::copy<Is_even_MN, Is_even_K>(gmem_tiled_copy_Q, tSgQ, tGrQ, tQcQ, tQpQ, binfo.actual_seqlen_q - m_block * kBlockM);
-    
-    int n_block = n_block_max - 1;
-    // We don't need to clear the sK smem tiles since we'll mask out the scores anyway.
-    Tensor acc_o = partition_fragment_C(tiled_mma_for_gemm1, Shape<Int<kBlockM>, Int<kHeadDimV>>{});  // MMA, MMA_M, MMA_K
-    clear(acc_o);
-
-    constexpr bool kSkipIdentityRescale = kBlockM == 128 && Is_even_K
-        && !Is_dropout && !Return_softmax && !Has_alibi && !Is_softcap && !Is_local;
-
-    // Skip identity rescaling while keeping the original FP8 sum order.
-    flash::Softmax<size<1>(acc_o), /*SkipIdentityRescale=*/kSkipIdentityRescale,
-                   /*FixedShiftGuard=*/false, /*RescaleRowwise=*/false,
-                   /*UseGenericSmSchedule=*/false> softmax;
-
-    const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
-    flash::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
-
-    float q_descale = params.q_descale_ptr == nullptr ? 1.0f : params.q_descale_ptr[bidb * params.q_descale_batch_stride + bidh * params.q_descale_head_stride];
-    float k_descale = params.k_descale_ptr == nullptr ? 1.0f : params.k_descale_ptr[bidb * params.k_descale_batch_stride + bidh * params.k_descale_head_stride];
-    float v_descale = params.v_descale_ptr == nullptr ? 1.0f : params.v_descale_ptr[bidb * params.v_descale_batch_stride + bidh * params.v_descale_head_stride];
-
-    float scale_softmax_log2 = params.scale_softmax_log2*q_descale*k_descale;
-    float scale_softmax = params.scale_softmax*q_descale*k_descale;
-
-    Tensor tCrK_copy_view = smem_thr_copy_K.retile_D(tSrK);
-    Tensor tOrVt_copy_view = smem_thr_copy_V.retile_D(tOrVt);
-
-   
-    static_assert(kBlockM == 128 && kBlockN == 128 && kHeadDim == 128 && kHeadDimV == 128);
-    constexpr int kSliceBytes = 64 * 128;
-    const int q_row = m_block * kBlockM + (tidx & 15) + ((tidx >> 6) << 4);
-
-    // A half tile switches from K to V after QK, then back to K after PV.
-    auto load_k = [&](auto h, auto check_rows, int valid_rows) {
-        constexpr int half = decltype(h)::value;
-        constexpr bool kCheckRows = decltype(check_rows)::value;
-        auto gK_half = make_tensor(gK.data() + index_t(half * kLoadN) * params.k_row_stride, gK.layout());
-        auto sK_half = make_tensor(sK.data() + half * kSliceBytes, sK.layout());
-        lds_direct_copy_fp8<Is_even_K, !kCheckRows, _64x64>(gK_half, sK_half, 0, params.k_row_stride, params.d, valid_rows - half * kLoadN);
-        lds_direct_copy_fp8<Is_even_K, !kCheckRows, _64x64>(gK_half, sK_half, 1, params.k_row_stride, params.d, valid_rows - half * kLoadN);
-    };
-    auto load_v = [&](auto h, auto check_rows, int valid_rows) {
-        constexpr int half = decltype(h)::value;
-        constexpr bool kCheckRows = decltype(check_rows)::value;
-        auto gV_half = make_tensor(gV.data() + index_t(half * kLoadN) * params.v_row_stride, gV.layout());
-        auto sV_half = make_tensor(sV.data() + half * kSliceBytes, sV.layout());
-        lds_direct_copy_fp8<Is_even_K, !kCheckRows, _32x128>(gV_half, sV_half, 0, params.v_row_stride, params.d_value, valid_rows - half * kLoadN);
-        lds_direct_copy_fp8<Is_even_K, !kCheckRows, _32x128>(gV_half, sV_half, 1, params.v_row_stride, params.d_value, valid_rows - half * kLoadN);
-    };
-    const int tail = binfo.actual_seqlen_k - n_block * kBlockN;
-    load_k(_0{}, std::bool_constant<!Is_even_MN>{}, tail);
-    load_k(_1{}, std::bool_constant<!Is_even_MN>{}, tail);
-
-    auto compute_wide_tile = [&](auto first, auto masking, auto next) {
-        constexpr bool kFirst = decltype(first)::value;
-        constexpr bool kMasking = decltype(masking)::value;
-        constexpr bool kNext = decltype(next)::value;
-        Tensor scores = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{});
-        clear(scores);
-        const auto half_layout = make_layout(get<0>(scores.layout()), get<1>(scores.layout()), Layout<_1, _0>{});
-        auto qk = [&](auto h) {
-            constexpr int half = decltype(h)::value;
-            auto half_scores = make_tensor(scores.data() + scores.layout()(_0{}, _0{}, Int<half>{}), half_layout);
-            auto k_smem = make_tensor(tSsK.data() + half * kSliceBytes, tSsK.layout());
-            // The other slice contributes two newer loads to vmcnt.
-            s_waitcnt<3>();
-            hute::copy(smem_tiled_copy_K, k_smem(_, _, 0), tCrK_copy_view(_, _, 0));
-            hute::gemm(tiled_mma, tGrQ(_, _, 0), tSrK(_, _, 0), half_scores);
-            s_waitcnt<2>();
-            hute::copy(smem_tiled_copy_K, k_smem(_, _, 1), tCrK_copy_view(_, _, 1));
-            hute::gemm(tiled_mma, tGrQ(_, _, 1), tSrK(_, _, 1), half_scores);
-            s_barrier();
-            load_v(h, std::bool_constant<kFirst && !Is_even_MN>{}, tail);
-            if constexpr (kMasking || Is_local || Has_alibi || Is_softcap) {
-                auto view = make_tensor(half_scores.data(), convert_layout_acc(half_scores.layout()));
-                if constexpr (Is_softcap) apply_softcap(view, params.softcap);
-                mask.template apply_mask_continuous_fp8<Is_causal && kMasking, Is_even_MN || !kFirst>(
-                    view, n_block * kBlockN + half * kLoadN, q_row, kNWarps * 16);
-            }
-        };
-        qk(_0{});
-        qk(_1{});
-        if constexpr (kNext) {
-            gK.data() = gK.data() + (-index_t(kBlockN) * params.k_row_stride);
-        }
-        // Normalize all 128 keys together before converting P back to FP8.
-        auto score_view = make_tensor(scores.data(), convert_layout_acc(scores.layout()));
-        softmax.template softmax_rescale_o<kFirst, Is_local || (Is_causal && kMasking)>(score_view, acc_o, scale_softmax_log2);
-        auto p = flash::convert_type<Element>(score_view);
-        if constexpr (Return_softmax) {
-            auto p_drop = make_fragment_like(p);
-            hute::copy(p, p_drop);
-            dropout.template apply_dropout_continuous_fp8<true>(
-                p_drop, q_row, n_block * kBlockN, kNWarps * 16);
-            auto p_store = make_tensor(p_drop.data(), convert_layout_acc_back_fp8(p_drop.layout()));
-            hute::copy(p_store, tSgS);
-            tSgS.data() = tSgS.data() + (-kBlockN);
-        }
-        if constexpr (Is_dropout) {
-            dropout.apply_dropout_continuous_fp8(p, q_row, n_block * kBlockN, kNWarps * 16);
-        }
-        auto pv = [&](auto h, auto i) {
-            constexpr int half = decltype(h)::value;
-            constexpr int slice = decltype(i)::value;
-            auto v_smem = make_tensor(tOsVt.data() + half * kSliceBytes, tOsVt.layout());
-            s_waitcnt<(half == 0 || kNext ? 3 : 1) - slice>();
-            hute::copy(smem_tiled_copy_V, v_smem(_, _, i), tOrVt_copy_view(_, _, i));
-            hute::gemm(tiled_mma_for_gemm1, p(_, _, make_coord(i, h)), tOrVt(_, _, i), acc_o);
-        };
-        pv(_0{}, _0{});
-        pv(_0{}, _1{});
-        s_barrier();
-        if constexpr (kNext) load_k(_0{}, std::false_type{}, 0);
-        pv(_1{}, _0{});
-        pv(_1{}, _1{});
-        s_barrier();
-
-        if constexpr (kNext) {
-            load_k(_1{}, std::false_type{}, 0);
-            gV.data() = gV.data() + (-index_t(kBlockN) * params.v_row_stride);
-        }
-    };
-    if (n_block == n_block_min) {
-        compute_wide_tile(std::true_type{}, std::true_type{}, std::false_type{});
-    } else {
-        compute_wide_tile(std::true_type{}, std::true_type{}, std::true_type{});
-        --n_block;
-        // A shifted causal diagonal can cross the first two tiles.
-        if constexpr (Is_causal) {
-            if (n_block == n_block_min) {
-                compute_wide_tile(std::false_type{}, std::true_type{}, std::false_type{});
-                --n_block;
-            } else {
-                compute_wide_tile(std::false_type{}, std::true_type{}, std::true_type{});
-                --n_block;
-            }
-        }
-        for (; n_block > n_block_min; --n_block) {
-            compute_wide_tile(std::false_type{}, std::false_type{}, std::true_type{});
-        }
-        if (n_block == n_block_min) {
-            compute_wide_tile(std::false_type{}, std::false_type{}, std::false_type{});
-        }
-    }
-
-    // Epilogue
-    Tensor lse = softmax.template normalize_softmax_lse_fp8<Is_dropout>(acc_o, scale_softmax,v_descale, params.rp_dropout);
-    
- 
-
-    Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<ElementOUT*>(params.o_ptr) + binfo_o_offset),
-                            make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
-                            make_stride(params.o_row_stride, params.o_head_stride, _1{}));
-    Tensor gO = local_tile(mO(_, bidh, _), Shape<Int<kBlockM>, Int<kHeadDimV>>{},
-                           make_coord(m_block, 0));  // (kBlockM, kHeadDim)
-    Tensor gLSE = get_lse_tile<ElementAccum, Params, kBlockM, Is_even_MN>(params, bidb, bidh, m_block, binfo);
-
-    Tensor caccO = make_identity_tensor(Shape<Int<kBlockM>, Int<kHeadDimV>>{});    // (BLK_M,BLK_K) -> (blk_m,blk_k)
-    Tensor taccOcO = thr_mma.partition_C(caccO);                           // (MMA,MMA_M,MMA_K)
-    if (get<1>(taccOcO(0)) == 0) {
-        #pragma unroll
-        for (int mi = 0; mi < size(lse); ++mi) {
-            const int row = get<0>(taccOcO(0, mi, 0));
-            if (row < binfo.actual_seqlen_q - m_block * kBlockM) { gLSE(row) = lse(mi); }
-        }
-    }
-
-    using result_type = hytlass::Array<bfloat16_t, 2>;
-    int row, col;
-    const int warpId = tidx / 64;
-    const int laneId = tidx % 64;
-    #pragma unroll
-    for (int mi = 0; mi < size<1>(acc_o); ++mi) {
-        row = (mi*kNWarps + warpId) * 16 + (laneId % 16);
-        if (Is_even_MN || row < binfo.actual_seqlen_q - m_block * kBlockM) {
-            #pragma unroll
-            for (int ni = 0; ni < size<2>(acc_o); ++ni) {
-                col = (laneId / 16)*4 + ni * 32;
-                {
-                    auto d0 = __builtin_hcu_cvt_pk_bf16_f32(acc_o(0, mi, ni), acc_o(1, mi, ni), false);
-                    auto d1 = __builtin_hcu_cvt_pk_bf16_f32(acc_o(2, mi, ni), acc_o(3, mi, ni), false);
-                    auto res0 = reinterpret_cast<result_type const &>(d0);
-                    auto res1 = reinterpret_cast<result_type const &>(d1);
-
-                    gO(row, col)     = res0[0];
-                    gO(row, col + 1) = res0[1];
-                    gO(row, col + 2) = res1[0];
-                    gO(row, col + 3) = res1[1];
-
-                    col += 16;
-                }
-              
-                {
-                    auto d0 = __builtin_hcu_cvt_pk_bf16_f32(acc_o(4, mi, ni), acc_o(5, mi, ni), false);
-                    auto d1 = __builtin_hcu_cvt_pk_bf16_f32(acc_o(6, mi, ni), acc_o(7, mi, ni), false);
-                    auto res0 = reinterpret_cast<result_type const &>(d0);
-                    auto res1 = reinterpret_cast<result_type const &>(d1);
-                    gO(row, col)     = res0[0];
-                    gO(row, col + 1) = res0[1];
-                    gO(row, col + 2) = res1[0];
-                    gO(row, col + 3) = res1[1];
-                }
-                
-               
-
-            }
-        }
-    } 
-  
-}
-
-
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
 inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
@@ -5524,7 +4752,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim64_prefetch(const Params 
 }
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
-inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
+inline __device__ bool compute_attn_1rowblock_16x64_dim256_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
 
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
@@ -5543,12 +4771,17 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     constexpr int kNWarps = Kernel_traits::kNWarps;
     constexpr int kStages = Kernel_traits::kStages;
     constexpr bool kEarlyNextK = Is_even_K;
-    constexpr bool kTuneD256 = kEarlyNextK && !Is_dropout && !Is_local && !Has_alibi && !Is_softcap && !Return_softmax;
+    constexpr bool kTuneD256 = kEarlyNextK && (!Is_dropout || fixed_shift_guard_traits<Kernel_traits>::value)
+        && !Is_local && !Has_alibi && !Is_softcap && !Return_softmax;
     constexpr bool kFixedShiftGuard = fixed_shift_guard_traits<Kernel_traits>::value && kTuneD256;
-    constexpr bool kInlineRetry = kFixedShiftGuard && fixed_shift_inline_retry_traits<Kernel_traits>::value;
-    constexpr bool kFixedShiftRetry = fixed_shift_retry_traits<Kernel_traits>::value && kTuneD256;
-    constexpr bool kFp16Guard = kFixedShiftGuard && std::is_same_v<Element, hytlass::half_t>;
-    static_assert(!(kFixedShiftGuard || kFixedShiftRetry) || (kHeadDim == 256 && kHeadDimV == 256
+    constexpr bool kEarlyGuard = kFixedShiftGuard && kEarlyBf16Guard<Element, Is_dropout>;
+    constexpr bool kPack936 = kEarlyGuard && kIsGfx936;
+    constexpr bool kInlineClassification = kFixedShiftGuard && d256_steady_schedule_traits<Kernel_traits>::value;
+    auto pack_p = [](const auto& scores) {
+        if constexpr (kPack936) return d256_pack_probabilities_936(scores);
+        else return flash::convert_type<Element>(scores);
+    };
+    static_assert(!kFixedShiftGuard || (kHeadDim == 256 && kHeadDimV == 256
                   && kBlockM == 128 && kBlockN == 64 && kNWarps == 4 && kStages == 3));
 
     auto seed_offset = at::cuda::philox::unpack(params.philox_args);
@@ -5562,15 +4795,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         params.rng_state[1] = std::get<1>(seed_offset);
     }
 
-    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
-
-    float* retry = nullptr;
-    if constexpr ((kFixedShiftGuard && !kInlineRetry) || kFixedShiftRetry) {
-        retry = fixed_shift_retry_flag(params);
-        if constexpr (kFixedShiftRetry) {
-            if (*retry == 0.f) return;
-        }
-    }
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return true;
 
     // if (tidx == 0) printf("bidb:%d bidh:%d m_block:%d\n", bidb, bidh, m_block);
     // printf();
@@ -5582,9 +4807,6 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         n_block_max = std::min(n_block_max, hute::ceil_div((m_block + 1) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + params.window_size_right, kBlockN));
     }
     if ((Is_causal || Is_local || !Is_even_MN) && n_block_max <= n_block_min) {
-        if constexpr (kFixedShiftGuard && !kInlineRetry) {
-            if (tidx == 0) *retry = 0.f;
-        }
         Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr)
                                               + binfo_o_offset),
                                 make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
@@ -5617,26 +4839,39 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
             const int row = get<0>(tOcO(0, m, 0));
             if (row < binfo.actual_seqlen_q - m_block * kBlockM && get<1>(tOcO(0, m, 0)) == 0) { gLSE(row) = INFINITY; }
         }
-        return;
+        return true;
     }
 
-    if constexpr (kInlineRetry) {
+    bool safe = true;
+    if constexpr (kInlineClassification) {
+        static_assert(FixedShiftPolicy<Element>::kExtendedScores);
         static_assert(kBlockM == 128 && Kernel_traits::kNThreads == 256 && !Is_causal);
         static_assert(Kernel_traits::kSmemSize >= sizeof(Bf16ScoreRangeScratch));
         auto& scratch = *reinterpret_cast<Bf16ScoreRangeScratch*>(smem_);
-        const bool safe = binfo.actual_seqlen_k >= kBlockN &&
+        safe = binfo.actual_seqlen_k >= kBlockN &&
             classify_bf16_score_range<kHeadDim>(params, static_cast<const float*>(params.oaccum_ptr),
                                                bidb, bidh, m_block * kBlockM, scratch);
         // Attention reuses the classification scratch for its pipelined transfers.
         __syncthreads();
-        if (!safe) {
+    } else if constexpr (kEarlyGuard) {
+        safe = fixed_shift_bf16_flag<Kernel_traits, Is_causal>(params, bidb, bidh, m_block, binfo);
+    }
+    if (!safe) {
+        if constexpr (kEarlyGuard) {
             using Online = typename Kernel_traits::FixedShiftFallbackTraits;
             static_assert(!fixed_shift_guard_traits<Online>::value);
-            flash::compute_attn_1rowblock_16x64_dim256_prefetch<Online, Is_dropout, Is_causal,
+            // On gfx938 the inline classifier already synchronized the CTA
+            // above, and no attention DMA has started. Keep the gfx936 fence.
+            if constexpr (!kInlineClassification || kIsGfx936) {
+                s_waitcnt<0>();
+                __syncthreads();
+            }
+            return flash::compute_attn_1rowblock_16x64_dim256_prefetch<Online, Is_dropout, Is_causal,
                 Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(
                     params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset,
                     binfo_o_offset, binfo);
-            return;
+        } else {
+            return false;
         }
     }
 
@@ -5729,24 +4964,9 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     clear(acc_o);
     constexpr static int K_BUFF_SIZE = 4;
     flash::Softmax<size<1>(acc_o), kTuneD256 && !Is_causal, kFixedShiftGuard, kTuneD256 && Is_causal> softmax;
-    if constexpr (kFixedShiftGuard && !kInlineRetry) {
-        // Preserve the online result when the first row has a short visible prefix.
-        const int64_t first_visible = Is_causal
-            ? int64_t(m_block) * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q + 1
-            : binfo.actual_seqlen_k;
-        constexpr bool kCheckBf16ScoreRange = std::is_same_v<Element, hytlass::bfloat16_t>;
-        const bool needs_retry = first_visible < kBlockN
-            || !fixed_shift_cta_guard<kHeadDim, kFp16Guard, kCheckBf16ScoreRange, Is_causal>(
-                tGrQ, smem_, params, bidb, bidh, m_block, binfo.actual_seqlen_k,
-                binfo.actual_seqlen_q - m_block * kBlockM);
-        if constexpr (kFp16Guard) {
-            if (needs_retry) {
-                if (tidx == 0) *retry = 1.f;
-                return;
-            }
-        } else {
-            if (tidx == 0) *retry = float(needs_retry);
-            if (needs_retry) return;
+    if constexpr (kFixedShiftGuard && !kInlineClassification && !kEarlyGuard) {
+        if (!fixed_shift_cta_guard<Kernel_traits, Is_causal>(tGrQ, smem_, params, bidb, bidh, m_block, binfo)) {
+            return false;
         }
     }
 
@@ -5869,7 +5089,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         masking_step == 0
             ? softmax.template softmax_rescale_o</*Is_first=*/true,  /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2)
             : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2);
-        Tensor rP = flash::convert_type<Element>(acc_s);
+        Tensor rP = pack_p(acc_s);
 
         {   // dropout
             const int block_row_idx =  m_block * kBlockM + (tidx % 16) + (tidx / 64 * 16);
@@ -5986,6 +5206,150 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     auto steady_tile = [&](auto has_next) {
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
         clear(acc_s_ori);
+#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+        if constexpr (kFixedShiftGuard) {
+            constexpr bool next = std::is_same_v<decltype(has_next), std::true_type>;
+            static_assert(next || std::is_same_v<decltype(has_next), std::false_type>);
+#if defined(__gfx938__)
+            // On the full grid, use the second Q row group to hide the next
+            // K read. Both grids carry three PV columns across the barrier.
+            constexpr bool kSplitQK = !Is_causal, kDeferPV1 = true;
+            constexpr bool kSplitPV = true, kSetPriority = true;
+            constexpr int kQKPriority = Is_causal ? 1 : 2;
+            constexpr int kPVPriority = Is_causal ? 2 : 1;
+#elif defined(__gfx92a__)
+            // Split QK spills on gfx92a. Only causal BF16 prefers unsplit PV.
+            constexpr bool kCausalFp16 = Is_causal && std::is_same_v<Element, hytlass::half_t>;
+            constexpr bool kSplitQK = false, kDeferPV1 = !Is_causal || kCausalFp16;
+            constexpr bool kSplitPV = kDeferPV1, kSetPriority = true;
+            constexpr int kQKPriority = kCausalFp16 ? 1 : 2;
+            constexpr int kPVPriority = kCausalFp16 ? 2 : 1;
+#else
+            constexpr bool kSplitQK = false, kDeferPV1 = false;
+            constexpr bool kSplitPV = !Is_causal, kSetPriority = Is_causal;
+            constexpr int kQKPriority = 2, kPVPriority = 1;
+#endif
+            // K0..2 are in flight on entry. At each stage vmcnt(2) makes the
+            // oldest DMA visible; lgkmcnt(0) and the same CTA barrier release
+            // the previous read slot before it is overwritten three steps ahead.
+            auto qk = [&](auto stage) {
+                constexpr int i = decltype(stage)::value;
+                fixed_shift_advance_stage<2>();
+                if constexpr (i < 5) {
+                    lds_direct_copy_even_k_dim256<i + 3, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride);
+                } else {
+                    lds_direct_copy_even_k_dim256<i - 5, K_BUFF_SIZE, true, _16x256, 0>(gV, sV, params.v_row_stride);
+                }
+                if constexpr (kSplitQK) {
+                    constexpr int k = i % K_BUFF_SIZE;
+                    Tensor kr = smem_thr_copy_K.retile_D(tSrK);
+                    hute::copy(smem_tiled_copy_K, tSsK(_, _, k), kr(_, _, k));
+                    if constexpr (i > 0) {
+                        hute::gemm(tiled_mma, tGrQ(_, 1, i - 1), tSrK(_, 0, (i - 1) % K_BUFF_SIZE), acc_s_ori(_, 1, 0));
+                    }
+                    hute::gemm(tiled_mma, tGrQ(_, 0, i), tSrK(_, 0, k), acc_s_ori(_, 0, 0));
+                } else {
+                    flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, i, i % K_BUFF_SIZE);
+                }
+            };
+            if constexpr (kSetPriority) __builtin_amdgcn_s_setprio(kQKPriority);
+            qk(Int<0>{}); qk(Int<1>{}); qk(Int<2>{}); qk(Int<3>{});
+            qk(Int<4>{}); qk(Int<5>{}); qk(Int<6>{}); qk(Int<7>{});
+
+            // K7 has left LDS. Finish its register-only work while V3 loads;
+            // each row group still accumulates K slices in order from 0 to 7.
+            fixed_shift_advance_stage<2>();
+            lds_direct_copy_even_k_dim256<3, K_BUFF_SIZE, true, _16x256, 0>(gV, sV, params.v_row_stride);
+            if constexpr (kSplitQK) {
+                hute::gemm(tiled_mma, tGrQ(_, 1, 7), tSrK(_, 0, 7 % K_BUFF_SIZE), acc_s_ori(_, 1, 0));
+            }
+            if constexpr (kSetPriority) __builtin_amdgcn_s_setprio(0);
+            Tensor acc_s = make_tensor(acc_s_ori.data(), convert_layout_acc(acc_s_ori.layout()));
+            softmax.template softmax_rescale_o<false, false>(acc_s, acc_o, params.scale_softmax_log2);
+            // Keep the FP32 reduction separate from packing and V reads.
+            // Overlapping their live ranges spills into the D256 tile loop.
+            __builtin_amdgcn_sched_barrier(0);
+            if constexpr (Is_dropout) {
+                // Match the per-element Philox mapping of D256 backward and the masked tiles.
+                const int row = m_block * kBlockM + (tidx >> 6) * 16 + (tidx & 15);
+                #pragma unroll
+                for (int j = 0; j < size<2>(acc_s); ++j) {
+                    auto cols = make_tensor(acc_s(_, _, j).data(), make_layout(
+                        get<0>(acc_s.layout()), get<1>(acc_s.layout()), Layout<_1>{}));
+                    dropout.apply_dropout_continuous(cols, row, n_block * kBlockN + j * 16, kNWarps * 16);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            Tensor rP = pack_p(acc_s);
+            Tensor vr = smem_thr_copy_V.retile_D(tOrVt);
+            auto pv_slice = [&](auto stage, auto col) {
+                constexpr int i = decltype(stage)::value;
+                constexpr int k = i % K_BUFF_SIZE;
+                constexpr int n = decltype(col)::value;
+                #pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    if constexpr (i < 4) {
+                        hute::gemm(tiled_mma_for_gemm1, rP(_,m,k), tOrVt(_,n,k), acc_o_temp0(_,m,n));
+                    } else {
+                        hute::gemm(tiled_mma_for_gemm1, rP(_,m,k), tOrVt(_,n,k), acc_o_temp1(_,m,n));
+                    }
+                }
+            };
+            if constexpr (kSetPriority) __builtin_amdgcn_s_setprio(kPVPriority);
+            if constexpr (!kSplitPV) {
+                flash::gemm_k_rs_ds_read_m32x16_alt<0>(acc_o_temp0, rP, tOrVt, tOsVt, tiled_mma_for_gemm1, smem_tiled_copy_V, smem_thr_copy_V);
+            } else {
+                __ds_read_m32x16_row_col_alt<0, 0>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<1, 0>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<2, 0>(tOsVt, vr);
+                __ds_read_m32x16_row_col_alt<3, 0>(tOsVt, vr);
+                pv_slice(Int<0>{}, Int<0>{});
+                if constexpr (!kDeferPV1) pv_slice(Int<0>{}, Int<1>{});
+            }
+
+            // V0..3 and V4..7 are the two output halves. On the last tile
+            // there is no next K to issue: drain the final reads at 2, 1, 0.
+            auto pv = [&](auto stage, auto& out) {
+                constexpr int i = decltype(stage)::value;
+                constexpr int pending = next || i < 6 ? 2 : 7 - i;
+                fixed_shift_advance_stage<pending>();
+                if constexpr (i <= 4) {
+                    lds_direct_copy_even_k_dim256<i - 1, K_BUFF_SIZE, true, _16x256, 1>(gV, sV, params.v_row_stride);
+                } else if constexpr (next) {
+                    if constexpr (i == 5) gK.data() = gK.data() + (-int(kBlockN * params.k_row_stride));
+                    lds_direct_copy_even_k_dim256<i - 5, K_BUFF_SIZE, true>(gK, sK, params.k_row_stride);
+                }
+                constexpr int k = i % K_BUFF_SIZE;
+                if constexpr (!kSplitPV) {
+                    flash::gemm_k_rs_ds_read_m32x16_alt<k>(out, rP, tOrVt, tOsVt, tiled_mma_for_gemm1, smem_tiled_copy_V, smem_thr_copy_V);
+                } else {
+                    // Consume the previous register columns as their replacements
+                    // arrive. All four reads finish before the LDS slot is released.
+                    __ds_read_m32x16_row_col_alt<0, k>(tOsVt, vr);
+                    __ds_read_m32x16_row_col_alt<1, k>(tOsVt, vr);
+                    pv_slice(Int<i - 1>{}, Int<2>{});
+                    __ds_read_m32x16_row_col_alt<2, k>(tOsVt, vr);
+                    if constexpr (kDeferPV1) pv_slice(Int<i - 1>{}, Int<1>{});
+                    pv_slice(Int<i - 1>{}, Int<3>{});
+                    __ds_read_m32x16_row_col_alt<3, k>(tOsVt, vr);
+                    pv_slice(stage, Int<0>{});
+                    if constexpr (!kDeferPV1) pv_slice(stage, Int<1>{});
+                }
+            };
+            pv(Int<1>{}, acc_o_temp0); pv(Int<2>{}, acc_o_temp0);
+            pv(Int<3>{}, acc_o_temp0); pv(Int<4>{}, acc_o_temp1);
+            pv(Int<5>{}, acc_o_temp1); pv(Int<6>{}, acc_o_temp1);
+            pv(Int<7>{}, acc_o_temp1);
+            if constexpr (kSplitPV) {
+                pv_slice(Int<7>{}, Int<2>{});
+                if constexpr (kDeferPV1) pv_slice(Int<7>{}, Int<1>{});
+                pv_slice(Int<7>{}, Int<3>{});
+            }
+            if constexpr (next) gV.data() = gV.data() + (-int(kBlockN * params.v_row_stride));
+            if constexpr (kSetPriority && !next) __builtin_amdgcn_s_setprio(0);
+            return;
+        }
+#endif
         if constexpr (!kTunedBf16) s_barrier();
         else __builtin_amdgcn_sched_barrier(0);
         
@@ -6248,11 +5612,11 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
     __builtin_amdgcn_s_barrier();
     // Epilogue
 
-    if constexpr (kFp16Guard) {
-        const bool needs_retry = !fixed_shift_fp16_probabilities_safe<Is_causal, kBlockM>(
-            softmax.row_sum, m_block, binfo.actual_seqlen_q, binfo.actual_seqlen_k);
-        if (tidx == 0) *retry = float(needs_retry);
-        if (needs_retry) return;
+    if constexpr (kFixedShiftGuard && FixedShiftPolicy<Element>::kCheckPVRange) {
+        if (!fixed_shift_fp16_probabilities_safe<Is_causal, kBlockM>(
+                softmax.row_sum, m_block, binfo.actual_seqlen_q, binfo.actual_seqlen_k)) {
+            return false;
+        }
     }
 
     Tensor lse = softmax.template normalize_softmax_lse<Is_dropout>(acc_o, params.scale_softmax, params.rp_dropout);
@@ -6302,27 +5666,21 @@ inline __device__ void compute_attn_1rowblock_16x64_dim256_prefetch(const Params
                     }
                 } else {
                     #pragma unroll
-                    for (int ei = 0; ei < 4; ++ei) {
+                     for (int ei = 0; ei < 4; ++ei) {
                         col = (laneId / 16) * 2 + ni * 32 + ei * 8;
-                        // wangaq debug
-                        // printf("bidx:%d bidy:%d bidz:%d tid:%d mi:%d ni:%d ei:%d row:%d col:%d acc_o:%10.4f\n", 
-                        // blockIdx.x, blockIdx.y, blockIdx.z, tidx, mi, ni, ei, row, col, acc_o(ei, mi, ni));
                         if (col < params.d_value) {
                             gO(row, col) = flash::convert_type<Element>(acc_o(ei, mi, ni));
                             gO(row, col + 1) = flash::convert_type<Element>(acc_o(ei + 4, mi, ni));
                         } 
-                        // else 
-                        //     gO(row, col) = Element(0.0);
                     }
                 }
             }
-            // asm volatile("s_mov_b64 exec, 0xFFFFFFFFFFFFFFFF");
         }
     } 
-    // __builtin_amdgcn_sched_barrier(0);
     __builtin_amdgcn_s_barrier();
 
 #endif
+    return true;
 }
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
@@ -8481,6 +7839,7 @@ inline __device__ void compute_attn_16x64(const Params &params) {
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params>
 inline __device__ void compute_attn_16x64_prefetch(const Params &params) {
+    bool completed = true;
     const int m_block = Is_causal?gridDim.z - 1 - blockIdx.z:blockIdx.x;
     const int bidb = Is_causal?blockIdx.y:blockIdx.z;
     const int bidh = Is_causal?blockIdx.x:blockIdx.y;
@@ -8497,27 +7856,33 @@ inline __device__ void compute_attn_16x64_prefetch(const Params &params) {
     if constexpr (Kernel_traits::kHeadDim == 192 && Kernel_traits::kHeadDimV == 128){
         flash::compute_attn_1rowblock_16x64_mla_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
     } else if constexpr (Kernel_traits::kHeadDim == 128){
-        if constexpr (Kernel_traits::kLongContext) {
-#if defined(__gfx92a__)
-            flash::compute_attn_1rowblock_16x64_prefetch_long_context<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
-#endif
-        } else {
-            flash::compute_attn_1rowblock_16x64_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
-        }
-    } else if constexpr (Kernel_traits::kHeadDim == 96){
+        completed = flash::compute_attn_1rowblock_16x64_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
+    }
+ else if constexpr (Kernel_traits::kHeadDim == 96){
         flash::compute_attn_1rowblock_16x64_dim96_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
     } else if constexpr(Kernel_traits::kHeadDim == 64) {
         flash::compute_attn_1rowblock_16x64_dim64_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
     } else if  constexpr(Kernel_traits::kHeadDim == 32) { 
         flash::compute_attn_1rowblock_16x64_dim32_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
     } else if constexpr(Kernel_traits::kHeadDim == 256) {
-        flash::compute_attn_1rowblock_16x64_dim256_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
+        completed = flash::compute_attn_1rowblock_16x64_dim256_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
         __syncthreads();
     }  else if constexpr(Kernel_traits::kHeadDim == 512) {
         flash::compute_attn_1rowblock_16x64_dim512_prefetch<Kernel_traits, Is_dropout, Is_causal, Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
         __syncthreads();
     }
 
+    if constexpr (fixed_shift_guard_traits<Kernel_traits>::value) {
+        if (!completed) {
+            // A late FP16 rejection may have K/V DMA in flight. Drain it before
+            // the online specialization's entry barrier lets the CTA reuse LDS.
+            using Online = typename Kernel_traits::FixedShiftFallbackTraits;
+            static_assert(!fixed_shift_guard_traits<Online>::value);
+            s_waitcnt<0>();
+            flash::compute_attn_16x64_prefetch<Online, Is_dropout, Is_causal, Is_local,
+                Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(params);
+        }
+    }
 }
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params>
@@ -8554,13 +7919,6 @@ inline __device__ void compute_attn_16x64_prefetch_fp8(const Params &params) {
                     binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset);
                 #endif
             }
-            #if defined(__gfx938__)
-            else if constexpr (Kernel_traits::kHeadDim == 128) {
-                flash::compute_attn_1rowblock_128x128_prefetch_fp8<Kernel_traits, Is_dropout, Is_causal,
-                    Is_local, Has_alibi, Is_even_MN, Is_even_K, Is_softcap, Return_softmax>(
-                    params, bidb, bidh, m_block, binfo_q_offset, binfo_k_offset, binfo_v_offset, binfo_o_offset, binfo);
-            }
-            #endif
         }
     #endif
 }

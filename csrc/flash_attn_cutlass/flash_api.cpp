@@ -223,9 +223,6 @@ static const bool enable_hg_bwd = !get_env_("FLASH_ATTENTION_DISABLE_HG_BWD");
 
 
 #ifdef HAS_HG_DISPATCH
-static inline bool is_gfx92a() {
-    return get_device_name() == "gfx92a";
-}
 
 static inline bool is_gfx938() {
     return get_device_name() == "gfx938";
@@ -239,48 +236,6 @@ static inline bool is_hg_f16bf16(const at::ScalarType dtype) {
     return dtype == torch::kFloat16 || dtype == torch::kBFloat16;
 }
 
-enum class Hg92aMode {
-    Off,
-    Fp16,
-    Fp16Bf16,
-    Fp8,
-};
-
-static inline Hg92aMode get_hg_92a_mode() {
-    const char *mode = std::getenv("FLASH_ATTENTION_HG_92A_MODE");
-    if (mode == nullptr || std::strcmp(mode, "") == 0 || std::strcmp(mode, "fp16") == 0) {
-        return Hg92aMode::Fp16;
-    }
-    if (std::strcmp(mode, "off") == 0 || std::strcmp(mode, "0") == 0 || std::strcmp(mode, "false") == 0) {
-        return Hg92aMode::Off;
-    }
-    if (std::strcmp(mode, "fp16_bf16") == 0 || std::strcmp(mode, "f16_bf16") == 0 || std::strcmp(mode, "all") == 0) {
-        return Hg92aMode::Fp16Bf16;
-    }
-    if (std::strcmp(mode, "fp8") == 0) {
-        return Hg92aMode::Fp8;
-    }
-    return Hg92aMode::Fp16;
-}
-
-static inline bool is_hg_92a_dtype_enabled(const at::ScalarType dtype) {
-    const Hg92aMode mode = get_hg_92a_mode();
-    if (mode == Hg92aMode::Off) {
-        return false;
-    }
-    if (dtype == torch::kFloat16) {
-        return true;
-    }
-    if (dtype == torch::kFloat8_e4m3fn) {
-        return mode == Hg92aMode::Fp8;
-    }
-    return mode == Hg92aMode::Fp16Bf16 && dtype == torch::kBFloat16;
-}
-
-static inline bool is_hg_938_dtype_enabled(const at::ScalarType dtype) {
-    return is_hg_f16bf16(dtype);
-}
-
 static inline bool is_hg_fp8_d192(
         const at::ScalarType q_dtype,
         const int head_size_qk,
@@ -288,20 +243,6 @@ static inline bool is_hg_fp8_d192(
     return q_dtype == torch::kFloat8_e4m3fn
         && head_size_qk == 192
         && head_size_v == 192;
-}
-
-static inline bool is_hg_legacy_head_dim(const int head_size_qk, const int head_size_v) {
-    return (head_size_qk == 64 && head_size_v == 64)
-        || (head_size_qk == 128 && head_size_v == 128)
-        || (head_size_qk == 192 && head_size_v == 128);
-}
-
-static inline bool is_hg_regular_head_dim(const int head_size_qk, const int head_size_v) {
-    return (head_size_qk == head_size_v
-            && (head_size_qk == 32 || head_size_qk == 64 || head_size_qk == 96
-                || head_size_qk == 128 || head_size_qk == 160 || head_size_qk == 192
-                || head_size_qk == 224 || head_size_qk == 256 || head_size_qk == 512))
-        || (head_size_qk == 192 && head_size_v == 128);
 }
 
 // Phase-1 hdim16 Python dispatch. Keep this separate from the generic
@@ -402,9 +343,6 @@ static inline bool can_use_hg_hdim16_varlen_bwd(
         && max_seqlen_k > 0;
 }
 
-static inline bool is_hg_regular_varlen_head_dim(const int head_size_qk, const int head_size_v) {
-    return is_hg_regular_head_dim(head_size_qk, head_size_v) && head_size_qk <= 256;
-}
 
 static inline bool is_hg_prefix_head_dim(const int head_size_qk, const int head_size_v) {
     return (head_size_qk == 128 && head_size_v == 128)
@@ -413,10 +351,6 @@ static inline bool is_hg_prefix_head_dim(const int head_size_qk, const int head_
         || (head_size_qk == 256 && head_size_v == 256);
 }
 
-static inline bool is_hg_pa_head_dim(const int head_size_qk, const int head_size_v) {
-    return is_hg_regular_varlen_head_dim(head_size_qk, head_size_v)
-        || (head_size_qk == 576 && head_size_v == 512);
-}
 
 static inline std::vector<at::Tensor> make_hg_varlen_fwd_result(std::vector<at::Tensor> hg_result) {
     std::vector<at::Tensor> result(8);
