@@ -9,7 +9,6 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/core/GradMode.h>
 #include "static_switch.h"
 #include "flash.h"
 #include "flash_fwd_kernel.h"
@@ -38,10 +37,9 @@
 #define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80-sm90, but was built for < 8.0!");
 
 static const int small_seq = get_env_("FLASH_ATTENTION_SMALL_SEQ");
-static const bool is_training = at::GradMode::is_enabled();
 static const bool fa_bi_enable = get_env_("FA_BATCH_INVARIANCE_ENABLE");
 
-static const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+static inline int get_sm_count() {return at::cuda::getCurrentDeviceProperties()->multiProcessorCount;}
 
 template<typename Base, bool Guard, bool TuneD256>
 struct Flash_fwd_fixed_shift_traits : Base {
@@ -411,7 +409,7 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (arch_after936()) {
             int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count||seq>0) {
+            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*get_sm_count()||seq>0) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, 64, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
             } else {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, Is_dropout ? 128 : 256, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
@@ -439,13 +437,7 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 96;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (arch_after936()) {
-            int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if(params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count){
-                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
-            }
-            else{
-                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
-            }
+            run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
         } else {
             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, true, T>, Is_dropout, Is_causal>(params, stream);
         }
@@ -460,7 +452,7 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
         if (arch_after936()) {
             const int mblocks = (params.seqlen_q + 63) / 64;
             const bool is_local = !Is_causal && (params.window_size_left >= 0 || params.window_size_right >= 0);
-            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count
+            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count()
                 || is_local || params.alibi_slopes_ptr != nullptr || fa_bi_enable || params.d!=Headdim) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
 
@@ -548,7 +540,7 @@ void run_mha_fwd_hdim256(Flash_fwd_params &params, cudaStream_t stream) {
         if (arch_after936()) {
             const int mblocks = (params.seqlen_q + 63) / 64;
             const bool is_local = !Is_causal && (params.window_size_left >= 0 || params.window_size_right >= 0);
-            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count
+            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count()
                 || is_local || params.alibi_slopes_ptr != nullptr || fa_bi_enable || params.d!=Headdim) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim256<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
             }

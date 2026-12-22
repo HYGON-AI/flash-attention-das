@@ -75,7 +75,7 @@ void run_flash_sparse_fwd(Flash_fwd_params_sparse &params, cudaStream_t stream) 
                         // Low-occupancy calls retain the original kernel, avoiding setup overhead.
                         const int64_t num_tasks = int64_t(num_m_block) * params.h * params.b;
                         if (get_device_name() == "gfx936" && !params.enable_dynamic_skip
-                            && num_tasks >= 4 * sm_count) {
+                            && num_tasks >= 4 * get_sm_count()) {
                             using HcuExactTraits = Flash_fwd_kernel_16x64_prefetch_traits<
                                 128, 64, 64, 4, hytlass::bfloat16_t, 3>;
                             if constexpr (std::is_same<Kernel_traits, HcuExactTraits>::value) {
