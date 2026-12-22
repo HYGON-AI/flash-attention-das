@@ -97,11 +97,24 @@ struct NumericArrayConverter {
             #if defined(__gfx928__) || defined(__gfx936__)
                 #pragma unroll
                 for (int i = 0; i < N / 2; ++i) {
-                    uint32_t a = __float_as_uint(source[2 * i]) + 0x8000u;
-                    uint32_t b = __float_as_uint(source[2 * i + 1]) + 0x8000u;
-                    auto packed = __builtin_amdgcn_perm(b, a, 0x07060302u);
-                    __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
-                                        &packed, sizeof(packed));
+                    const uint64_t bits =
+                        uint64_t(__float_as_uint(source[2 * i])) |
+                        (uint64_t(__float_as_uint(source[2 * i + 1])) << 32);
+
+                    uint64_t rounded;
+                    asm volatile("v_mad_u64_u32 %0, vcc, %1, %2, %3"
+                        : "=v"(rounded)
+                        : "v"(641u << 15), "s"(6700417u), "v"(bits)
+                        : "vcc");
+
+                    const uint32_t packed = __builtin_amdgcn_perm(
+                        uint32_t(rounded >> 32),
+                        uint32_t(rounded),
+                        0x07060302u);
+
+                    __builtin_memcpy(
+                        reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
+                        &packed, sizeof(packed));
                 }
                 if constexpr (N % 2 != 0) {
                     result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);

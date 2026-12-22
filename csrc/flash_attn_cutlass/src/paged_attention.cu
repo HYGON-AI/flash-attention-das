@@ -9,27 +9,6 @@
 #include <utility>
 #include <type_traits>
 
-static std::string get_device_name()
-{
-  hipDeviceProp_t props{};
-  int device;
-  auto status = hipGetDevice(&device);
-  if (status != hipSuccess)
-  {
-    return std::string();
-  }
-
-  status = hipGetDeviceProperties(&props, device);
-  if (status != hipSuccess)
-  {
-    return std::string();
-  }
-  const std::string raw_name(props.gcnArchName);
-  return raw_name.substr(0, raw_name.find(':')); // str.substr(0, npos) returns str.
-}
-
-const std::string device_name = get_device_name();
-
 static inline int get_env_(const char *env_var)
 {
   if (char *value = std::getenv(env_var))

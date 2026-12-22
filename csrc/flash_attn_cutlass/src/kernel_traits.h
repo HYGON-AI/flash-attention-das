@@ -971,7 +971,6 @@ struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
     static constexpr bool Has_cp_async = Base::Has_cp_async;
     using SmemCopyAtom = typename Base::SmemCopyAtom;
     using SmemCopyAtomTransposed = typename Base::SmemCopyAtomTransposed;
-    static constexpr bool kLongContext = kLongContext_;
     static constexpr bool Share_Q_K_smem = true;
 
     // The number of threads.
@@ -1022,7 +1021,7 @@ struct Flash_fwd_kernel_16x64_prefetch_traits : public Base {
 
     static constexpr int kSmemKSize = size(SmemLayoutKsplit{}) * sizeof(Element);
     static constexpr int kSmemVSize = size(SmemLayoutVsplit{}) * sizeof(Element);
-    static constexpr int kSmemSize = kLongContext ? kSmemKSize + kSmemVSize : std::max(kSmemKSize, kSmemVSize);
+    static constexpr int kSmemSize = std::max(kSmemKSize, kSmemVSize);
     
     using GmemLayoutAtom = Layout<Shape <_32, _8>, Stride< _8, _1>>;
     using GmemTiledCopyO = decltype(

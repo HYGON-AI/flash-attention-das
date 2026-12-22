@@ -9,7 +9,6 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/core/GradMode.h>
 #include "static_switch.h"
 #include "flash.h"
 #include "flash_fwd_kernel.h"
@@ -38,27 +37,16 @@
 #define FLASH_UNSUPPORTED_ARCH printf("FATAL: FlashAttention requires building with sm version sm80-sm90, but was built for < 8.0!");
 
 static const int small_seq = get_env_("FLASH_ATTENTION_SMALL_SEQ");
-static const bool fast_softmax = get_env_("FLASH_ATTENTION_FAST_SOFTMAX");
-static const bool is_training = at::GradMode::is_enabled();
 static const bool fa_bi_enable = get_env_("FA_BATCH_INVARIANCE_ENABLE");
 
-static const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+static inline int get_sm_count() {return at::cuda::getCurrentDeviceProperties()->multiProcessorCount;}
 
-template<typename Base>
-struct Flash_fwd_d256_steady_traits : Base {
-    static constexpr bool kTuneD256Steady = true;
-};
-
-template<typename Base, bool InlineRetry = false>
-struct Flash_fwd_fixed_shift_guard_traits : Base {
-    static constexpr bool kFixedShiftGuard = true;
-    static constexpr bool kFixedShiftInlineRetry = InlineRetry;
-    using FixedShiftFallbackTraits = Base;
-};
-
-template<typename Base>
-struct Flash_fwd_fixed_shift_retry_traits : Base {
-    static constexpr bool kFixedShiftRetry = true;
+template<typename Base, bool Guard, bool TuneD256>
+struct Flash_fwd_fixed_shift_traits : Base {
+    static constexpr bool kFixedShiftGuard = Guard;
+    static constexpr bool kTuneD256Steady = TuneD256;
+    // Online fallback keeps the D256 schedule but must not re-enter the guard.
+    using FixedShiftFallbackTraits = Flash_fwd_fixed_shift_traits<Base, false, TuneD256>;
 };
 
 template<int HeadDim, typename Element, bool CheckTinyValues = false>
@@ -256,7 +244,13 @@ void run_flash_fwd_16x64_prefetch(Flash_fwd_params &params, cudaStream_t stream)
     dim3 grid;
     if constexpr(Is_causal)grid=dim3(params.h, params.b,num_m_block);
     else grid=dim3(num_m_block,params.h, params.b);
-    const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
+    bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr
+        && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
+    if constexpr (Kernel_traits::kHeadDim == 128 && flash::fixed_shift_guard_traits<Kernel_traits>::value) {
+        // The direct pipeline hardcodes contiguous K/V rows and primes two K tiles.
+        is_even_MN = is_even_MN && !Is_causal && params.seqlen_k > Kernel_traits::kBlockN
+            && params.k_row_stride == Kernel_traits::kHeadDim && params.v_row_stride == Kernel_traits::kHeadDimV;
+    }
     const bool is_even_K = params.d == Kernel_traits::kHeadDim;
     const bool return_softmax = params.p_ptr != nullptr;
     BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
@@ -282,56 +276,54 @@ void run_flash_fwd_16x64_prefetch(Flash_fwd_params &params, cudaStream_t stream)
     });
 }
 
-template<typename Traits, bool Is_dropout, bool Is_causal, bool CheckExtendedScoreRange>
-void launch_flash_fwd_fixed_shift(Flash_fwd_params &params, cudaStream_t stream) {
+static inline bool arch_after936() {
+    const auto arch = get_device_name();
+    return arch != "gfx928";
+}
+
+static inline bool arch_after938() {
+    const auto arch = get_device_name();
+    return arch != "gfx928" && arch != "gfx936";
+}
+
+// D128 DMA uses 16-byte accesses and signed 32-bit byte offsets within a sequence.
+static inline bool supports_d128_dma(const Flash_fwd_params &p) {
+    const auto addresses = reinterpret_cast<uintptr_t>(p.k_ptr) | reinterpret_cast<uintptr_t>(p.v_ptr);
+    const auto strides = p.k_row_stride | p.v_row_stride
+        | (p.h_k > 1 ? p.k_head_stride | p.v_head_stride : 0)
+        | (p.cu_seqlens_k ? 0 : p.k_batch_stride | p.v_batch_stride);
+    return !(addresses & 15) && !(strides & 7) && std::min(p.k_row_stride, p.v_row_stride) >= 128
+        && p.seqlen_k > 0 && std::max(p.k_row_stride, p.v_row_stride) <= INT32_MAX / 2 / p.seqlen_k;
+}
+
+template<typename Traits, bool Is_dropout, bool Is_causal>
+void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params params, cudaStream_t stream) {
     using Layout = flash::FixedShiftWorkspaceLayout;
     static_assert(Traits::kBlockM == Layout::kQueryTile);
-    // The D256 noncausal kernel can classify and retry a tile within the same launch.
-    // The causal kernel keeps its separately tuned retry launch.
-    constexpr bool kInlineClassification = CheckExtendedScoreRange && Traits::kHeadDim == 256 && !Is_causal;
-    constexpr bool kSeparateScoreCheck = CheckExtendedScoreRange && !kInlineClassification;
-    constexpr bool kSeparateRetry = !kInlineClassification
-        && (Traits::kHeadDim == 256 || std::is_same_v<typename Traits::Element, hytlass::half_t>);
+
+    // Only BF16 uses extended score bounds. All fallbacks run in the original CTA.
+    constexpr bool kCheckScores = flash::FixedShiftPolicy<typename Traits::Element>::kExtendedScores;
+    constexpr bool kInlineClassification = kCheckScores && Traits::kHeadDim == 256 && !Is_causal;
+    constexpr bool kSeparateScoreCheck = kCheckScores && !kInlineClassification;
 
     const Layout layout(params);
-    const int64_t score_offset = layout.score_offset(kSeparateRetry);
-    const int64_t scratch_count = score_offset + (kSeparateScoreCheck ? layout.query_tile_count : 0);
+    const int64_t scratch_count = layout.bounds_count + (kSeparateScoreCheck ? layout.query_tile_count : 0);
     auto scratch = at::empty({scratch_count}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
     auto* ptr = scratch.data_ptr<float>();
     const dim3 bound_grid(layout.key_tiles, params.h_k, params.b);
-    flash_fwd_fixed_shift_bounds<Traits::kHeadDim, typename Traits::Element, CheckExtendedScoreRange>
+    flash_fwd_fixed_shift_bounds<Traits::kHeadDim, typename Traits::Element, kCheckScores>
         <<<bound_grid, 256, 0, stream>>>(params, ptr);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     if constexpr (kSeparateScoreCheck) {
         const dim3 score_grid(layout.query_tiles, params.h, params.b);
         flash_fwd_check_bf16_score_range<Traits::kHeadDim><<<score_grid, 256, 0, stream>>>(
-            params, ptr, ptr + score_offset);
+            params, ptr, ptr + layout.bounds_count);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
-
-    Flash_fwd_params guarded = params;
-    guarded.oaccum_ptr = ptr;
-    using GuardBase = std::conditional_t<kInlineClassification, Flash_fwd_d256_steady_traits<Traits>, Traits>;
-    using GuardTraits = Flash_fwd_fixed_shift_guard_traits<GuardBase, kInlineClassification>;
-    run_flash_fwd_16x64_prefetch<GuardTraits, Is_dropout, Is_causal>(guarded, stream);
-    if constexpr (kSeparateRetry) {
-        run_flash_fwd_16x64_prefetch<Flash_fwd_fixed_shift_retry_traits<Traits>, Is_dropout, Is_causal>(guarded, stream);
-    }
-}
-
-template<typename Traits, bool Is_dropout, bool Is_causal>
-void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params &params, cudaStream_t stream) {
-    constexpr bool kCanClassifyBf16 = (Traits::kHeadDim == 128 || Traits::kHeadDim == 256)
-        && !Is_dropout && std::is_same_v<typename Traits::Element, hytlass::bfloat16_t>;
-    if constexpr (kCanClassifyBf16) {
-        if (get_device_name() == "gfx936"
-            && flash::can_classify_bf16_score_range<Traits::kHeadDim, Is_causal>(params)) {
-            launch_flash_fwd_fixed_shift<Traits, Is_dropout, Is_causal, true>(params, stream);
-            return;
-        }
-    }
-    launch_flash_fwd_fixed_shift<Traits, Is_dropout, Is_causal, false>(params, stream);
+    params.oaccum_ptr = ptr;
+    using GuardTraits = Flash_fwd_fixed_shift_traits<Traits, true, kInlineClassification>;
+    run_flash_fwd_16x64_prefetch<GuardTraits, Is_dropout, Is_causal>(params, stream);
 }
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal>
@@ -364,10 +356,6 @@ void run_flash_fwd_16x64_prefetch_fp8(Flash_fwd_params &params, cudaStream_t str
         });
     });
 }
-
-
-
-
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal>
 void run_flash_fwd_16x64_prefetch_padding_mask(Flash_fwd_params &params, cudaStream_t stream) {
@@ -404,7 +392,7 @@ template<typename T, bool Is_causal>
 void run_mha_fwd_hdim32(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 32;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
+        if (arch_after936()) {
             run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, 128, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
         } else {
             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 32, 4, false, true, T>, Is_dropout, Is_causal>(params, stream);
@@ -419,9 +407,9 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
     if(seq==1)seq=128;
     if(seq>0&&params.seqlen_q>seq)params.seqlen_q=seq;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
+        if (arch_after936()) {
             int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count||seq>0 || fa_bi_enable) {
+            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*get_sm_count()||seq>0) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, 64, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
             } else {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, Is_dropout ? 128 : 256, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
@@ -435,7 +423,7 @@ template<typename T, bool Is_causal>
 void run_mha_fwd_padding_mask_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 64;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a")  {
+        if (arch_after936())  {
             run_flash_fwd_16x64_prefetch_padding_mask<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, 128, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
         }
         else {
@@ -448,14 +436,8 @@ template<typename T, bool Is_causal>
 void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 96;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
-            int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if(params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count || fa_bi_enable){
-                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
-            }
-            else{
-                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
-            }
+        if (arch_after936()) {
+            run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 128, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
         } else {
             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 64, 4, false, true, T>, Is_dropout, Is_causal>(params, stream);
         }
@@ -465,18 +447,16 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 128;
+    using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3>;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        const auto arch = get_device_name();
-        if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
+        if (arch_after936()) {
             const int mblocks = (params.seqlen_q + 63) / 64;
-            if (params.d != Headdim || params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count || fa_bi_enable) {
-                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
-                run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
-            } else if (arch == "gfx92a" && fast_softmax) {
-                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3, /*kLongContext=*/true>;
-                run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
+            const bool is_local = !Is_causal && (params.window_size_left >= 0 || params.window_size_right >= 0);
+            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count()
+                || is_local || params.alibi_slopes_ptr != nullptr || fa_bi_enable || params.d!=Headdim) {
+                run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
+
             } else {
-                using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 128, 64, 4, T, 3>;
                 run_flash_fwd_fixed_shift_guarded<Traits, Is_dropout, Is_causal>(params, stream);
             }
         } else {
@@ -488,16 +468,14 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim128_fp8(Flash_fwd_params &params, cudaStream_t stream) {
     using Traits = Flash_fwd_kernel_128x128_traits_fp8<T, hytlass::bfloat16_t>;
-    const auto arch = get_device_name();
-    TORCH_CHECK(arch == "gfx938" || arch == "gfx92a", "FP8 head dim 128 requires gfx938 or gfx92a");
+    TORCH_CHECK(arch_after938(), "FP8 head dim 128 requires gfx938 or gfx92a");
     run_flash_fwd_16x64_prefetch_fp8<Traits, false, Is_causal>(params, stream);
 }
 
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim256_fp8(Flash_fwd_params &params, cudaStream_t stream) {
     using Traits = Flash_fwd_kernel_16x64_prefetch_traits_fp8<256, 128, 64, 4, T, hytlass::bfloat16_t, 3>;
-    const auto arch = get_device_name();
-    TORCH_CHECK(arch == "gfx938" || arch == "gfx92a", "FP8 head dim 256 requires gfx938 or gfx92a");
+    TORCH_CHECK(arch_after938(), "FP8 head dim 256 requires gfx938 or gfx92a");
     run_flash_fwd_16x64_prefetch_fp8<Traits, false, Is_causal>(params, stream);
 }
 
@@ -522,7 +500,7 @@ void run_mha_fwd_hdim192(Flash_fwd_params &params, cudaStream_t stream) {
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim192_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
+        if (arch_after936()) {
             run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_mla_traits</*Headdim*/192, 128, 64, 4, T, 3, /*HeaddimV*/128>, Is_dropout, Is_causal>(params, stream);
         }
         else {
@@ -534,8 +512,7 @@ void run_mha_fwd_hdim192_hdim128(Flash_fwd_params &params, cudaStream_t stream) 
 template<typename T, bool Is_causal>
 void run_mha_fwd_hdim192_hdim128_fp8(Flash_fwd_params &params, cudaStream_t stream) {
     const auto device_name = get_device_name();
-    TORCH_CHECK(device_name != "gfx92a",
-                "FP8 MLA forward is not supported on gfx92a (Q/K=192, V=128)");
+    TORCH_CHECK(device_name != "gfx92a","FP8 MLA forward is not supported on gfx92a (Q/K=192, V=128)");
     static constexpr bool Is_FP8 = hute::is_same_v<T, hytlass::float_e4m3_t> || hute::is_same_v<T, hytlass::float_e5m2_t>;
     using T_out = std::conditional_t<!Is_FP8, T, hytlass::bfloat16_t>;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
@@ -559,10 +536,12 @@ template<typename T, bool Is_causal>
 void run_mha_fwd_hdim256(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 256;
     using Traits = Flash_fwd_kernel_16x64_prefetch_traits_dim256<Headdim, 128, 64, 4, T, 3>;
-    const auto arch = get_device_name();
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
-        if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
-            if (params.d != Headdim || params.seqlen_q <= 64 || fa_bi_enable) {
+        if (arch_after936()) {
+            const int mblocks = (params.seqlen_q + 63) / 64;
+            const bool is_local = !Is_causal && (params.window_size_left >= 0 || params.window_size_right >= 0);
+            if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count()
+                || is_local || params.alibi_slopes_ptr != nullptr || fa_bi_enable || params.d!=Headdim) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim256<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
             }
             else {
@@ -579,7 +558,7 @@ void run_mha_fwd_hdim512(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr static int Headdim = 512;
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         // constexpr static int Is_dropout = false;
-        if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
+        if (arch_after936()) {
             run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim512<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
         } else {
             run_flash_fwd<Flash_fwd_kernel_traits<Headdim, 64, 32, 4, false, true, T>, Is_dropout, Is_causal>(params, stream);

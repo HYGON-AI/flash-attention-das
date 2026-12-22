@@ -528,6 +528,10 @@ def test_flash_attn_varlen_output_fp8(
         pytest.skip()  # Reference implementation OOM
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
+    gcnArchName=getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "")
+    if gcnArchName.startswith("gfx928") or gcnArchName.startswith("gfx936"):
+        pytest.skip("requires arch above gfx938")
+
     device = "cuda"
     # set seed
     torch.random.manual_seed(0)
