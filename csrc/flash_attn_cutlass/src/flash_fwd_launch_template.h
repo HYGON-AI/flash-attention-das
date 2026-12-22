@@ -9,7 +9,6 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <ATen/Functions.h>
 #include <c10/cuda/CUDAException.h>
-#include <c10/core/GradMode.h>
 #include "static_switch.h"
 #include "flash.h"
 #include "flash_fwd_kernel.h"
@@ -39,10 +38,11 @@
 
 static const int small_seq = get_env_("FLASH_ATTENTION_SMALL_SEQ");
 static const bool fast_softmax = get_env_("FLASH_ATTENTION_FAST_SOFTMAX");
-static const bool is_training = at::GradMode::is_enabled();
 static const bool fa_bi_enable = get_env_("FA_BATCH_INVARIANCE_ENABLE");
 
-static const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+static inline int get_sm_count() {
+    return at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+}
 
 template<typename Base>
 struct Flash_fwd_d256_steady_traits : Base {
@@ -421,7 +421,7 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
             int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count||seq>0 || fa_bi_enable) {
+            if (params.seqlen_q <= 64||params.h * params.b * mblocks< 4*get_sm_count()||seq>0 || fa_bi_enable) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, 64, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
             } else {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim64<Headdim, Is_dropout ? 128 : 256, 64, 4, T>, Is_dropout, Is_causal>(params, stream);
@@ -450,7 +450,7 @@ void run_mha_fwd_hdim96(Flash_fwd_params &params, cudaStream_t stream) {
     DROPOUT_SWITCH(params.p_dropout < 1.f, Is_dropout, [&] {
         if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a") {
             int mblocks = (params.seqlen_q + 64 - 1) / 64;
-            if(params.seqlen_q <= 64||params.h * params.b * mblocks< 4*sm_count || fa_bi_enable){
+            if(params.seqlen_q <= 64||params.h * params.b * mblocks< 4*get_sm_count() || fa_bi_enable){
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits_dim96<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);
             }
             else{
@@ -469,7 +469,7 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
         const auto arch = get_device_name();
         if (arch == "gfx936" || arch == "gfx938" || arch == "gfx92a") {
             const int mblocks = (params.seqlen_q + 63) / 64;
-            if (params.d != Headdim || params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * sm_count || fa_bi_enable) {
+            if (params.d != Headdim || params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count() || fa_bi_enable) {
                 using Traits = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
                 run_flash_fwd_16x64_prefetch<Traits, Is_dropout, Is_causal>(params, stream);
             } else if (arch == "gfx92a" && fast_softmax) {
