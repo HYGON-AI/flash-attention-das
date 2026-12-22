@@ -3,6 +3,7 @@
 #pragma once
 
 #include "sparse_attention.h"
+#include "qsa_paged_topk.h"
 #include <algorithm>
 
 namespace qsa_paged_decode {
@@ -11,9 +12,9 @@ using sparse_attention_detail::mmac::Half4;
 using sparse_attention_detail::mmac::Float4;
 
 static constexpr int MAX_ROWS = 96;
-static constexpr int BLOCK_TOPK = 512;
-static constexpr int COMPRESS_RATIO = 4;
-static constexpr int OUTPUT_WIDTH = BLOCK_TOPK * COMPRESS_RATIO + (COMPRESS_RATIO - 1);  // 2051
+static constexpr int BLOCK_TOPK = qsa_paged_topk::kTop;
+static constexpr int COMPRESS_RATIO = qsa_paged_topk::kRatio;
+static constexpr int OUTPUT_WIDTH = qsa_paged_topk::kWidth;
 static constexpr int HIST1_BINS = 512;
 static constexpr int HIST2_BINS = 2048;
 static constexpr int CAND_CAP = 16384;
@@ -40,7 +41,6 @@ struct ReqGroup {
 };
 
 struct RowMeta {
-    int32_t req_id;
     int32_t seq_len;
     int32_t visible;
     int32_t tail_start;
@@ -86,19 +86,15 @@ void qsa_prep_groups_and_clear_kernel(
             seq_len = sequence_lengths[req];
             int64_t qpos = query_positions[tid];
             if (qpos >= 0 && seq_len > 0) {
-                int64_t qb = (min(qpos, int64_t(seq_len) - 1) + 1) >> 2;
-                int64_t sb = (int64_t)seq_len >> 2;
-                int64_t v = (qb < sb) ? qb : sb;
-                if (v > max_cap_blocks) v = max_cap_blocks;
-                if (v < 0) v = 0;
-                vis = (int32_t)v;
+                const int64_t causal = qsa_paged_topk::causal_length(qpos, seq_len);
+                vis = min(int(causal / COMPRESS_RATIO), max_cap_blocks);
                 if ((qpos >> 2) <= (seq_len >> 2)) {
                     tail_start = int32_t(qpos & ~int64_t(3));
                     tail_count = (int(qpos & 3) + 1) & 3;
                 }
             }
         }
-        row_meta[tid] = {req, seq_len, vis, tail_start, tail_count};
+        row_meta[tid] = {seq_len, vis, tail_start, tail_count};
         sReq[tid] = (vis > BLOCK_TOPK) ? req : -1;
         sVis[tid] = vis;
     }
@@ -121,27 +117,21 @@ void qsa_prep_groups_and_clear_kernel(
 
             int32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
             int32_t n_tok = 0;
-            while (m0 != 0ull && n_tok < 4) {
-                int idx = __ffsll((unsigned long long)m0) - 1;
-                m0 &= (m0 - 1ull);
-                act0 &= ~(1ull << idx);
-                if (n_tok == 0) r0 = idx;
-                else if (n_tok == 1) r1 = idx;
-                else if (n_tok == 2) r2 = idx;
-                else r3 = idx;
-                ++n_tok;
-            }
-            while (m1 != 0ull && n_tok < 4) {
-                int bit = __ffsll((unsigned long long)m1) - 1;
-                m1 &= (m1 - 1ull);
-                act1 &= ~(1ull << bit);
-                int idx = 64 + bit;
-                if (n_tok == 0) r0 = idx;
-                else if (n_tok == 1) r1 = idx;
-                else if (n_tok == 2) r2 = idx;
-                else r3 = idx;
-                ++n_tok;
-            }
+            auto take_rows = [&](uint64_t mask, uint64_t& active, int offset) {
+                while (mask && n_tok < 4) {
+                    const int bit = __ffsll((unsigned long long)mask) - 1;
+                    mask &= mask - 1;
+                    active &= ~(1ull << bit);
+                    const int row = offset + bit;
+                    if (n_tok == 0) r0 = row;
+                    else if (n_tok == 1) r1 = row;
+                    else if (n_tok == 2) r2 = row;
+                    else r3 = row;
+                    ++n_tok;
+                }
+            };
+            take_rows(m0, act0, 0);
+            take_rows(m1, act1, 64);
 
             if (tid == 0) {
                 ReqGroup grp;
@@ -152,11 +142,7 @@ void qsa_prep_groups_and_clear_kernel(
                 grp.v1 = (n_tok > 1) ? sVis[r1] : 0;
                 grp.v2 = (n_tok > 2) ? sVis[r2] : 0;
                 grp.v3 = (n_tok > 3) ? sVis[r3] : 0;
-                int32_t mv = grp.v0;
-                if (grp.v1 > mv) mv = grp.v1;
-                if (grp.v2 > mv) mv = grp.v2;
-                if (grp.v3 > mv) mv = grp.v3;
-                grp.max_vis = mv;
+                grp.max_vis = max(max(grp.v0, grp.v1), max(grp.v2, grp.v3));
                 req_groups[g_cnt] = grp;
             }
             ++g_cnt;
@@ -198,7 +184,7 @@ void qsa_score_vmmac_kernel(
     const int32_t r0 = gptr->r0, r1 = gptr->r1, r2 = gptr->r2, r3 = gptr->r3;
     const int32_t v0 = gptr->v0, v1 = gptr->v1, v2 = gptr->v2, v3 = gptr->v3;
     const int32_t max_vis = gptr->max_vis;
-    if (max_vis <= BLOCK_TOPK) return;
+    // Prep only groups rows with more than BLOCK_TOPK visible scores.
 
     const int total_chunks64 = (max_vis + 63) >> 6;
     const int c64_start = (split_id * total_chunks64) / num_splits;
@@ -210,8 +196,7 @@ void qsa_score_vmmac_kernel(
     const int lane_id = tid & 63;
     const int l_lo = lane_id & 15;
     const int l_hi = lane_id >> 4;
-    const int load_k_off = (lane_id & 15) * 8;
-    const int load_key_sub = lane_id >> 4;
+    const int load_k_off = l_lo * 8;
 
     constexpr int K_DIM = 128;
     constexpr int LDS_STRIDE = K_DIM + 8;
@@ -270,21 +255,21 @@ void qsa_score_vmmac_kernel(
                 const uint16_t* k_base = k_cache_ptr + (int64_t)pp * page_stride_u16 + (int64_t)cur_off * K_DIM;
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
-                    const int kl = p * 4 + load_key_sub;
+                    const int kl = p * 4 + l_hi;
                     uint4 v = *reinterpret_cast<const uint4*>(k_base + (int64_t)kl * K_DIM + load_k_off);
                     *reinterpret_cast<uint4*>(&sK[wave_id][kl][load_k_off]) = v;
                 }
             } else {
                 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
-                    const int kl = p * 4 + load_key_sub;
+                    const int kl = p * 4 + l_hi;
                     *reinterpret_cast<uint4*>(&sK[wave_id][kl][load_k_off]) = {0, 0, 0, 0};
                 }
             }
         } else {
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                const int kl = p * 4 + load_key_sub;
+                const int kl = p * 4 + l_hi;
                 const int gc = cur_c + kl;
                 uint4 v = {0, 0, 0, 0};
                 bool valid = false;

@@ -14,8 +14,6 @@ if torch.cuda.is_available():
         flash_attn_with_kvcache,
         vllm_flash_attn_with_kvcache,
         sparse_attn_func,
-        sparse_gqa_attn_func,
-        sparse_gqa_attn_fp8_func,
         qsa_paged_select_tokens_func,
         dmtp_paged_attn_fp8_func,
         store_kv_fp8_func,

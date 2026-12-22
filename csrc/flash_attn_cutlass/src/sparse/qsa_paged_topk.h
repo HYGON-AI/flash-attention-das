@@ -14,10 +14,18 @@ namespace qsa_paged_topk {
 
 constexpr int kThreads = 512;
 constexpr int kTop = 512;
+constexpr int kRatio = 4;
+constexpr int kWidth = kTop * kRatio + kRatio - 1;
 constexpr int kLongSingleRowMinBlocks = 24576;
 constexpr int kBins = 2048;
 constexpr int kFinal = 2048;
 constexpr int kItems = kFinal / kThreads;
+
+// Clamp before adding one so INT64_MAX and negative padding positions are safe.
+// All callers pass a nonnegative sequence length.
+__device__ __forceinline__ int64_t causal_length(int64_t position, int64_t length) {
+    return position < 0 ? 0 : min(position, length - 1) + 1;
+}
 
 using Scan = hipcub::BlockScan<int, kThreads>;
 using Sort = hipcub::BlockRadixSort<float, kThreads, kItems, int>;
@@ -96,7 +104,7 @@ struct Threshold {
     int num_selected;
 };
 
-template<int Step, bool Fine = false, bool Deterministic = false>
+template<int Step, bool Fine = false, bool Deterministic = false, bool GroupScan = false>
 __device__ __forceinline__ bool refine(const float* row, int count, Scratch<Deterministic>& scratch,
                                       Threshold& state, uint32_t& pattern, int* selected) {
     constexpr int shift = Step == 2 ? 21 : Step == 3 ? 10 : 0;
@@ -115,21 +123,49 @@ __device__ __forceinline__ bool refine(const float* row, int count, Scratch<Dete
     });
     __syncthreads();
 
-    int base = state.num_selected;
-    for (int start = 0; start < kBins; start += kThreads) {
-        const int b = start + threadIdx.x;
-        const int items = scratch.histogram.bins[b];
-        int prefix, total;
-        Scan(scratch.histogram.scan).ExclusiveSum(items, prefix, total);
-        prefix += base;
-        scratch.histogram.bins[b] = prefix;
-        const bool cutoff = prefix < kTop && int64_t(prefix) + items >= kTop;
-        if (cutoff) {
-            state.bin = b;
-            state.size = items;
+    if constexpr (GroupScan) {
+        static_assert(Step == 0 && Fine, "group scan requires first-pass fine bins");
+        // The first pass only needs the cutoff. Combine four adjacent
+        // bins per lane, then scan the 512 subtotals once. Unlike Step 3,
+        // Step 0 never consumes the prefixes for individual bins.
+        constexpr int width = kBins / kThreads;
+        static_assert(kBins == width * kThreads);
+        const int b = int(threadIdx.x) * width;
+        int bins[width], sum = 0;
+#pragma unroll
+        for (int i = 0; i < width; ++i) {
+            bins[i] = scratch.histogram.bins[b + i];
+            sum += bins[i];
         }
-        if (__syncthreads_or(cutoff)) break;
-        base += total;
+        int prefix;
+        Scan(scratch.histogram.scan).ExclusiveSum(sum, prefix);
+        int left = kTop - prefix;
+#pragma unroll
+        for (int i = 0; i < width; ++i) {
+            if (left > 0 && left <= bins[i]) {
+                state.bin = b + i;
+                state.size = bins[i];
+            }
+            left -= bins[i];
+        }
+        __syncthreads();
+    } else {
+        int base = state.num_selected;
+        for (int start = 0; start < kBins; start += kThreads) {
+            const int b = start + threadIdx.x;
+            const int items = scratch.histogram.bins[b];
+            int prefix, total;
+            Scan(scratch.histogram.scan).ExclusiveSum(items, prefix, total);
+            prefix += base;
+            scratch.histogram.bins[b] = prefix;
+            const bool cutoff = prefix < kTop && int64_t(prefix) + items >= kTop;
+            if (cutoff) {
+                state.bin = b;
+                state.size = items;
+            }
+            if (__syncthreads_or(cutoff)) break;
+            base += total;
+        }
     }
     const int cutoff = state.bin;
     const bool fits = state.size <= kFinal;
@@ -242,7 +278,7 @@ __device__ __forceinline__ void rank_final_bin(Scratch<Deterministic>& scratch,
     __syncthreads();
 }
 
-template<bool SmallBatch, bool MayRefine = false, bool Prefill = false, bool Deterministic = false>
+template<bool SmallBatch, bool MayRefine = false, bool Prefill = false, bool Deterministic = false, bool GroupScan = false>
 __device__ __forceinline__ int select_block(const float* scores, int count) {
     if (count <= kTop) {
         return int(threadIdx.x) < count ? (Deterministic ? count - 1 - int(threadIdx.x) : int(threadIdx.x)) : -1;
@@ -259,7 +295,7 @@ __device__ __forceinline__ int select_block(const float* scores, int count) {
     const bool use_fine_bins = (MayRefine && count >= kLongSingleRowMinBlocks) ||
                                (Prefill && count >= 1024);
     const bool refine_again = use_fine_bins
-        ? refine<0, true>(scores, count, scratch, state, pattern, selected)
+        ? refine<0, true, Deterministic, GroupScan>(scores, count, scratch, state, pattern, selected)
         : refine<0>(scores, count, scratch, state, pattern, selected);
     if (refine_again &&
         refine<1>(scores, count, scratch, state, pattern, selected) &&
@@ -293,21 +329,19 @@ static __global__ __launch_bounds__(kThreads) void select512(
 // Each thread owns one four-token group, so no intermediate [M,512]
 // buffer or separate expansion launch is needed. All bounds use live
 // device metadata, including during decode graph replay.
-template<bool MayRefine = false, bool Prefill = false, bool Deterministic = false>
+template<bool MayRefine = false, bool Prefill = false, bool Deterministic = false, bool GroupScan = false>
 static __global__ __launch_bounds__(kThreads) void select_expand_ratio4(
         const float* logits, int columns, const int32_t* requests, const int64_t* positions,
         const int32_t* lengths, int num_requests, int32_t* output) {
-    constexpr int kRatio = 4;
-    constexpr int kWidth = kTop * kRatio + kRatio - 1;
     const int row = blockIdx.x;
     const int req = requests[row];
     const int length = req >= 0 && req < num_requests ? max(0, lengths[req]) : 0;
     const int64_t pos = positions[row];
     // Clamp before narrowing: a large negative padding position can wrap
     // to a positive int32 in the internal scorer's visible-count output.
-    const int64_t causal = pos < 0 ? 0 : min(pos, int64_t(length) - 1) + 1;
+    const int64_t causal = causal_length(pos, length);
     const int count = int(min(causal / kRatio, int64_t(columns)));
-    const int group = select_block<true, MayRefine, Prefill, Deterministic>(
+    const int group = select_block<true, MayRefine, Prefill, Deterministic, GroupScan>(
         logits + int64_t(row) * columns, count);
     int32_t* tokens = output + int64_t(row) * kWidth;
     if constexpr (Deterministic) {
@@ -331,8 +365,7 @@ static __global__ __launch_bounds__(kThreads) void select_expand_ratio4(
     // The tail follows the last selected group, including short graph rows.
     auto tail_token = [&](int column) {
         const int offset = column - prefix;
-        if (offset >= 0 && offset < tail && tail_start < length &&
-            offset < int64_t(length) - tail_start) return int(tail_start + offset);
+        if (offset >= 0 && offset < tail && offset < int64_t(length) - tail_start) return int(tail_start + offset);
         return -1;
     };
 #pragma unroll

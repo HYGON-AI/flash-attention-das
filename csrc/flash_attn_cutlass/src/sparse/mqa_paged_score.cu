@@ -804,19 +804,23 @@ qsa_paged_detail::score_validated(const at::Tensor &q, const at::Tensor &k_cache
         q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0 && k_cache.stride(0) % 8 == 0 &&
         k_cache.stride(1) % 8 == 0 && is_pointer_aligned_8(q) && is_pointer_aligned_8(k_cache)) {
         const int64_t rows = q.size(0), requests = page_table.size(0), page = k_cache.size(1);
-        const bool prefill = compress_ratio == 4 && columns >= 8192 && columns <= INT32_MAX &&
-                             qsa_paged_detail::runtime_score_page(page);
+        const bool schedulable = compress_ratio == 4 && columns <= INT32_MAX &&
+                                 qsa_paged_detail::runtime_score_page(page);
+        const bool long_prefill = schedulable && columns >= kLongPrefillColumns;
         // On small, heavily interleaved decode batches the one-row grid
         // keeps more useful work in flight than the scheduled four-row grid.
-        const bool can_pack = prefill && rows >= 64 && requests <= rows / 16;
-        if (rows >= 128 || can_pack) {
+        const bool can_pack = rows >= 64 && requests <= rows / 16;
+        if (rows >= 128 || (long_prefill && can_pack)) {
             hipDeviceProp_t props{};
             C10_HIP_CHECK(hipGetDeviceProperties(&props, q.get_device()));
             const std::string arch(props.gcnArchName);
             const bool gfx92a = arch.compare(0, 6, "gfx92a") == 0;
             const bool gfx938_select = arch.compare(0, 6, "gfx938") == 0 &&
-                selector_topk == 512 && default_scale && prefill;
-            if (arch.compare(0, 6, "gfx936") == 0 || (gfx92a && rows >= 128) || gfx938_select) {
+                selector_topk == 512 && default_scale && long_prefill;
+            const bool gfx936 = arch.compare(0, 6, "gfx936") == 0;
+            if (gfx936 || (gfx92a && rows >= 128) || gfx938_select) {
+                // A large row batch amortizes the scheduled kernel on shorter prefixes.
+                const bool prefill = long_prefill || (gfx936 && schedulable && rows >= 512 && columns >= 4096);
                 const int64_t tiles = (columns + 255) / 256;
                 const int64_t groups4 = (rows + 3) / 4;
                 auto launch = [&](auto kernel, int64_t x, int64_t y = 1) {

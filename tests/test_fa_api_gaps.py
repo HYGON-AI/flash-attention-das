@@ -99,35 +99,6 @@ def test_sparse_region(fa, rand, phase, fp8, valid, monkeypatch):
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("per_head", [False, True])
-def test_sparse_gqa_segments(fa, rand, fp8, per_head):
-    q = rand(3, 8, 256)
-    k, v = rand(260, 2, 256), rand(260, 2, 256)
-    slots = torch.full((3, 2, 16), -1, device="cuda", dtype=torch.int64)
-    slots[0, :, :3] = ints([0, 63, 63])
-    slots[1, :, :3] = ints([1, 64, 127])
-    if per_head:
-        slots[:2, 1, 0] = 5
-    if fp8:
-        k, v = k.to(torch.float8_e4m3fn), v.to(torch.float8_e4m3fn)
-    fn = fa.sparse_gqa_attn_fp8_func if fp8 else fa.sparse_gqa_attn_func
-    out = fn(q, k, v, slots if per_head else slots[:, 0], ints([0, 1, 3]),
-             ints([0, 129, 260]), ints([129, 131]), k_scale=0.5, v_scale=2.0, max_seqlen_q=2)
-    assert out.shape == q.shape
-    k, v = k.float(), v.float()
-    for row, base in enumerate([0, 129]):
-        for group in range(2):
-            heads = slice(4 * group, 4 * group + 4)
-            selected = slots[row, group, :3] + base
-            keys, values = k[selected, group], v[selected, group]
-            scores = q[row, heads].float() @ keys.T / 16
-            if fp8:
-                scores, values = scores * 0.5, values * 2
-            check(out[row, heads], scores.softmax(-1) @ values)
-    assert torch.isnan(out[2]).all(), "empty leading block must yield NaN per packed GQA contract"
-
-
-@pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
 @pytest.mark.parametrize("size", [63, 64, 65])
 def test_sparse_paged_request_isolation(fa, rand, fp8, size):
     q = rand(2, 4, 256)

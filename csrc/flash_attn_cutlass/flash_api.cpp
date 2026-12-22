@@ -2993,25 +2993,6 @@ void pagedkv_to_contiguouskv(
     int max_seq_len,
     int layout);
 
-// Sparse GQA chunk-prefill. Python and C++ use scale before the optional
-// Python max-query-length argument (which is concrete at this C++ boundary).
-at::Tensor sparse_gqa_attention(
-    const at::Tensor &q,
-    const at::Tensor &k,
-    const at::Tensor &v,
-    const at::Tensor &indices,
-    const at::Tensor &cu_q,
-    const at::Tensor &cu_k,
-    const at::Tensor &kv_lens,
-    double scale,
-    int64_t max_seqlen_q);
-
-at::Tensor sparse_gqa_attention_fp8(
-    const at::Tensor &q, const at::Tensor &k, const at::Tensor &v,
-    const at::Tensor &indices, const at::Tensor &cu_q,
-    const at::Tensor &cu_k, const at::Tensor &kv_lens,
-    double scale, double k_scale, double v_scale, int64_t max_seqlen_q);
-
 std::vector<at::Tensor> mqa_paged_score(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &page_table,
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
@@ -3117,10 +3098,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fwd_sparse", &mha_fwd_sparse, "Forward sparse pass");
     m.def("fwd_sparse_mean_pool_fast", &mean_pool_fast, "before mha_fwd_sparse");
     m.def("varlen_fwd_sparse", &mha_varlen_fwd_sparse, "Forward pass sparse (variable length)");
-    m.def("sparse_gqa_attention", &sparse_gqa_attention,
-          "Sparse GQA forward (packed chunk-prefill)");
-    m.def("sparse_gqa_attention_fp8", &sparse_gqa_attention_fp8,
-          "Sparse GQA forward with FP8 KV and FP16/BF16 Q/output");
     m.def("sparse_gqa_attention_backward", &sparse_gqa_attention_backward,
           "BF16 training sparse GQA backward",
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("out"),
