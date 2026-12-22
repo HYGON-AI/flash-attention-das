@@ -2290,11 +2290,18 @@ def flash_attn_varlen_func(
             or all(s is not None for s in (q_descale, k_descale, v_descale))
         )
     )
-    use_direct_paged = (
+    pa_q_rows = max_seqlen_q * (nheads_q // nheads_kv) if nheads_kv > 0 else 0
+    pa_q_rows_valid = (
+        nheads_kv > 0
+        and nheads_q % nheads_kv == 0
+        and pa_q_rows <= 64
+        and (pa_q_rows <= 32 or pa_q_rows % 2 == 0)
+    )
+    use_direct_paged = ((
         (max_seqlen_q == 1 or is_mtp)
         and block_size == 64
         and head_dim_qk == head_dim_v
-    ) or use_mixed_pa_192_128
+    ) or use_mixed_pa_192_128) and pa_q_rows_valid
     if use_direct_paged and not FA_BATCH_INVARIANCE_ENABLE:
         # Preserve legacy behavior: direct PA ignores softcap.
         if out==None:
