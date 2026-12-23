@@ -149,6 +149,25 @@ def test_varlen_head_dim_tail_stores(fa, rng, dim, dtype):
         compare(out[None, start:end], reference(*inputs, causal=True), f"varlen head_dim={dim}")
 
 
+@pytest.mark.parametrize("dim", [104, 111, 112, 120, 232, 239, 240, 248])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("varlen", [False, True])
+def test_backward_head_dim_tails(fa, rng, dim, dtype, varlen):
+    inputs = [sample(rng, 2, 129, 2, dim, dtype=dtype).requires_grad_() for _ in range(3)]
+    if varlen:
+        cu = torch.tensor([0, 129, 258], device="cuda", dtype=torch.int32)
+        out = fa.flash_attn_varlen_func(*(x.flatten(0, 1) for x in inputs), cu, cu, 129, 129, causal=True)
+        out = out.view_as(inputs[0])
+    else:
+        out = fa.flash_attn_func(*inputs)
+    grad = sample(rng, *out.shape, dtype=dtype)
+    actual = torch.autograd.grad(out, inputs, grad)
+    refs = [x.detach().float().requires_grad_() for x in inputs]
+    expected = torch.autograd.grad(reference(*refs, causal=varlen), refs, grad.float())
+    for name, result, ref in zip(("dq", "dk", "dv"), actual, expected):
+        compare(result, ref, name)
+
+
 @pytest.mark.parametrize("length,heads", [(8191, 16), (8192, 15), (8192, 16), (8193, 16)])
 @torch.no_grad()
 def test_mr346_long_key_padding(fa, rng, length, heads):

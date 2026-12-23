@@ -3285,16 +3285,12 @@ inline __device__ void compute_dq_1rowblock_16x64_prefetch(const Params &params,
             {                
                 col = (laneId / 16) * 2 + k * 32;
                 using result_type = hytlass::Array<Element, 2>;
-                if constexpr (Is_even_K)
-                {
-                    for (int ei = 0; ei < 4; ++ei)
-                    {
+                for (int ei = 0; ei < 4; ++ei, col += 8) {
+                    if (Is_even_K || k * 32 + ei * 8 < params.d) {
                         result_type res;
                         res[0] = flash::convert_type<Element>(acc_dq(ei, m, k) *  params.scale_softmax_rp_dropout);
                         res[1] = flash::convert_type<Element>(acc_dq(ei + 4, m, k) *  params.scale_softmax_rp_dropout);
                         *(result_type*)(&gdQ(row, col)) = res;
-                        col += 8;
-
                     }
                 }
             }
@@ -4681,7 +4677,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 4, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<4, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -4690,7 +4686,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 5, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<5, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -4699,7 +4695,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 6, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<6, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -4708,7 +4704,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gK, sK, 7, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<7, K_BUFF_SIZE, Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }
@@ -4850,7 +4846,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gV, sV, 4, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gV, sV, 4, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<4, K_BUFF_SIZE, Is_even_MN>(gV, sV, params.v_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }     
@@ -4859,7 +4855,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gV, sV, 5, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gV, sV, 5, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<5, K_BUFF_SIZE, Is_even_MN>(gV, sV, params.v_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }     
@@ -4868,7 +4864,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gV, sV, 6, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gV, sV, 6, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<6, K_BUFF_SIZE, Is_even_MN>(gV, sV, params.v_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }     
@@ -4877,7 +4873,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
         s_barrier();
 
         if constexpr(!Is_even_K) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gV, sV, 7, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, K_BUFF_SIZE>(gV, sV, 7, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         } else {
             lds_direct_copy_even_k_dim256<7, K_BUFF_SIZE, Is_even_MN>(gV, sV, params.v_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
         }     
@@ -5086,7 +5082,6 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
     auto gmem_thr_copy_dQ = gmem_tiled_copy_dQ.get_thread_slice(tidx);
 
     Tensor taccdQrdQ = gmem_thr_copy_dQ.retile_S(acc_dq);
-    Tensor taccdQgdQ = gmem_thr_copy_dQ.partition_D(gdQ);
 
     Tensor cdQ = make_identity_tensor(make_shape(size<0>(gdQ), size<1>(gdQ)));    // (BLK_N,BLK_K) -> (blk_n,blk_k)
 
@@ -5105,12 +5100,9 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
             #pragma unroll
             for (int k = 0; k < size<2>(taccdQrdQ); k++)
             {                
-                const int col_id = get<1>(tdQcdQ(0, 0, k));
-                if constexpr (Is_even_K)
-                {
-                    int col = (laneId / 16) * 2 + k * 32;
-                    for (int ei = 0; ei < 4; ++ei)
-                    {
+                int col = (laneId / 16) * 2 + k * 32;
+                for (int ei = 0; ei < 4; ++ei, col += 8) {
+                    if (Is_even_K || k * 32 + ei * 8 < params.d) {
                         using __float2  = __attribute__((ext_vector_type(2))) float;
                         __float2 scale_softmax_rp_dropoutx2 = {params.scale_softmax_rp_dropout, params.scale_softmax_rp_dropout};
                         __float2 acc_dqx2 = {acc_dq(ei, m, k), acc_dq(ei + 4, m, k)};
@@ -5121,16 +5113,6 @@ inline __device__ void compute_dq_1rowblock_16x64_dim256_prefetch(const Params &
                         res[0] = flash::convert_type<Element>(resx2[0]);
                         res[1] = flash::convert_type<Element>(resx2[1]);
                         *(result_type*)(&gdQ(row, col)) = res;
-                        col += 8;
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < size<0>(taccdQrdQ); i++)
-                    {          
-                        if (Is_even_K || col_id + i * 4 < params.d) {
-                            taccdQgdQ(i, m, k) = flash::convert_type<Element>(taccdQrdQ(i, m, k) * params.scale_softmax_rp_dropout);
-                        }   
                     }
                 }
             }
@@ -11933,7 +11915,7 @@ inline __device__ void compute_dk_trans_1colblock_16x64_dim256_prefetch(const Pa
                 col = (laneId / 16) * 2 + ni * 32;
                 for (int ei = 0; ei < 4; ++ei) {
                     using result_type = hytlass::Array<Element, 2>;
-                    if constexpr (Is_even_K)
+                    if (Is_even_K || ni * 32 + ei * 8 < params.d)
                     {
                         result_type res;
                         res[0] = flash::convert_type<Element>(acc_dk(ei, mi, ni) * params.scale_softmax_rp_dropout);
@@ -12452,7 +12434,7 @@ inline __device__ void compute_dv_trans_1colblock_16x64_dim256_prefetch(const Pa
                 col = (laneId / 16) * 2 + ni * 32;
                 for (int ei = 0; ei < 4; ++ei) {
                     using result_type = hytlass::Array<Element, 2>;
-                    if constexpr (Is_even_K)
+                    if (Is_even_K || ni * 32 + ei * 8 < params.d_value)
                     {
                         result_type res;
                         // res[0] = flash::convert_type<Element>(acc_dk(ei, mi, ni) * params.scale_softmax_rp_dropout);
@@ -14082,12 +14064,15 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_prefetch(const Params
                     col = (laneId / 16) * 2 + ni * 32;
                     for (int ei = 0; ei < 4; ++ei) {
                         using result_type = hytlass::Array<Element, 2>;
-                        if constexpr (Is_even_K)
+                        if (Is_even_K || ni * 32 + ei * 8 < params.d)
                         {
                             result_type res;
                             res[0] = flash::convert_type<Element>(acc_dk(ei, mi, ni) * params.scale_softmax_rp_dropout);
                             res[1] = flash::convert_type<Element>(acc_dk(ei + 4, mi, ni) * params.scale_softmax_rp_dropout);
                             *(result_type*)(&gdK(row, col)) = res;
+                        }
+                        if (Is_even_K || ni * 32 + ei * 8 < params.d_value) {
+                            result_type res;
                             res[0] = flash::convert_type<Element>(!Is_dropout ? acc_dv(ei, mi, ni) : acc_dv(ei, mi, ni) * params.rp_dropout);
                             res[1] = flash::convert_type<Element>(!Is_dropout ? acc_dv(ei + 4, mi, ni) : acc_dv(ei + 4, mi, ni) * params.rp_dropout);
                             *(result_type*)(&gdV(row, col)) = res;

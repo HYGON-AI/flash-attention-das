@@ -367,6 +367,12 @@ else:
     _wrapped_flash_attn_backward = _flash_attn_backward
 
 
+def _pad_varlen_bwd(q, k, v, out):
+    # Match forward padding before allocating gradients. The binding already pads dout.
+    return [torch.nn.functional.pad(x, (0, -x.size(-1) % 8)) if x.size(-1) % 8 else x
+            for x in (q, k, v, out)]
+
+
 @_torch_custom_op_wrapper("flash_attn::_flash_attn_varlen_backward",mutates_args=("dq", "dk", "dv"),device_types="cuda",)
 def _flash_attn_varlen_backward(
     dout: torch.Tensor,
@@ -879,6 +885,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, cu_seqlens, rng_state = ctx.saved_tensors
+        q, k, v, out = _pad_varlen_bwd(q, k, v, out)
         qkv_shape = q.shape[:-2] + (3, *q.shape[-2:])
         dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
         _wrapped_flash_attn_varlen_backward(
@@ -1061,6 +1068,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
+        q, k, v, out = _pad_varlen_bwd(q, k, v, out)
         dq = torch.empty_like(q)
         kv_shape = k.shape[:-2] + (2, *k.shape[-2:])
         dkv = torch.empty(kv_shape, dtype=k.dtype, device=k.device)
@@ -1147,7 +1155,7 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.alibi_slopes = alibi_slopes
             ctx.deterministic = deterministic
             ctx.bhsd = bhsd
-            ctx.qk_headdim = q.shape[-1]
+            ctx.qk_headdim = head_size_og
         out = out_padded[..., :head_size_og]
         return out if not return_softmax else (out, softmax_lse, S_dmask)
 
@@ -1288,6 +1296,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
+        q, k, v, out = _pad_varlen_bwd(q, k, v, out)
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _wrapped_flash_attn_varlen_backward(
             dout,
