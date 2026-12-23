@@ -70,10 +70,9 @@ namespace
 bool valid_head_dim(int64_t dim) { return dim == 64 || dim == 128 || dim == 192 || dim == 256; }
 
 // Keep one routing policy for preprocessing and actual kernel dispatch.
-bool use_simple_pa(int64_t dim, int value_dim, int64_t page_size, int left, int right, void *alibi, void *sink)
+bool use_simple_pa(int64_t dim, int64_t page_size, int left, int right, void *alibi, void *sink)
 {
-    return dim == 64 || dim == 192 || (dim == 128 && value_dim != 128 && value_dim != 256) ||
-           (dim == 256 && value_dim != 128 && value_dim != 256) || page_size == 128 || left >= 0 || right >= 0 ||
+    return dim == 64 || dim == 192 || page_size == 128 || left >= 0 || right >= 0 ||
            alibi != nullptr || sink != nullptr;
 }
 } // namespace
@@ -118,8 +117,8 @@ void paged_attention_impl(torch::Tensor &out,
     const int64_t value_dim = value_cache.size(layout == PA_LAYOUT_CUSTOM ? 2 : 3);
     TORCH_CHECK(q_heads > 0 && kv_heads > 0 && q_heads % kv_heads == 0,
                 "PA query heads must be a positive multiple of KV heads");
-    TORCH_CHECK(valid_head_dim(dim) && valid_head_dim(value_dim),
-                "PA QK and V dimensions must each be 64, 128, 192 or 256");
+    TORCH_CHECK(valid_head_dim(dim) && value_dim == dim,
+                "PA QK and V head dimensions must match and be 64, 128, 192 or 256");
     TORCH_CHECK(key_cache.size(3) == dim && (page_size == 64 || page_size == 128),
                 "PA K must match the Q dimension and use 64-token or 128-token pages");
     TORCH_CHECK(value_cache.size(0) == key_cache.size(0) && value_cache.size(head_axis) == kv_heads &&
@@ -219,7 +218,7 @@ void paged_attention_impl(torch::Tensor &out,
         params.sink_per_head = sinks.size(0) == q_heads;
     }
     params.use_simple = use_simple_pa(
-        dim, value_dim, page_size, window_size_left, window_size_right, params.alibi_slopes_ptr, params.s_aux_ptr);
+        dim, page_size, window_size_left, window_size_right, params.alibi_slopes_ptr, params.s_aux_ptr);
     // The generic layout 0 opt kernel widens the page ID before multiplying by the block stride.
     const bool allow_large_kv_cache = layout == PA_LAYOUT_CUSTOM && !params.use_simple;
 #if 0
