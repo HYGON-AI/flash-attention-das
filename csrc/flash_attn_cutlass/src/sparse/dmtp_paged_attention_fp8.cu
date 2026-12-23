@@ -459,7 +459,7 @@ __global__ void store_kv_fp8_e5m2_kernel(
     int64_t k_in_head_stride,
     int64_t v_in_tok_stride,
     int64_t v_in_head_stride,
-    PageStrides k_strides, PageStrides v_strides
+    MainKvStrides strides
 ) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -468,18 +468,16 @@ __global__ void store_kv_fp8_e5m2_kernel(
     const int64_t slot = static_cast<int64_t>(slot_mapping_ptr[t]);
     if (slot < 0 || slot >= capacity) return;
 
-    const int64_t blk_idx = slot / block_size;
-    const int64_t blk_off = slot - blk_idx * block_size;
+    int64_t k_base, v_base;
+    strides.offsets(slot, block_size, h, k_base, v_base);
 
     const bf16x4 k4 = *reinterpret_cast<const bf16x4*>(
         k_ptr + static_cast<int64_t>(t) * k_in_tok_stride + static_cast<int64_t>(h) * k_in_head_stride + lane * 4);
     const bf16x4 v4 = *reinterpret_cast<const bf16x4*>(
         v_ptr + static_cast<int64_t>(t) * v_in_tok_stride + static_cast<int64_t>(h) * v_in_head_stride + lane * 4);
 
-    const auto ko = k_strides.offset(blk_idx, blk_off, h) + lane * 4;
-    const auto vo = v_strides.offset(blk_idx, blk_off, h) + lane * 4;
-    *reinterpret_cast<uint32_t*>(k_cache_ptr + ko) = pack_e5m2x4(k4, k_inv_scale);
-    *reinterpret_cast<uint32_t*>(v_cache_ptr + vo) = pack_e5m2x4(v4, v_inv_scale);
+    reinterpret_cast<uint32_t*>(k_cache_ptr + k_base)[lane] = pack_e5m2x4(k4, k_inv_scale);
+    reinterpret_cast<uint32_t*>(v_cache_ptr + v_base)[lane] = pack_e5m2x4(v4, v_inv_scale);
 }
 
 }  // namespace
@@ -601,7 +599,7 @@ void store_kv_fp8(
             slot_mapping.data_ptr<Slot>(), page_size, k_cache.size(0) * page_size,
             qsa_kv::inv_scale(float(k_scale)), qsa_kv::inv_scale(float(v_scale)),
             k.stride(0), k.stride(1), v.stride(0), v.stride(1),
-            qsa_kv::strides(k_cache), qsa_kv::strides(v_cache));
+            qsa_kv::main_kv_strides(k_cache, v_cache));
         C10_HIP_CHECK(hipGetLastError());
     };
     if (slot_mapping.scalar_type() == at::kInt) launch(int32_t{});

@@ -2865,21 +2865,6 @@ def sparse_attn_func(
     )
     return (out, softmax_lse) if return_softmax_lse else out
 
-def _prepare_sparse_gqa_metadata(indices, cu_q, cu_k, kv_lens, max_seqlen_q):
-    metadata = (indices, cu_q, cu_k, kv_lens)
-    if any(t.dtype not in (torch.int32, torch.int64) for t in metadata):
-        raise TypeError("indices and sequence metadata must be int32 or int64")
-    if cu_q.ndim != 1 or cu_k.ndim != 1 or kv_lens.ndim != 1:
-        raise ValueError("cu_q, cu_k and kv_lens must be one-dimensional")
-    if max_seqlen_q is None:
-        # Empty query batches are a supported extension of the target wrapper.
-        max_seqlen_q = (max(1, int((cu_q[1:] - cu_q[:-1]).max().item()))
-                       if kv_lens.numel() and cu_q.numel() > 1 else 1)
-    # Valid metadata must fit int32 and describe in-bounds packed segments.
-    # Avoid a value-checking host synchronization on the explicit-max/graph path.
-    indices, cu_q, cu_k, kv_lens = [t.to(dtype=torch.int32).contiguous() for t in metadata]
-    return indices, cu_q, cu_k, kv_lens, max_seqlen_q
-
 
 def fa_sparse_attention_prefill(
     query: torch.Tensor,
@@ -3482,98 +3467,6 @@ def sparse_gqa_attention_backward(
         q, k, v, out, lse, dout, kv_blocks, q_blocks, mask, scale
     ))
 
-
-def sparse_gqa_attn_func(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    indices: torch.Tensor,
-    cu_q: torch.Tensor,
-    cu_k: torch.Tensor,
-    kv_lens: torch.Tensor,
-    scale: Optional[float] = None,
-    k_scale: Optional[float] = None,
-    v_scale: Optional[float] = None,
-    *,
-    max_seqlen_q: Optional[int] = None,
-) -> torch.Tensor:
-    """Sparse GQA chunk-prefill for matching BF16/FP16 Q, K and V.
-
-    The argument order through ``v_scale`` matches QSA's
-    ``sparse_gqa_fwd_interface_triton_ck``. As in that target, k_scale and
-    v_scale are ignored for non-FP8 K/V; scale defaults to head_dim**-0.5.
-    For FP8 K/V use sparse_gqa_attn_fp8_func instead.
-
-    Supports D=256, GQA groups 1..16, and shared [total_q, topk] or per-head
-    [total_q, Hkv, topk] indices. Indices are request-relative and retain
-    their order/duplicates. The slot window is block-rounded like the target;
-    pad unused slots with -1. Empty rows or empty leading reference blocks
-    return NaN. Positive out-of-range indices are safely masked.
-
-    Metadata may be int32/int64 but must fit int32 and describe valid packed
-    segments. Noncontiguous tensors are copied. Output follows Q's dtype.
-    max_seqlen_q must be at least the largest query length when supplied.
-    Supply it during graph capture to avoid the default max().item() sync.
-    Empty query batches return an empty output. See docs/sparse_gqa.md.
-    """
-    if scale is None:
-        scale = q.shape[-1] ** -0.5
-    indices, cu_q, cu_k, kv_lens, max_seqlen_q = _prepare_sparse_gqa_metadata(
-        indices, cu_q, cu_k, kv_lens, max_seqlen_q
-    )
-    return flash_attn_cuda.sparse_gqa_attention(
-        q.contiguous(), k.contiguous(), v.contiguous(), indices,
-        cu_q, cu_k, kv_lens, float(scale), max_seqlen_q,
-    )
-
-
-def sparse_gqa_attn_fp8_func(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    indices: torch.Tensor,
-    cu_q: torch.Tensor,
-    cu_k: torch.Tensor,
-    kv_lens: torch.Tensor,
-    scale: Optional[float] = None,
-    k_scale: Optional[float] = None,
-    v_scale: Optional[float] = None,
-    *,
-    max_seqlen_q: Optional[int] = None,
-) -> torch.Tensor:
-    """FP8-KV counterpart of QSA's sparse_gqa_fwd_interface_triton_ck.
-
-    Q/output are BF16 or FP16; K/V share one of PyTorch's four FP8 dtypes.
-    Supports D=256, GQA groups 1..16, and 2D or per-KV-head 3D indices.
-    Scales are scalar descales: FP32 QK is multiplied by k_scale, and FP32
-    PV contributions by v_scale. Q/P are not quantized to FP8.
-
-    Argument names and order match the target through v_scale.
-    Pass max_seqlen_q explicitly during graph capture to avoid the target
-    wrapper's host synchronization. Metadata can be int32 or int64 and is
-    normalized to contiguous int32; valid sequence offsets must fit int32.
-    The target's rounded slot window and empty-leading-block NaN behavior are retained.
-    max_seqlen_q must cover every query segment when explicitly supplied.
-    Q/K/V and metadata share a device; metadata offsets must describe valid
-    packed segments and fit int32. Empty query batches return an empty output.
-
-    FP8 decoding follows each storage format, including NaN/Inf. It does not
-    emulate the current gfx936 Triton FP8-to-BF16 special-value conversion bug.
-    FNUZ is a C++ extension where the installed Triton compiler rejects it.
-    FP8 scales must be finite float32 scalars. On gfx936, E4M3FN may use a
-    bounded per-call predecode workspace; see docs/sparse_gqa.md.
-    """
-    if scale is None:
-        scale = q.shape[-1] ** -0.5
-    indices, cu_q, cu_k, kv_lens, max_seqlen_q = _prepare_sparse_gqa_metadata(
-        indices, cu_q, cu_k, kv_lens, max_seqlen_q
-    )
-    return flash_attn_cuda.sparse_gqa_attention_fp8(
-        q.contiguous(), k.contiguous(), v.contiguous(), indices,
-        cu_q, cu_k, kv_lens,
-        float(scale), 1.0 if k_scale is None else float(k_scale),
-        1.0 if v_scale is None else float(v_scale), max_seqlen_q,
-    )
 
 def _auto_sparse_attn_core(
     *,

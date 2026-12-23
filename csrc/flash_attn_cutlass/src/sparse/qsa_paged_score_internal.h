@@ -7,6 +7,9 @@
 
 namespace qsa_paged_detail {
 
+// Scoring and selection use the same boundary, in compressed K columns.
+constexpr int kLongPrefillColumns = 8192;
+
 // A 16-column MMAC subtile can span at most two pages of this size.
 inline bool runtime_score_page(int64_t size) {
     return size >= 16 && size <= INT32_MAX;

@@ -58,16 +58,21 @@ __host__ __device__ __forceinline__ float inv_scale(float scale) {
     return 1.0f / scale;
 }
 
-struct PageStrides {
-    int64_t page, token, head;
+// K and V may have distinct strides. Share the slot division for the two writes.
+struct MainKvStrides {
+    int64_t k_blk, k_tok, k_head, v_blk, v_tok, v_head;
 
-    __device__ __forceinline__ int64_t offset(int64_t p, int64_t t, int h) const {
-        return p * page + t * token + h * head;
+    __device__ __forceinline__ void offsets(int64_t slot, int page_size, int head,
+                                            int64_t& k, int64_t& v) const {
+        const int64_t block = slot / page_size;
+        const int64_t token = slot % page_size;
+        k = block * k_blk + token * k_tok + head * k_head;
+        v = block * v_blk + token * v_tok + head * v_head;
     }
 };
 
-inline PageStrides strides(const at::Tensor& cache) {
-    return {cache.stride(0), cache.stride(1), cache.stride(2)};
+inline MainKvStrides main_kv_strides(const at::Tensor& k, const at::Tensor& v) {
+    return {k.stride(0), k.stride(1), k.stride(2), v.stride(0), v.stride(1), v.stride(2)};
 }
 
 __device__ __forceinline__ uint32_t pack_e5m2x4(bf16x4 x, float inv) {
