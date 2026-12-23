@@ -2243,19 +2243,6 @@ def flash_attn_varlen_func(
     gcn_arch_name = torch.cuda.get_device_properties("cuda").gcnArchName
     is_gfx936 = "gfx936" in gcn_arch_name
     is_gfx938 = "gfx938" in gcn_arch_name
-    use_mixed_pa_192_128 = (
-        is_gfx936
-        and is_mtp
-        and window_size == (-1, -1)
-        and (causal or max_seqlen_q == 1)
-        and layout == "bshd"
-        and q.dtype in (torch.bfloat16, torch.float8_e5m2)
-        and k.dtype == torch.float8_e5m2
-        and head_dim_qk == 192
-        and head_dim_v == 128
-        and block_size in (64, 128)
-        and nheads_q * max_seqlen_q <= nheads_kv * 64
-    )
     # Keep the existing prefix decode/prefill boundary.  This path only
     # replaces prefix prefill; prefix decode remains on its original backend.
     is_prefix_prefill = max_seqlen_q >= 16
@@ -2306,11 +2293,12 @@ def flash_attn_varlen_func(
         and pa_q_rows <= 64
         and (pa_q_rows <= 32 or pa_q_rows % 2 == 0)
     )
-    use_direct_paged = ((
+    use_direct_paged = (
         (max_seqlen_q == 1 or is_mtp)
         and block_size == 64
         and head_dim_qk == head_dim_v
-    ) or use_mixed_pa_192_128) and pa_q_rows_valid
+        and pa_q_rows_valid
+    )
     if use_direct_paged and not FA_BATCH_INVARIANCE_ENABLE:
         # Preserve legacy behavior: direct PA ignores softcap.
         if out==None:
@@ -2330,7 +2318,7 @@ def flash_attn_varlen_func(
         q_pa = q.reshape(bs, max_seqlen_q, nheads_q, head_dim_qk)
         # PA expects 4D output metadata; keep the public 3D tensor and its storage.
         out_pa = out.view(bs, max_seqlen_q, nheads_q, head_dim_v)
-        if pa_layout==2 and  nheads_kv==1 and not use_mixed_pa_192_128:# bshd且khead=1时的特殊优化
+        if pa_layout==2 and nheads_kv==1:# bshd且khead=1时的特殊优化
             flash_attn_cuda.paged_attention(out_pa,q_pa,k.permute(0, 2, 1, 3),v.permute(0, 2, 1, 3),
                                             softmax_scale,block_table,seqused_k,alibi_slopes,"",q_descale,k_descale,v_descale,max_seqlen_k,s_aux,1,
                                             real_window_size[0],real_window_size[1],causal)

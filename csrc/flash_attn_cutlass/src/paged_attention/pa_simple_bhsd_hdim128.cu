@@ -4,7 +4,7 @@
 namespace
 {
 constexpr int kSimpleLayout = 1;
-constexpr int kSimpleHeadSizeQK = 192;
+constexpr int kSimpleHeadSize = 128;
 } // namespace
 
-#include "paged_attention_simple_instantiations_hdimv_64_128.h"
+#include "paged_attention_simple_instantiations.h"
