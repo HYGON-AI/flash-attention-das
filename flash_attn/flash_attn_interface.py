@@ -2722,107 +2722,6 @@ def vllm_flash_attn_with_kvcache(
     return out
 
 
-def sparse_attn_func(
-    q,
-    k,
-    v,
-    block_count,
-    block_offset,
-    column_count,
-    column_index,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    softcap=0.0, # 0.0 means deactivated
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    *,
-    return_softmax_lse=False,
-    out=None,
-    pv_threshold=50.0,         # Dynamic PV skip threshold
-    enable_dynamic_skip=False, # Enable dynamic PV skip optimization (disabled by default for dense scenarios)
-    is_sla=False,
-    lse_out=None,
-):
-    """Compute attention with vertical and slash sparsity patterns.
-    Most Arguments are the same with the flash_attn_func interface, except for 4 extra args:
-    block_count and block_offset for slash sparsity patterns, and
-    column_count and column_index for vertical sparsity patterns.
-    For more details please refer to Appendix C.4.2 of paper https://arxiv.org/abs/2407.02490.
-
-    On gfx936, BF16 GQA4 (four Q heads, one KV head, D=128) also accepts
-    shared int32 page offsets [B,W] or [B,R,W] and counts [B] or [B,R],
-    with empty column tensors. R indexes 64-query rows (1 broadcasts).
-    Each active offset is a token start for 64 valid consecutive K/V tokens.
-    This exact forward supports out= and a writable FP32 lse_out=[B,4,Lq].
-
-    Arguments:
-        q: (batch_size, seqlen, nheads, headdim)
-        k: (batch_size, seqlen, nheads_k, headdim)
-        v: (batch_size, seqlen, nheads_k, headdim)
-        block_count: (batch_size, nheads, cdiv(seqlen, BLOCK_M))
-        block_offset: (batch_size, nheads, cdiv(seqlen, BLOCK_M), NNZ_S)
-        column_count: (batch_size, nheads, cdiv(seqlen, BLOCK_M))
-        column_index: (batch_size, nheads, cdiv(seqlen, BLOCK_M), NNZ_V)
-        dropout_p: float. Dropout probability.
-        softmax_scale: float. The scaling of QK^T before applying softmax.
-            Default to 1 / sqrt(headdim).
-        causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
-        alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
-            (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
-            is added to the attention score of query i and key j.
-        deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
-        return_attn_probs: bool. Whether to return the attention probabilities. This option is for
-           testing only. The returned probabilities are not guaranteed to be correct
-           (they might not have the right scaling).
-    Return:
-        out: (batch_size, seqlen, nheads, headdim).
-        softmax_lse [optional, if return_softmax_lse=True]: (batch_size, nheads, seqlen). The
-            logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
-            normalization factor).
-    """
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-    if block_offset.ndim in (2, 3):
-        if column_count.numel() or column_index.numel():
-            raise ValueError("compact block offsets require empty column metadata")
-        if dropout_p or causal or softcap or alibi_slopes is not None or enable_dynamic_skip or is_sla or return_attn_probs:
-            raise ValueError("compact shared pages support exact, unmasked forward only")
-        from . import _sparse_gqa4
-        if out is None:
-            out = torch.empty_like(q)
-        if lse_out is None:
-            lse_out = torch.empty((q.size(0), q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
-        _sparse_gqa4.forward(q, k, v, block_count, block_offset, out, lse_out, softmax_scale)
-        return (out, lse_out) if return_softmax_lse else out
-    if lse_out is not None:
-        raise ValueError("lse_out requires compact shared-page metadata")
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = flash_attn_cuda.fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        alibi_slopes,
-        dropout_p,
-        softmax_scale,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-        is_sla,
-        pv_threshold,
-        enable_dynamic_skip,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out
-
-
 def fa_sparse_attention_prefill(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -3491,6 +3390,31 @@ def sparse_attn_with_sla(
 ):
     raise ValueError("Not surpport sparse_attn_with_sla.Please use SpargeAttn")
 
+
+def sparse_attn_func(
+    q,
+    k,
+    v,
+    block_count,
+    block_offset,
+    column_count,
+    column_index,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    softcap=0.0, # 0.0 means deactivated
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    *,
+    return_softmax_lse=False,
+    out=None,
+    pv_threshold=50.0,         # Dynamic PV skip threshold
+    enable_dynamic_skip=False, # Enable dynamic PV skip optimization (disabled by default for dense scenarios)
+    is_sla=False,
+    lse_out=None,
+):
+    raise ValueError("Not surpport sparse_attn_func. Please use SpargeAttn")
 
 def _require_hg_varlen_symbol(name: str):
     symbol = getattr(flash_attn_cuda, name, None)

@@ -153,7 +153,6 @@ def main():
             check_split(lib_dir)
     finally:
         import shutil
-
         shutil.rmtree(tmp, ignore_errors=True)
 
 

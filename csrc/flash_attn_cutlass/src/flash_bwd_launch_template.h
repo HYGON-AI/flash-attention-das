@@ -536,8 +536,6 @@ void run_mha_bwd_hdim64(Flash_bwd_params &params, cudaStream_t stream) {
             /*Is_V_in_regs_*/true, /*No_double_buffer_*/true, T>;
             run_flash_bwd_separate_seqk_parallel_trans<kernel_traits, kernel_trans_traits, Is_dropout, Is_causal>(params, stream);
         }
-
-
     });
 }
 

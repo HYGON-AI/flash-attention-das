@@ -269,22 +269,3 @@ def test_mr344_fp8_prefill_split_density(fa, rng, rows, ratio):
             block = slice(start, start + 128, 2)
             scores = q[block].float() @ keys[:valid].T / 16
             compare(out[block], scores.softmax(-1) @ values[:valid], f"rows-{start}")
-
-
-def test_mr332_mr335_mr340_shared_page_extension(fa, rng):
-    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
-        pytest.skip("compact shared-page GQA4 is specific to gfx936")
-    from flash_attn.flash_attn_interface import sparse_attn_func
-
-    q = sample(rng, 1, 128, 4, 128)
-    k, v = [sample(rng, 1, 256, 1, 128) for _ in range(2)]
-    counts = torch.tensor([[2, 1]], device="cuda", dtype=torch.int32)
-    offsets = torch.tensor([[[0, 128], [64, 192]]], device="cuda", dtype=torch.int32)
-    empty = torch.empty(0, device="cuda", dtype=torch.int32)
-    out, lse = sparse_attn_func(q, k, v, counts, offsets, empty, empty, return_softmax_lse=True)
-    for start, positions in [(0, list(range(64)) + list(range(128, 192))), (64, list(range(64, 128)))]:
-        keys, values = [x[0, positions, 0].float() for x in (k, v)]
-        scores = q[0, start:start + 64].float() @ keys.T / math.sqrt(128)
-        compare(out[0, start:start + 64], scores.softmax(-1) @ values, "shared-page")
-        torch.testing.assert_close(lse[0, :, start:start + 64], scores.logsumexp(-1).T,
-                                   rtol=0.002, atol=0.01)

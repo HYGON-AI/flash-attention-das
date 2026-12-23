@@ -3480,9 +3480,13 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
     constexpr int k0_loops = size<2>(tSsK);
     constexpr int k1_loops = size<2>(tOsVt);
     static_assert(kStages <= k0_loops && kStages <= k1_loops, "kStages is error");
+    // Packed Q/K/V can share cache lines for uneven head dimensions (e.g. D80).
+    // Match Q's unswizzled loads in that case, but keep swizzling for D96.
+    constexpr bool kUseKVCacheSwizzle = Is_even_K;
     #pragma unroll
     for (int i = 0; i < kStages; ++i) {
-        lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseKVCacheSwizzle>(
+            gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
     }
 
 #if 1
@@ -3495,17 +3499,20 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
         clear(acc_s_ori);
 
-        lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseKVCacheSwizzle>(
+            gK, sK, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<2>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 0);
         S_BARRIER;
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gV, sV, 0, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(
+            gV, sV, 0, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<3>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 1);
         S_BARRIER;
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gV, sV, 1, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(
+            gV, sV, 1, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<4>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 2);
         S_BARRIER;
@@ -3560,8 +3567,10 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
             }
         }
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gV, sV, 2, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gV, sV, 3, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(
+            gV, sV, 2, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(
+            gV, sV, 3, params.v_row_stride, params.d_value, binfo.actual_seqlen_k - n_block * kBlockN);
         
         
         s_waitcnt<6>();
@@ -3585,7 +3594,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
             gV.data() = gV.data() + (-int(kBlockN * params.v_row_stride));
             #pragma unroll
             for (int i = 0; i < kStages; ++i) {
-                lds_direct_copy<Is_even_K>(gK, sK, i, params.k_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseKVCacheSwizzle>(gK, sK, i, params.k_row_stride, params.d);
             }
         }
 
@@ -3601,17 +3610,17 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
         Tensor acc_s_ori = partition_fragment_C(tiled_mma, Shape<Int<kBlockM>, Int<kBlockN>>{}); 
         clear(acc_s_ori);
 
-        lds_direct_copy<Is_even_K>(gK, sK, 2, params.k_row_stride, params.d);
+        lds_direct_copy<Is_even_K, true, _64x32, 0, kUseKVCacheSwizzle>(gK, sK, 2, params.k_row_stride, params.d);
         s_waitcnt<2>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 0);
         S_BARRIER;
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x96_multi_ins>(gV, sV, 0, params.v_row_stride, params.d_value);
+        lds_direct_copy<Is_even_K, true, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(gV, sV, 0, params.v_row_stride, params.d_value);
         s_waitcnt<3>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 1);
         S_BARRIER;
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x96_multi_ins>(gV, sV, 1, params.v_row_stride, params.d_value);
+        lds_direct_copy<Is_even_K, true, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(gV, sV, 1, params.v_row_stride, params.d_value);
         s_waitcnt<4>();
         flash::gemm_k_rs(acc_s_ori, tGrQ, tSrK, tSsK, tiled_mma, smem_tiled_copy_K, smem_thr_copy_K, 2);
         S_BARRIER;
@@ -3663,8 +3672,8 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
             }
         }
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x96_multi_ins>(gV, sV, 2, params.v_row_stride, params.d_value);
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x96_multi_ins>(gV, sV, 3, params.v_row_stride, params.d_value);
+        lds_direct_copy<Is_even_K, true, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(gV, sV, 2, params.v_row_stride, params.d_value);
+        lds_direct_copy<Is_even_K, true, _16x96_multi_ins, 0, kUseKVCacheSwizzle>(gV, sV, 3, params.v_row_stride, params.d_value);
         
         s_waitcnt<6>();
         flash::gemm_k_rs_ds_read_m32x16<0>(acc_o, rP, tOrVt, tOsVt, tiled_mma_for_gemm1, smem_tiled_copy_V, smem_thr_copy_V);
@@ -3687,7 +3696,7 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
             gV.data() = gV.data() + (-int(kBlockN * params.v_row_stride));
             #pragma unroll
             for (int i = 0; i < kStages; ++i) {
-                lds_direct_copy<Is_even_K>(gK, sK, i, params.k_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseKVCacheSwizzle>(gK, sK, i, params.k_row_stride, params.d);
             }
         }
     }
@@ -4412,6 +4421,9 @@ inline __device__ void compute_attn_1rowblock_16x64_dim64_prefetch(const Params 
     constexpr int k0_loops = size<2>(tSsK);
     constexpr int k1_loops = size<2>(tOsVt);
     static_assert(k0_loops == 2 && k1_loops == 4);
+    // Packed Q/K/V can share cache lines when the head dimension is uneven
+    // (e.g. D48). Match Q's unswizzled loads for both K and V on this path.
+    constexpr bool kUnevenKVSwizzle = false;
     if constexpr(Is_even_K)
     {
         lds_direct_copy_even_k<0, /*Is_even_MN=*/Is_even_MN>(gK, sK, params.k_row_stride, binfo.actual_seqlen_k - n_block * kBlockN);
@@ -4426,11 +4438,13 @@ inline __device__ void compute_attn_1rowblock_16x64_dim64_prefetch(const Params 
     {
         #pragma unroll
         for (int i = 0; i < k0_loops; ++i) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUnevenKVSwizzle>(
+                gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         }
         #pragma unroll
         for (int i = 0; i < k1_loops; ++i) {
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gV, sV, i, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUnevenKVSwizzle>(
+                gV, sV, i, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         }
     }
 
@@ -4538,14 +4552,13 @@ inline __device__ void compute_attn_1rowblock_16x64_dim64_prefetch(const Params 
             }
             else
             {
-                lds_direct_copy<Is_even_K>(gK, sK, 0, params.k_row_stride, params.d);
-                lds_direct_copy<Is_even_K>(gK, sK, 1, params.k_row_stride, params.d);
-                
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUnevenKVSwizzle>(gK, sK, 0, params.k_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUnevenKVSwizzle>(gK, sK, 1, params.k_row_stride, params.d);
 
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 0, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 1, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 2, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 3, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 0, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 1, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 2, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 3, params.v_row_stride, params.d);
             }
         }
 
@@ -4656,14 +4669,13 @@ inline __device__ void compute_attn_1rowblock_16x64_dim64_prefetch(const Params 
             }
             else
             {
-                lds_direct_copy<Is_even_K>(gK, sK, 0, params.k_row_stride, params.d);
-                lds_direct_copy<Is_even_K>(gK, sK, 1, params.k_row_stride, params.d);
-                
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUnevenKVSwizzle>(gK, sK, 0, params.k_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUnevenKVSwizzle>(gK, sK, 1, params.k_row_stride, params.d);
 
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 0, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 1, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 2, params.v_row_stride, params.d);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true, _16x64_64>(gV, sV, 3, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 0, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 1, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 2, params.v_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _16x64_64, 0, kUnevenKVSwizzle>(gV, sV, 3, params.v_row_stride, params.d);
             }
 
         }
