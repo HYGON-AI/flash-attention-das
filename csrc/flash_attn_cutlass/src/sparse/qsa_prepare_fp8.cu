@@ -12,7 +12,7 @@ struct MainParams {
     float eps;
     uint16_t *q_out, *gate_out;
     void *k_cache, *v_cache;
-    PageStrides k_strides, v_strides;
+    MainKvStrides strides;
     const int64_t* slots;
     const float *k_scale, *v_scale;
     float inv_k, inv_v;
@@ -249,10 +249,8 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             if (slot >= 0 && slot < main.capacity) {
                 const uint16_t* v_src = row_ptr + static_cast<int64_t>(2 * main.hq + main.hk + h_local) * MAIN_D;
                 const bf16x4 vpack = reinterpret_cast<const bf16x4*>(v_src)[lane];
-                const int64_t blk = slot / main.page_size;
-                const int64_t off = slot % main.page_size;
-                const int64_t k_base = main.k_strides.offset(blk, off, h_local);
-                const int64_t v_base = main.v_strides.offset(blk, off, h_local);
+                int64_t k_base, v_base;
+                main.strides.offsets(slot, main.page_size, h_local, k_base, v_base);
                 // K must round to BF16 before FP8 quantization, just like standalone store.
                 bf16x4 k_bf16;
                 #pragma unroll
@@ -528,7 +526,7 @@ void qsa_prepare_fp8(
     const MainParams main{
         bf16(main_qkv), bf16(main_q_norm_w), bf16(main_k_norm_w), main_qkv.stride(0), float(main_eps),
         bf16(main_q_out), bf16(main_gate_out), main_k_cache.data_ptr(), main_v_cache.data_ptr(),
-        qsa_kv::strides(main_k_cache), qsa_kv::strides(main_v_cache), main_slot_mapping.data_ptr<int64_t>(),
+        qsa_kv::main_kv_strides(main_k_cache, main_v_cache), main_slot_mapping.data_ptr<int64_t>(),
         ks, vs, qsa_kv::inv_scale(float(main_k_scale)), qsa_kv::inv_scale(float(main_v_scale)),
         main_hq, main_hk, main_page_size, main_k_cache.size(0) * main_page_size
     };
@@ -554,7 +552,8 @@ void qsa_prepare_fp8(
         BOOL_SWITCH(cache_has_rope_pos, CachePos, [&] {
             BOOL_SWITCH(cs_bf16, CS, [&] {
                 if (is_2d_pos) launch(qsa_prepare_fp8_e5m2_kernel<FP8, true, true, CachePos, CS>);
-                else if (is_k_mrope) launch(qsa_prepare_fp8_e5m2_kernel<FP8, false, true, CachePos, CS>);
+                // With 1-D positions only a cached state can supply different axes.
+                else if (CachePos && is_k_mrope) launch(qsa_prepare_fp8_e5m2_kernel<FP8, false, true, true, CS>);
                 else launch(qsa_prepare_fp8_e5m2_kernel<FP8, false, false, CachePos, CS>);
             });
         });

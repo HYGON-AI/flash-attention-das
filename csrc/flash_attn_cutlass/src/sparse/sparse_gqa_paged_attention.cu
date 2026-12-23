@@ -82,7 +82,7 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_small_ker
 
 // Parallelize both output dimensions and split reduction for small state grids.
 // Each wave handles 16 columns with four independent split accumulators, so
-// large split counts do not serialize every column through all 128 states.
+// large split counts do not serialize every column through all split states.
 template <int Parts, bool PreserveBadQK = false>
 __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiled_kernel(
     const float *partial, const float *partial_lse, PagedOutput out, int64_t state_rows, int dim,
@@ -134,7 +134,7 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiled_ker
 #endif
 }
 
-// Tiny gfx936 G12/E5 path has exactly32 partitions. One wave handles
+// Tiny gfx936 G12/E5 path has exactly 32 partitions. One wave handles
 // 32 output columns with two independent partition accumulators.
 __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiny32_kernel(
     const float *partial, const float *partial_lse, PagedOutput out,
@@ -173,50 +173,28 @@ __global__ __launch_bounds__(64) void sparse_gqa_paged_attention_merge_tiny32_ke
 
 // ---- Shared merge launchers used by both precision paths ----
 template <bool PreserveBadQK>
-static void launch_merge_impl(const float *partial, const float *lse,
-                                           PagedOutput out, int64_t rows, int64_t heads,
-                                           int splits, int64_t os0, int64_t os1,
-                                           hipStream_t stream) {
-    using namespace sparse_attention_detail;
-    if (splits < 16) {
-#define SMALL(P)                                                                                   \
-    sparse_gqa_paged_attention_merge_small_kernel<P, PreserveBadQK><<<checked_grid_extent(rows *heads), 64, 0, stream>>>(   \
-        partial, lse, out, rows * heads, 256, heads, os0, os1)
-        switch (splits) {
-        case 2: {
-            SMALL(2);
-            break;
+static void launch_merge_impl(const float *partial, const float *lse, PagedOutput out,
+                              int64_t rows, int64_t heads, int splits, int64_t os0,
+                              int64_t os1, hipStream_t stream) {
+    const int64_t row_heads = rows * heads;
+    const auto blocks = sparse_attention_detail::checked_grid_extent(row_heads);
+    auto merge = [&](auto parts) {
+        constexpr int Parts = decltype(parts)::value;
+        if constexpr (Parts < 16) {
+            sparse_gqa_paged_attention_merge_small_kernel<Parts, PreserveBadQK>
+                <<<blocks, 64, 0, stream>>>(partial, lse, out, row_heads, 256, heads, os0, os1);
+        } else {
+            sparse_gqa_paged_attention_merge_tiled_kernel<Parts, PreserveBadQK>
+                <<<dim3(blocks, 16), 64, 0, stream>>>(partial, lse, out, row_heads, 256, heads, os0, os1);
         }
-        case 4: {
-            SMALL(4);
-            break;
-        }
-        case 8: {
-            SMALL(8);
-            break;
-        }
-        }
-#undef SMALL
-    } else {
-        const dim3 grid(checked_grid_extent(rows * heads), 16);
-#define TILED(P)                                                                                   \
-    sparse_gqa_paged_attention_merge_tiled_kernel<P, PreserveBadQK>                                               \
-        <<<grid, 64, 0, stream>>>(partial, lse, out, rows * heads, 256, heads, os0, os1)
-        switch (splits) {
-        case 16: {
-            TILED(16);
-            break;
-        }
-        case 32: {
-            TILED(32);
-            break;
-        }
-        case 64: {
-            TILED(64);
-            break;
-        }
-        }
-#undef TILED
+    };
+    switch (splits) {
+    case 2:  merge(std::integral_constant<int, 2>{}); break;
+    case 4:  merge(std::integral_constant<int, 4>{}); break;
+    case 8:  merge(std::integral_constant<int, 8>{}); break;
+    case 16: merge(std::integral_constant<int, 16>{}); break;
+    case 32: merge(std::integral_constant<int, 32>{}); break;
+    case 64: merge(std::integral_constant<int, 64>{}); break;
     }
 }
 

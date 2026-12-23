@@ -363,7 +363,7 @@ def _deterministic_expected(scores, length, top, ratio):
 @pytest.mark.parametrize("groups,rows,page,top,ratio", [
     (512, 1, 16, 512, 4),   # Everything visible fits.
     (513, 1, 16, 512, 4),   # Decode with a cutoff tie.
-    (513, 65, 16, 512, 4),  # Separate selection and expansion.
+    (513, 65, 16, 512, 4),  # Short prefill with a cutoff tie.
     (8193, 65, 800, 512, 4),  # Long prefill.
     (62500, 1, 16, 512, 4),   # Oversized cutoff bucket.
     (513, 1, 16, 31, 3),     # Generic K and compression ratio.
@@ -432,3 +432,17 @@ def test_grouped_decode_boundaries(select, rows, blocks, tied):
         args[0].zero_()
     result = select(*args, max_seq_len=max(lengths))
     check_indices(result, args, 2048, 4, unique_scores=not tied)
+
+
+@pytest.mark.parametrize("page", [512, 536, 544, 800, 1024])
+def test_prefill_short_packet_tail(select, page):
+    # A mixed 16-row packet, a partial final packet and fewer than 8192 columns.
+    rows, length = 529, 4 * 4896 + 3
+    pages = list(range((length + 4 * page - 1) // (4 * page)))
+    requests = [int(i >= 73) for i in range(rows)]
+    positions = [length - 1 - i % 4 for i in range(rows)]
+    args = inputs(page, [pages, pages[::-1]], requests, positions, [length] * 2)
+    ids = select(*args, max_seq_len=length)
+    check_indices(ids, args, 2048, 4, rows_to_check=[0, 72, 73, 74, 511, 512, 528])
+    ordered = select(*args, max_seq_len=length, deterministic=True)
+    torch.testing.assert_close(ordered, ids.sort(dim=1, descending=True).values)

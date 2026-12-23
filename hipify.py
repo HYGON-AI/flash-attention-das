@@ -67,8 +67,6 @@ CUDAExtension(
                 "csrc/flash_attn_cutlass/src/paged_attention/pa_bshd_hdim256_kvdtype_fp16.cu",
                 "csrc/flash_attn_cutlass/src/pagedkv_to_contiguous.cu",
                 "csrc/flash_attn_cutlass/src/fused_memset_memcpy.cu",
-                "csrc/flash_attn_cutlass/src/sparse_gqa_attention.cu",
-                "csrc/flash_attn_cutlass/src/sparse_gqa_attention_fp8.cu",
                 "csrc/flash_attn_cutlass/src/mqa_paged_score.cu",
                 "csrc/flash_attn_cutlass/src/sparse_gqa_paged_attention.cu",
                 "csrc/flash_attn_cutlass/src/sparse_gqa_paged_attention_fp8.cu",
