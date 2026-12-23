@@ -61,20 +61,18 @@ void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_
     if (params.seqused_k != nullptr) {
         // Prefix prefill attention
         if (params.is_e4m3 || params.is_e5m2) {
-            // gfx936 E5M2 prefix prefill uses the baseline mixed-precision kernel.
-            FP16_SWITCH(!params.is_bf16, [&] {
-                if (params.d == 128 and params.d_value == 128) {
-                    run_fp8_mha_fwd_prefix_prefill_<elem_type, 128, 128>(params, stream);
-                } else if (params.d == 192 and params.d_value == 128) {
-                    run_fp8_mha_fwd_prefix_prefill_<elem_type, 192, 128>(params, stream);
-                } else if (params.d == 192 and params.d_value == 192) {
-                    run_fp8_mha_fwd_prefix_prefill_<elem_type, 192, 192>(params, stream);
-                } else if (params.d == 256 and params.d_value == 256) {
-                    run_fp8_mha_fwd_prefix_prefill_<elem_type, 256, 256>(params, stream);
-                } else {
-                    assert(false && "FP8 prefix prefill only supports head_dim=128/128, 192/128, 192/192, or 256/256");
-                }
-            });
+            using elem_type = BFloat16;
+            if (params.d == 128 and params.d_value == 128) {
+                run_fp8_mha_fwd_prefix_prefill_<elem_type, 128, 128>(params, stream);
+            } else if (params.d == 192 and params.d_value == 128) {
+                run_fp8_mha_fwd_prefix_prefill_<elem_type, 192, 128>(params, stream);
+            } else if (params.d == 192 and params.d_value == 192) {
+                run_fp8_mha_fwd_prefix_prefill_<elem_type, 192, 192>(params, stream);
+            } else if (params.d == 256 and params.d_value == 256) {
+                run_fp8_mha_fwd_prefix_prefill_<elem_type, 256, 256>(params, stream);
+            } else {
+                assert(false && "FP8 prefix prefill only supports head_dim=128/128, 192/128, 192/192, or 256/256");
+            }
         } else{
             FP16_SWITCH(!params.is_bf16, [&] {
                 if (params.d == 128 and params.d_value == 128) {
@@ -137,6 +135,7 @@ void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_
         // Decoder-only attention
         FP16_SWITCH(!params.is_bf16, [&] {
             if (params.is_e4m3) {
+                using elem_type = BFloat16;
                 if (params.d == 128 and params.d_value == 128) {
                     run_fp8_mha_fwd_<elem_type, 128, 128>(params, stream);
 #ifndef HEADDIM_128_ONLY
@@ -158,12 +157,8 @@ void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_
             #else
                 if (params.d == 16 && params.d_value == 16 && is_hdim16_supported_arch()) {
                     run_mha_fwd_<elem_type, 16, 16>(params, stream);
-                } else if (params.d == 40 && params.d_value == 40) {
-                    run_mha_fwd_<elem_type, 40, 40>(params, stream);
                 } else if (params.d == 72 && params.d_value == 72) {
                     run_mha_fwd_<elem_type, 72, 72>(params, stream);
-                } else if (params.d == 80 && params.d_value == 80) {
-                    run_mha_fwd_<elem_type, 80, 80>(params, stream);
                 } else {
                     ALL_HEADDIM_SWITCH(params.d, params.d_value, [&] {
                         run_mha_fwd_<elem_type, kHeadDimQ, kHeadDimV>(params, stream);
@@ -248,13 +243,12 @@ void run_mha_fwd_kvcache(Flash_fwd_params &params, hipStream_t stream, bool forc
         return;
     }
     if (getArch() == 930 && (params.is_e4m3 || params.is_e5m2)) {
-        FP16_SWITCH(!params.is_bf16, [&] {
-            if (params.d != 128 or params.d_value != 128) {
-                printf("gfx92a FP8 pa only supports headdim=128!\n");
-                assert(params.d == 128 and params.d_value == 128);
-            }
-            run_fp8_fwd_splitkv_dispatch<elem_type, 128, 128>(params, stream);
-        });
+        using elem_type = BFloat16;
+        if (params.d != 128 or params.d_value != 128) {
+            printf("gfx92a FP8 pa only supports headdim=128!\n");
+            assert(params.d == 128 and params.d_value == 128);
+        }
+        run_fp8_fwd_splitkv_dispatch<elem_type, 128, 128>(params, stream);
         return;
     }
     FP16_SWITCH(!params.is_bf16, [&] {

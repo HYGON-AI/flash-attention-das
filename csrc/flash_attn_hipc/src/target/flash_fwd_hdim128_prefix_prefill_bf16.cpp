@@ -10,24 +10,3 @@ void run_mha_fwd_prefix_prefill_<BFloat16, 128, 128>(Flash_fwd_params &params, h
     run_flash_fwd_prefix_prefill<BFloat16, 128, 128>(params, stream);
 #endif
 }
-
-template<>
-void run_mha_fwd_prefix_prefill_<BFloat16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
-#ifdef BUILD_FA_FWD
-    run_flash_fwd_prefix_prefill<BFloat16, 192, 128>(params, stream);
-#endif
-}
-
-template<>
-void run_mha_fwd_prefix_prefill_<BFloat16, 192, 192>(Flash_fwd_params &params, hipStream_t stream) {
-#ifdef BUILD_FA_FWD
-    run_flash_fwd_prefix_prefill<BFloat16, 192, 192>(params, stream);
-#endif
-}
-
-template<>
-void run_mha_fwd_prefix_prefill_<BFloat16, 256, 256>(Flash_fwd_params &params, hipStream_t stream) {
-#ifdef BUILD_FA_FWD
-    run_flash_fwd_prefix_prefill<BFloat16, 256, 256>(params, stream);
-#endif
-}

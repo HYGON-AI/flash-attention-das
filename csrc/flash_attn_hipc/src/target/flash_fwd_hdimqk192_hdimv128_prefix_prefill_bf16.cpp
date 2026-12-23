@@ -3,10 +3,10 @@
 // This file is auto-generated. See "generate_kernels.py"
 
 #include "../flash_fwd_launch_template.h"
-
-#if defined(BUILD_FA_FWD) && !defined(HEADDIM_128_ONLY)
 template<>
-void run_mha_fwd_<BFloat16, 96, 96>(Flash_fwd_params &params, hipStream_t stream) {
-    run_mha_fwd_hdim96<BFloat16>(params, stream);
-}
+void run_mha_fwd_prefix_prefill_<BFloat16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
+#ifdef BUILD_FA_FWD
+    run_flash_fwd_prefix_prefill<BFloat16, 192, 128>(params, stream);
 #endif
+}
+

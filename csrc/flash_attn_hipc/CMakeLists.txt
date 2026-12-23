@@ -311,26 +311,12 @@ void throw_merge_gate_disabled_fp8() {
 }
 
 template<>
-void run_fp8_mha_fwd_<Float16, 128, 128>(Flash_fwd_params &, hipStream_t) {
-    throw_merge_gate_disabled_fp8();
-}
-
-template<>
 void run_fp8_mha_fwd_<BFloat16, 128, 128>(Flash_fwd_params &, hipStream_t) {
     throw_merge_gate_disabled_fp8();
 }
 
 template<>
-void run_fp8_mha_fwd_prefix_prefill_<Float16, 128, 128>(Flash_fwd_params &, hipStream_t) {
-    throw_merge_gate_disabled_fp8();
-}
-
-template<>
 void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 128, 128>(Flash_fwd_params &, hipStream_t) {
-    throw_merge_gate_disabled_fp8();
-}
-template<>
-void run_fp8_mha_fwd_prefix_prefill_<Float16, 192, 128>(Flash_fwd_params &, hipStream_t) {
     throw_merge_gate_disabled_fp8();
 }
 
@@ -340,17 +326,7 @@ void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 192, 128>(Flash_fwd_params &, hip
 }
 
 template<>
-void run_fp8_mha_fwd_prefix_prefill_<Float16, 192, 192>(Flash_fwd_params &, hipStream_t) {
-    throw_merge_gate_disabled_fp8();
-}
-
-template<>
 void run_fp8_mha_fwd_prefix_prefill_<BFloat16, 192, 192>(Flash_fwd_params &, hipStream_t) {
-    throw_merge_gate_disabled_fp8();
-}
-
-template<>
-void run_fp8_mha_fwd_prefix_prefill_<Float16, 256, 256>(Flash_fwd_params &, hipStream_t) {
     throw_merge_gate_disabled_fp8();
 }
 

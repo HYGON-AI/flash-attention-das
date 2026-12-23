@@ -9,9 +9,4 @@ template<>
 void run_mha_fwd_<Float16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
     run_mha_fwd_qkhdim192_vhdim128<Float16>(params, stream);
 }
-
-template<>
-void run_fp8_mha_fwd_<Float16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
-    run_fp8_mha_fwd_qkhdim192_vhdim128<Float16>(params, stream);
-}
 #endif

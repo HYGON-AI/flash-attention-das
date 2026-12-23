@@ -10,8 +10,4 @@ void run_mha_fwd_<BFloat16, 192, 192>(Flash_fwd_params &params, hipStream_t stre
     run_mha_fwd_hdim192<BFloat16>(params, stream);
 }
 
-template<>
-void run_fp8_mha_fwd_<BFloat16, 192, 192>(Flash_fwd_params &params, hipStream_t stream) {
-    run_fp8_mha_fwd_hdim192<BFloat16>(params, stream);
-}
 #endif

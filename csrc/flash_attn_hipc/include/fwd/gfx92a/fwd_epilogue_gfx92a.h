@@ -20,7 +20,6 @@ __forceinline__ __device__ void fwd_epilogue_store_output_mls_gfx92a(
 
     // MLS gfx92a PV accumulators are laid out as 4-interleaved rows. Keep
     // this store path private to the MLS gfx92a kernels so the generic fwd
-    // epilogue can continue to serve the legacy FA_FWD_NO_MLS path unchanged.
     if constexpr (Is_Interleaved) {
         auto gO = prepare_for_buffer_load<kHeadDimV, Element, TcpSwizzle>(o_ptr);
         union_vec4_f16x2<Element> v_data_buffer;
