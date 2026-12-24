@@ -97,6 +97,9 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream, bool force_split
 
     if(params.is_fp8==true)
     {
+        TORCH_CHECK(
+            params.is_e4m3,
+            "run_mha_fwd: only float8_e4m3fn is currently supported on the CUTLASS FP8 path.");
         using elem_type = hytlass::float_e4m3_t;
           
         if(params.d==128)

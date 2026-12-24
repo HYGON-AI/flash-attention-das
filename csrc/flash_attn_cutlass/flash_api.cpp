@@ -1428,6 +1428,11 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     }
     auto opts = q.options();
 
+    TORCH_CHECK(
+        q_dtype != torch::kFloat8_e5m2,
+        "mha_varlen_fwd: float8_e5m2 is not supported on the non-paged varlen FP8 path "
+        "(only float8_e4m3fn is currently supported; kernel writes bfloat16 output and hardcodes float_e4m3_t).");
+
     at::Tensor out;
     if (out_.has_value()) {
         out = out_.value();

@@ -697,3 +697,20 @@ def test_flash_attn_varlen_output_fp8(
     # of a Pytorch implementation.
     assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item()
 
+
+
+def test_flash_attn_varlen_e5m2_rejected():
+    """Non-paged varlen FP8 currently supports float8_e4m3fn only.
+
+    Previously float8_e5m2 bypassed the e4m3 output dtype check, allocated a
+    1B/elem float8_e5m2 output buffer, executed the hardcoded float_e4m3_t
+    kernel writing 2B/elem bfloat16 output (2x out-of-bounds write), and
+    returned corrupted NaN/Inf values on gfx938 while lse stayed finite.
+    """
+    device = "cuda"
+    q = torch.randn(64, 4, 128, device=device, dtype=torch.bfloat16).to(torch.float8_e5m2)
+    k = torch.randn(64, 4, 128, device=device, dtype=torch.bfloat16).to(torch.float8_e5m2)
+    v = torch.randn(64, 4, 128, device=device, dtype=torch.bfloat16).to(torch.float8_e5m2)
+    cu = torch.tensor([0, 64], device=device, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="float8_e5m2"):
+        flash_attn_varlen_func(q, k, v, cu, cu, 64, 64, causal=True, return_attn_probs=True)
