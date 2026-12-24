@@ -135,21 +135,6 @@ def unversioned_std_undefined_symbols(so_path):
             leaked.append(sym)
     return leaked
 
-
-def check_sparse_gqa4(pkg_dir):
-    ext_paths = sorted(pkg_dir.glob("_sparse_gqa4*.so"))
-    if not ext_paths:
-        raise AssertionError(f"missing flash_attn/_sparse_gqa4*.so in {pkg_dir}")
-    for ext in ext_paths:
-        leaked = unversioned_std_undefined_symbols(ext)
-        if leaked:
-            raise AssertionError(
-                f"{ext.name} has unversioned undefined libstdc++ symbols "
-                f"(missing/mismatched libstdc++_nonshared.a link): {leaked}"
-            )
-    print(f"sparse_gqa4 symbol check OK ({', '.join(p.name for p in ext_paths)})")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--wheel", required=True)
@@ -166,10 +151,8 @@ def main():
             check_single(lib_dir)
         else:
             check_split(lib_dir)
-        check_sparse_gqa4(tmp / "flash_attn")
     finally:
         import shutil
-
         shutil.rmtree(tmp, ignore_errors=True)
 
 

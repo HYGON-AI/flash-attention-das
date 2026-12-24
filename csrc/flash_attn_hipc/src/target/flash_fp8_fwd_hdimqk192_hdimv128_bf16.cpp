@@ -6,7 +6,7 @@
 
 #if defined(BUILD_FA_FWD) && !defined(HEADDIM_128_ONLY)
 template<>
-void run_mha_fwd_<Float16, 160, 160>(Flash_fwd_params &params, hipStream_t stream) {
-    run_mha_fwd_hdim160<Float16>(params, stream);
+void run_fp8_mha_fwd_<BFloat16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
+    run_fp8_mha_fwd_qkhdim192_vhdim128<BFloat16>(params, stream);
 }
 #endif

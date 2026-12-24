@@ -4,6 +4,10 @@
 
 #include "../flash_fwd_launch_template.h"
 
-#ifdef BUILD_FA_KVCACHE
-template void run_fp8_fwd_splitkv_dispatch<Float16, 128, 128>(Flash_fwd_params &params, hipStream_t stream);
+template<>
+void run_mha_fwd_prefix_prefill_<Float16, 192, 128>(Flash_fwd_params &params, hipStream_t stream) {
+#ifdef BUILD_FA_FWD
+    run_flash_fwd_prefix_prefill<Float16, 192, 128>(params, stream);
 #endif
+}
+

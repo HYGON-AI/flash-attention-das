@@ -129,28 +129,25 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
         "src/target/flash_fwd_hdim128_padding_mask_fp16.cpp",
         "src/target/flash_fwd_hdim16_bf16.cpp",
         "src/target/flash_fwd_hdim16_fp16.cpp",
-        "src/target/flash_fwd_hdim40_fp16.cpp",
-        "src/target/flash_fwd_hdim40_bf16.cpp",
         "src/target/flash_fwd_hdim72_fp16.cpp",
         "src/target/flash_fwd_hdim72_bf16.cpp",
-        "src/target/flash_fwd_hdim80_fp16.cpp",
-        "src/target/flash_fwd_hdim80_bf16.cpp",
         "src/target/flash_fp8_fwd_hdim128_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdim128_fp16.cpp",
+        "src/target/flash_fp8_fwd_hdim192_bf16.cpp",
+        "src/target/flash_fp8_fwd_hdimqk192_hdimv128_bf16.cpp",
+        "src/target/flash_fp8_fwd_hdim256_bf16.cpp",
         "src/target/flash_fp8_fwd_hdim128_prefix_prefill_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdim128_prefix_prefill_fp16.cpp",
-        "src/target/flash_fwd_hdim128_prefix_prefill_bf16.cpp",
         "src/target/flash_fwd_hdim128_prefix_prefill_fp16.cpp",
+        "src/target/flash_fwd_hdim128_prefix_prefill_bf16.cpp",
+        "src/target/flash_fwd_hdimqk192_hdimv128_prefix_prefill_fp16.cpp",
+        "src/target/flash_fwd_hdimqk192_hdimv128_prefix_prefill_bf16.cpp",
+        "src/target/flash_fwd_hdim192_prefix_prefill_fp16.cpp",
+        "src/target/flash_fwd_hdim192_prefix_prefill_bf16.cpp",
+        "src/target/flash_fwd_hdim256_prefix_prefill_fp16.cpp",
+        "src/target/flash_fwd_hdim256_prefix_prefill_bf16.cpp",
         "src/target/flash_fp8_fwd_hdim128_prefix_prefill_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdim128_prefix_prefill_fp16.cpp",
         "src/target/flash_fp8_fwd_hdimqk192_hdimv128_prefix_prefill_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdimqk192_hdimv128_prefix_prefill_fp16.cpp",
         "src/target/flash_fp8_fwd_hdim192_prefix_prefill_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdim192_prefix_prefill_fp16.cpp",
         "src/target/flash_fp8_fwd_hdim256_prefix_prefill_bf16.cpp",
-        "src/target/flash_fp8_fwd_hdim256_prefix_prefill_fp16.cpp",
-        "src/target/flash_fwd_hdim160_bf16.cpp",
-        "src/target/flash_fwd_hdim160_fp16.cpp",
         "src/target/flash_fwd_hdim192_bf16.cpp",
         "src/target/flash_fwd_hdim192_fp16.cpp",
         "src/target/flash_fwd_hdim224_bf16.cpp",
@@ -161,8 +158,6 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
         "src/target/flash_fwd_hdim32_fp16.cpp",
         "src/target/flash_fwd_hdim64_bf16.cpp",
         "src/target/flash_fwd_hdim64_fp16.cpp",
-        "src/target/flash_fwd_hdim96_bf16.cpp",
-        "src/target/flash_fwd_hdim96_fp16.cpp",
         "src/target/flash_fwd_hdimqk192_hdimv128_bf16.cpp",
         "src/target/flash_fwd_hdimqk192_hdimv128_fp16.cpp",
     ],
@@ -173,8 +168,6 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
         "src/target/flash_bwd_hdim16_fp16.cpp",
         "src/target/flash_bwd_hdim128_bf16.cpp",
         "src/target/flash_bwd_hdim128_fp16.cpp",
-        "src/target/flash_bwd_hdim160_bf16.cpp",
-        "src/target/flash_bwd_hdim160_fp16.cpp",
         "src/target/flash_bwd_hdim192_bf16.cpp",
         "src/target/flash_bwd_hdim192_fp16.cpp",
         "src/target/flash_bwd_hdim224_bf16.cpp",
@@ -185,8 +178,6 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
         "src/target/flash_bwd_hdim32_fp16.cpp",
         "src/target/flash_bwd_hdim64_bf16.cpp",
         "src/target/flash_bwd_hdim64_fp16.cpp",
-        "src/target/flash_bwd_hdim96_bf16.cpp",
-        "src/target/flash_bwd_hdim96_fp16.cpp",
         "src/target/flash_bwd_hdimqk192_hdimv128_bf16.cpp",
         "src/target/flash_bwd_hdimqk192_hdimv128_fp16.cpp",
     ],
@@ -194,7 +185,6 @@ _HG_EXPLICIT_SOURCES_BY_MODE = {
     "3": [
         "flash_api.cpp",
         "src/target/flash_fp8_fwd_split_hdim128_bf16.cpp",
-        "src/target/flash_fp8_fwd_split_hdim128_fp16.cpp",
         "src/target/flash_fwd_split_hdim128_bf16.cpp",
         "src/target/flash_fwd_split_hdim128_fp16.cpp",
         "src/target/flash_fwd_split_hdim192_bf16.cpp",
@@ -1039,71 +1029,11 @@ if not SKIP_CUDA_BUILD:
     # https://github.com/pytorch/pytorch/blob/8472c24e3b5b60150096486616d98b7bea01500b/torch/utils/cpp_extension.py#L920
     if FORCE_CXX11_ABI:
         torch._C._GLIBCXX_USE_CXX11_ABI = True
-    def _libstdcpp_nonshared_link_args():
-        """Link gcc-toolset libstdc++_nonshared.a privately when present (e.g. Rocky 8 CI)
-        so standalone extensions do not depend on libflash_attention_c.so for symbols like
-        std::__cxx11::basic_string::_M_replace_cold on older/newer glibc/libstdc++ hosts."""
-        def _gcc_ver_key(path):
-            m = re.search(r"/gcc/[^/]+/(\d+(?:\.\d+)*)/", path) or re.search(r"gcc-toolset-(\d+)", path)
-            return tuple(int(part) for part in m.group(1).split(".")) if m else ()
 
-        candidates = []
-        seen = set()
-        for priority, compiler in enumerate((
-            os.environ.get("PYTORCH_NVCC", "aicc"),
-            "g++",
-            os.environ.get("CXX", "hipcc"),
-        )):
-            if not compiler or compiler in seen:
-                continue
-            seen.add(compiler)
-            try:
-                out = subprocess.check_output(
-                    [compiler, "-print-file-name=libstdc++_nonshared.a"],
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                ).strip()
-            except Exception:
-                out = ""
-            if out and os.path.isfile(out):
-                norm = os.path.normpath(out)
-                candidates.append((_gcc_ver_key(norm), -priority, norm))
-        if candidates:
-            _, _, best = max(candidates)
-            return [
-                f"-Wl,--whole-archive,{best},--no-whole-archive",
-                "-Wl,--exclude-libs,libstdc++_nonshared.a",
-            ]
-        return []
-
-    _sparse_gqa4_ext = CUDAExtension(
-        name="flash_attn._sparse_gqa4",
-        sources=["csrc/flash_attn_cutlass/src/shared_page_gqa4.cu"],
-        extra_compile_args={"cxx": ["-O3", "-std=c++20", "-DDTK_ENV"], "nvcc": []},
-        extra_link_args=_libstdcpp_nonshared_link_args(),
-    )
-    _sparse_gqa4_ext.extra_compile_args["nvcc"] = [
-        "-O3",
-        "-std=c++20",
-        "-DDTK_ENV",
-        "--offload-arch=gfx936",
-        "-mcode-object-version=5",
-        "-ffp-contract=off",
-        "-fno-gpu-flush-denormals-to-zero",
-        "-fno-offload-uniform-block",
-        "-mllvm", "--amdgpu-kernarg-preload-count=16",
-        "-mllvm", "--lsr-drop-solution=1",
-        "-mllvm", "-enable-post-misched=0",
-        "-mllvm", "-amdgpu-early-inline-all=true",
-        "-mllvm", "-amdgpu-function-calls=false",
-        "-mllvm", "-amdgpu-coerce-illegal-types=1",
-    ]
-    ext_modules.append(_sparse_gqa4_ext)
     ext_modules.append(
         CUDAExtension(
             name="flash_attn_2_cuda",
             sources=[
-                "csrc/flash_attn_cutlass/flash_api_sparse.cpp",
                 "csrc/flash_attn_cutlass/flash_api_attnmask.cpp",
                 "csrc/flash_attn_cutlass/flash_api.cpp",
                 "csrc/flash_attn_cutlass/flash_c_api.cpp",
@@ -1218,13 +1148,6 @@ if not SKIP_CUDA_BUILD:
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim256_bf16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim512_fp16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_hdim512_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim64_bf16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim64_fp16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim128_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim128_bf16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hcu_exact.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim128_fp16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_fwd_sparse_hdim128_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim32_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim32_bf16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim64_fp16_sm80.cu",
@@ -1273,7 +1196,6 @@ if not SKIP_CUDA_BUILD:
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim256_bf16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim512_fp16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim512_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/f16fwd/flash_sparse_util.cu"
             ],
             extra_compile_args={
                 "cxx": ["-O3", "-w", "-std=c++20","-DHCU_ASM",] + generator_flag + hg_compile_defs,

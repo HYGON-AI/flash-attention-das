@@ -2617,54 +2617,6 @@ void cal_paged_attention(void* q,int* seq_offsets,int max_seqlen_q,int max_seqle
 
 extern "C"
 std::vector<at::Tensor>
-mha_fwd_sparse(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
-               const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x head_size
-               const at::Tensor &v,         // batch_size x seqlen_k x num_heads_k x head_size
-               const at::Tensor &block_count,
-               const at::Tensor &block_offset,
-               const at::Tensor &column_count,
-               const at::Tensor &column_index,
-               const std::optional<at::Tensor> &out_,             // batch_size x seqlen_q x num_heads x head_size
-               const std::optional<at::Tensor> &alibi_slopes_, // num_heads or batch_size x num_heads
-               const double p_dropout,
-               const double softmax_scale,
-               bool is_causal,
-               const double softcap,
-               const bool return_softmax,
-               std::optional<at::Generator> gen_,
-               bool is_sla = false,
-               const double pv_threshold = 50.0,      // Dynamic PV skip threshold
-               const bool enable_dynamic_skip = true  // Enable dynamic PV skip optimization
-               );
-extern "C"
-std::vector<at::Tensor>
-mha_varlen_fwd_sparse(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
-                      const at::Tensor &k,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i.
-                      const at::Tensor &v,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i.
-                      const at::Tensor &block_count,
-                      const at::Tensor &block_offset,
-                      const at::Tensor &column_count,
-                      const at::Tensor &column_index,
-                      const std::optional<at::Tensor> &out_, // total_q x num_heads x head_size, total_k := \sum_{i=0}^{b} s_i
-                      const at::Tensor &cu_seqlens_q,  // b+1
-                      const at::Tensor &cu_seqlens_k,  // b+1
-                      const std::optional<at::Tensor> &seqused_k, // b. If given, only this many elements of each batch element's keys are used.
-                      const std::optional<at::Tensor> &alibi_slopes_, // num_heads or b x num_heads
-                      int64_t max_seqlen_q,
-                      const int64_t max_seqlen_k,
-                      const double p_dropout,
-                      const double softmax_scale,
-                      const bool zero_tensors,
-                      bool is_causal,
-                      const double softcap,
-                      const bool return_softmax,
-                      std::optional<at::Generator> gen_,
-                      const double pv_threshold = 50.0,      // Dynamic PV skip threshold
-                      const bool enable_dynamic_skip = true  // Enable dynamic PV skip optimization
-                      );
-
-extern "C"
-std::vector<at::Tensor>
 mha_fwd_attnmask(at::Tensor &q,
                  const at::Tensor &k,
                  const at::Tensor &v,
@@ -2914,7 +2866,6 @@ TORCH_LIBRARY_IMPL(flash_attn2_c_op, CUDA, m) {
         }
     });
 }
-at::Tensor mean_pool_fast(const at::Tensor &input,int blk,const c10::optional<at::Tensor> &mean);
 extern "C"
 void pagedkv_to_contiguouskv(
     torch::Tensor& k,             // [total_tokens, num_heads, head_size]
@@ -3029,9 +2980,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("block_tables"), py::arg("seq_lens"), py::arg("mtp"), py::arg("partition_size"),
           py::arg("max_num_partitions"), py::arg("q_rows") = py::none());
     m.def("pagedkv_to_contiguouskv", &pagedkv_to_contiguouskv, "Forward pass, pagedkv_to_contiguouskv");
-    m.def("fwd_sparse", &mha_fwd_sparse, "Forward sparse pass");
-    m.def("fwd_sparse_mean_pool_fast", &mean_pool_fast, "before mha_fwd_sparse");
-    m.def("varlen_fwd_sparse", &mha_varlen_fwd_sparse, "Forward pass sparse (variable length)");
     m.def("sparse_gqa_attention_backward", &sparse_gqa_attention_backward,
           "BF16 training sparse GQA backward",
           pybind11::arg("q"), pybind11::arg("k"), pybind11::arg("v"), pybind11::arg("out"),

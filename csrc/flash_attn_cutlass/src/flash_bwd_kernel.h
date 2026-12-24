@@ -9693,20 +9693,6 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
         Tensor acc_dp = make_tensor(acc_dp_ori.data(), convert_layout_acc(acc_dp_ori.layout()));
         Tensor dS = make_tensor(acc_dp.data(), scores_trans.layout());
 
-        // wangaq debug
-        // __syncthreads();
-        // if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
-        //     printf("dP_sum tid:%d m_block:%d %10.4f %10.4f %10.4f %10.4f\n", tidx, m_block, dP_sum(0), dP_sum(1), dP_sum(2), dP_sum(3));
-        //     float * tmp = reinterpret_cast<float*>(acc_dp.data());
-        //     printf("dP tid:%d m_block:%d %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f "
-        //     "%10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f\n", tidx, m_block,
-        //     tmp[0], tmp[1], tmp[2], tmp[3], 
-        //     tmp[4], tmp[5], tmp[6], tmp[7],
-        //     tmp[8], tmp[9], tmp[10], tmp[11], 
-        //     tmp[12], tmp[13], tmp[14], tmp[15]
-        //     );
-        // }
-
         auto pointwise_mult = [](float p, float dp, float d) {
             return p * (!Is_dropout || p >= 0 ? dp - d : d);
         };
@@ -9720,19 +9706,6 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
                 dS(mi, ni) = scaled_ds;
             }
         }
-
-        // wangaq debug
-        // __syncthreads();
-        // if (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0) {
-        //     float * tmp = reinterpret_cast<float*>(acc_dp.data());
-        //     printf("dS tid:%d m_block:%d %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f "
-        //     "%10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f %10.4f\n", tidx, m_block,
-        //     tmp[0], tmp[1], tmp[2], tmp[3], 
-        //     tmp[4], tmp[5], tmp[6], tmp[7],
-        //     tmp[8], tmp[9], tmp[10], tmp[11], 
-        //     tmp[12], tmp[13], tmp[14], tmp[15]
-        //     );
-        // }
 
         Tensor tdKrdSt = flash::convert_type<Element>(acc_dp);
         asm volatile("s_waitcnt vmcnt(3) \n s_barrier");
@@ -9815,11 +9788,11 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
                             res[1] = flash::convert_type<Element>(acc_dk(ei + 4, mi, ni) * params.scale_softmax_rp_dropout);
                             if (col < params.d)
                             {
-                                gK(row, col) = res[0];
+                                gdK(row, col) = res[0];
                             }
                             if (col + 1 < params.d)
                             {
-                                gK(row, col + 1) = res[1];
+                                gdK(row, col + 1) = res[1];
                             }
 
                             res[0] = flash::convert_type<Element>(!Is_dropout ? acc_dv(ei, mi, ni) : acc_dv(ei, mi, ni) * params.rp_dropout);
@@ -9827,11 +9800,11 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
 
                             if (col < params.d)
                             {
-                                gV(row, col) = res[0];
+                                gdV(row, col) = res[0];
                             }
                             if (col + 1 < params.d)
                             {
-                                gV(row, col + 1) = res[1];
+                                gdV(row, col + 1) = res[1];
                             }
                         }
                         col += 8;
@@ -9865,11 +9838,11 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
                             res[1] = flash::convert_type<Element>(acc_dk(ei + 4, mi, ni) * params.scale_softmax_rp_dropout);
                             if (col < params.d)
                             {
-                                gK(row, col) = res[0];
+                                gdK(row, col) = res[0];
                             }
                             if (col + 1 < params.d)
                             {
-                                gK(row, col + 1) = res[1];
+                                gdK(row, col + 1) = res[1];
                             }
                         }
                         col += 8;
@@ -9903,11 +9876,11 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
 
                             if (col < params.d)
                             {
-                                gV(row, col) = res[0];
+                                gdV(row, col) = res[0];
                             }
                             if (col + 1 < params.d)
                             {
-                                gV(row, col + 1) = res[1];
+                                gdV(row, col + 1) = res[1];
                             }
                         }
                         col += 8;

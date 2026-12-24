@@ -148,7 +148,7 @@ def _current_gcn_arch() -> str:
 
 def _supports_hg_fp8() -> bool:
     arch = _current_gcn_arch()
-    return "gfx936" in arch or "gfx938" in arch or "gfx92a" in arch
+    return "gfx938" in arch or "gfx92a" in arch
 
 
 def _hg_fp8_dtype():
@@ -1648,32 +1648,12 @@ def test_unified_attn_2d(
             torch.bfloat16, id="decode-sq15-sk63-bs1",
         ),
         pytest.param(
-            "prefill-sq16-sk64-bs2", 2, 16, 64, 128, 192, 128, False, (-1, -1), True, (1.0, 1.0, 1.0),
-            torch.bfloat16, id="prefill-sq16-sk64-bs2",
-        ),
-        pytest.param(
             "prefill-sq17-sk65-bs4", 4, 17, 65, 64, 256, 256, False, (511, 0), False, (1.0, 1.0, 1.0),
             torch.bfloat16, id="prefill-sq17-sk65-bs4",
         ),
         pytest.param(
-            "prefill-sq31-sk127-bs8", 8, 31, 127, 128, 128, 128, True, (-1, -1), True, (1.0, 1.0, 1.0),
-            torch.bfloat16, id="prefill-sq31-sk127-bs8",
-        ),
-        pytest.param(
-            "prefill-sq32-sk128-bs16", 16, 32, 128, 64, 192, 128, False, (-1, -1), False, (1.0, 1.0, 1.0),
-            torch.bfloat16, id="prefill-sq32-sk128-bs16",
-        ),
-        pytest.param(
-            "prefill-sq33-sk129-bs32", 32, 33, 129, 128, 256, 256, True, (511, 0), True, (1.0, 1.0, 1.0),
-            torch.bfloat16, id="prefill-sq33-sk129-bs32",
-        ),
-        pytest.param(
             "prefill-sq127-sk513-bs1", 1, 127, 513, 64, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
             torch.bfloat16, id="prefill-sq127-sk513-bs1",
-        ),
-        pytest.param(
-            "prefill-sq257-sk1025-bs2", 2, 257, 1025, 128, 192, 128, False, (-1, -1), True, (1.0, 1.0, 1.0),
-            torch.bfloat16, id="prefill-sq257-sk1025-bs2",
         ),
         pytest.param(
             "prefill-sq513-sk2049-bs4", 4, 513, 2049, 64, 256, 256, True, (511, 0), False, (1.0, 1.0, 1.0),

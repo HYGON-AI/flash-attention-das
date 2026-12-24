@@ -6,7 +6,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import os
-from flash_attn.utils.sparse_utils import (get_block_map_meansim, block_map_to_block_offset_triton, get_block_map, get_block_map_fast)
 import flash_attn_2_cuda as flash_attn_cuda
 
 DEFAULT_FA_VERSION = 2
@@ -15,42 +14,12 @@ FA_BATCH_INVARIANCE_ENABLE = os.environ.get("FA_BATCH_INVARIANCE_ENABLE", "0") =
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
 
-
 def round_multiple(x, m):
     return (x + m - 1) // m * m
 
 def _get_block_size_n(device, head_dim, is_dropout, is_causal):
-    # This should match the block sizes in the CUDA kernel
     assert head_dim <= 512
-    major, minor = torch.cuda.get_device_capability(device)
-    is_sm8x = major == 8 and minor > 0  # Only include sm86 and sm89, exclude sm80 (A100)
-    is_sm80 = major == 8 and minor == 0
-    is_sm90 = major == 9 and minor == 0
-    if head_dim <= 32:
-        return 128
-    if head_dim <= 64:
-        return 128 if not is_dropout else 64
-    elif head_dim <= 96:
-        return 64
-    elif head_dim <= 128:
-        if is_sm8x:
-            return 64 if (not is_dropout and is_causal) else 32
-        else:
-            return 64 if not is_dropout else 32
-    elif head_dim <= 160:
-        if is_sm8x:
-            return 64
-        else:
-            return 32
-    elif head_dim <= 192:
-        return 64
-    elif head_dim <= 224:
-        return 64
-    elif head_dim <= 256:
-        return 64
-    elif head_dim <= 512:
-        return 64
-
+    return 128
 
 if torch.__version__ >= "2.4.0":
     _torch_custom_op_wrapper = torch.library.custom_op
@@ -2753,107 +2722,6 @@ def vllm_flash_attn_with_kvcache(
     return out
 
 
-def sparse_attn_func(
-    q,
-    k,
-    v,
-    block_count,
-    block_offset,
-    column_count,
-    column_index,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    softcap=0.0, # 0.0 means deactivated
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    *,
-    return_softmax_lse=False,
-    out=None,
-    pv_threshold=50.0,         # Dynamic PV skip threshold
-    enable_dynamic_skip=False, # Enable dynamic PV skip optimization (disabled by default for dense scenarios)
-    is_sla=False,
-    lse_out=None,
-):
-    """Compute attention with vertical and slash sparsity patterns.
-    Most Arguments are the same with the flash_attn_func interface, except for 4 extra args:
-    block_count and block_offset for slash sparsity patterns, and
-    column_count and column_index for vertical sparsity patterns.
-    For more details please refer to Appendix C.4.2 of paper https://arxiv.org/abs/2407.02490.
-
-    On gfx936, BF16 GQA4 (four Q heads, one KV head, D=128) also accepts
-    shared int32 page offsets [B,W] or [B,R,W] and counts [B] or [B,R],
-    with empty column tensors. R indexes 64-query rows (1 broadcasts).
-    Each active offset is a token start for 64 valid consecutive K/V tokens.
-    This exact forward supports out= and a writable FP32 lse_out=[B,4,Lq].
-
-    Arguments:
-        q: (batch_size, seqlen, nheads, headdim)
-        k: (batch_size, seqlen, nheads_k, headdim)
-        v: (batch_size, seqlen, nheads_k, headdim)
-        block_count: (batch_size, nheads, cdiv(seqlen, BLOCK_M))
-        block_offset: (batch_size, nheads, cdiv(seqlen, BLOCK_M), NNZ_S)
-        column_count: (batch_size, nheads, cdiv(seqlen, BLOCK_M))
-        column_index: (batch_size, nheads, cdiv(seqlen, BLOCK_M), NNZ_V)
-        dropout_p: float. Dropout probability.
-        softmax_scale: float. The scaling of QK^T before applying softmax.
-            Default to 1 / sqrt(headdim).
-        causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
-        alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
-            (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
-            is added to the attention score of query i and key j.
-        deterministic: bool. Whether to use the deterministic implementation of the backward pass,
-            which is slightly slower and uses more memory. The forward pass is always deterministic.
-        return_attn_probs: bool. Whether to return the attention probabilities. This option is for
-           testing only. The returned probabilities are not guaranteed to be correct
-           (they might not have the right scaling).
-    Return:
-        out: (batch_size, seqlen, nheads, headdim).
-        softmax_lse [optional, if return_softmax_lse=True]: (batch_size, nheads, seqlen). The
-            logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
-            normalization factor).
-    """
-    if softmax_scale is None:
-        softmax_scale = q.shape[-1] ** (-0.5)
-    if block_offset.ndim in (2, 3):
-        if column_count.numel() or column_index.numel():
-            raise ValueError("compact block offsets require empty column metadata")
-        if dropout_p or causal or softcap or alibi_slopes is not None or enable_dynamic_skip or is_sla or return_attn_probs:
-            raise ValueError("compact shared pages support exact, unmasked forward only")
-        from . import _sparse_gqa4
-        if out is None:
-            out = torch.empty_like(q)
-        if lse_out is None:
-            lse_out = torch.empty((q.size(0), q.size(2), q.size(1)), device=q.device, dtype=torch.float32)
-        _sparse_gqa4.forward(q, k, v, block_count, block_offset, out, lse_out, softmax_scale)
-        return (out, lse_out) if return_softmax_lse else out
-    if lse_out is not None:
-        raise ValueError("lse_out requires compact shared-page metadata")
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    out, softmax_lse = flash_attn_cuda.fwd_sparse(
-        q,
-        k,
-        v,
-        block_count,
-        block_offset,
-        column_count,
-        column_index,
-        out,
-        alibi_slopes,
-        dropout_p,
-        softmax_scale,
-        causal,
-        softcap,
-        return_attn_probs and dropout_p > 0,
-        None,
-        is_sla,
-        pv_threshold,
-        enable_dynamic_skip,
-    )
-    return (out, softmax_lse) if return_softmax_lse else out
-
-
 def fa_sparse_attention_prefill(
     query: torch.Tensor,
     key_cache: torch.Tensor,
@@ -3456,141 +3324,6 @@ def sparse_gqa_attention_backward(
     ))
 
 
-def _auto_sparse_attn_core(
-    *,
-    q,
-    k,
-    v,
-    dropout_p=0.0,
-    softmax_scale=None,
-    causal=False,
-    softcap=0.0,
-    alibi_slopes=None,
-    deterministic=False,
-    return_attn_probs=False,
-    # Auto-sparsity parameters
-    smooth_k=True,
-    simthreshd1=0.6,
-    cdfthreshd=None,
-    topk=None,
-    attention_sink=False,
-    block_m=64,
-    block_k=64,
-    # PV skip optimization parameters
-    pv_threshold=50.0,
-    enable_dynamic_skip=False,
-    # Return options
-    return_softmax_lse=False,
-    return_sparsity=False,
-    out=None,
-):
-    """
-    Core implementation for auto-generating sparsity (CDF or TopK) and calling sparse_attn_func.
-    Exactly one of cdfthreshd / topk must be provided.
-    """
-    assert (cdfthreshd is None) ^ (topk is None), "Provide exactly one of cdfthreshd or topk"
-    # FA2 sparse kernel uses a fixed block size (BLOCK_M = 64). Keep q/k block sizes aligned.
-    assert block_k == block_m, "block_k must equal block_m to match FA2 sparse kernel"
-
-    # Input validation and conversion
-    assert q.dim() == 4, f"q must be 4D (B, L, H, D), got shape {q.shape}"
-    assert q.size(1) >= 128, "seqlen should be not less than 128."
-
-    torch.cuda.set_device(q.device)
-
-    # Convert to BHLD layout for processing
-    q_bhld = q.transpose(1, 2).contiguous()  # (B, H, L, D)
-    k_bhld = k.transpose(1, 2).contiguous()
-    v_bhld = v.transpose(1, 2).contiguous()
-
-    # Ensure correct dtype
-    dtype = q_bhld.dtype
-    if dtype == torch.float32 or dtype == torch.float16:
-        q_bhld = q_bhld.to(torch.float16)
-        k_bhld = k_bhld.to(torch.float16)
-        v_bhld = v_bhld.to(torch.float16)
-    else:
-        q_bhld = q_bhld.to(torch.bfloat16)
-        k_bhld = k_bhld.to(torch.bfloat16)
-        v_bhld = v_bhld.to(torch.bfloat16)
-
-    # Apply K smoothing (subtract mean directly)
-    if smooth_k:
-        k_bhld = k_bhld - k_bhld.mean(dim=-2, keepdim=True)
-
-    B, H, seqlen_q, headdim = q_bhld.shape
-    seqlen_k = k_bhld.size(-2)
-
-    # Generate sparsity pattern with block_offset format
-    block_offset, block_count = get_block_map_meansim(
-        q_bhld, k_bhld,
-        is_causal=causal,
-        simthreshd1=simthreshd1,
-        cdfthreshd=cdfthreshd,
-        topk=topk,
-        return_block_offset=True,
-        attention_sink=attention_sink,
-        BLKQ=block_m,
-        BLKK=block_k,
-    )
-
-    if softmax_scale is None:
-        softmax_scale = headdim ** (-0.5)
-
-    # Disable Vertical sparsity (set column_count to 0)
-    num_blocks_q = (seqlen_q + block_m - 1) // block_m
-    num_blocks_k = (seqlen_k + block_k - 1) // block_k
-
-    column_count = torch.zeros(
-        (B, H, num_blocks_q), dtype=torch.int32, device=q.device
-    )
-    column_index = torch.zeros(
-        (B, H, num_blocks_q, 1), dtype=torch.int32, device=q.device
-    )
-
-    # Convert block indices to row offsets (kernel expects row offsets, not block indices)
-    block_offset = block_offset * block_k
-
-    # Call sparse attention kernel (expects BLHD layout)
-    result = sparse_attn_func(
-        q, k, v,  # Use original BLHD layout
-        block_count=block_count,
-        block_offset=block_offset,
-        column_count=column_count,
-        column_index=column_index,
-        dropout_p=dropout_p,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        softcap=softcap,
-        alibi_slopes=alibi_slopes,
-        deterministic=deterministic,
-        return_attn_probs=return_attn_probs,
-        return_softmax_lse=return_softmax_lse,
-        out=out,
-        pv_threshold=pv_threshold,
-        enable_dynamic_skip=enable_dynamic_skip,
-    )
-
-    # Calculate sparsity if requested
-    if return_sparsity:
-        if not causal:
-            qk_sparsity = 1 - (block_count.float().sum()) / (
-                num_blocks_k * num_blocks_q * B * H
-            )
-        else:
-            # For causal mask, expected number of blocks is (num_blocks_k + 1) / 2 per query block
-            qk_sparsity = 1 - (block_count.float().sum()) / (
-                ((num_blocks_k + 1) // 2) * num_blocks_q * B * H
-            )
-
-        if return_softmax_lse:
-            out, softmax_lse = result
-            return out, softmax_lse, qk_sparsity.item()
-        else:
-            return result, qk_sparsity.item()
-
-    return result
-
 
 def spas_fa2_attn_meansim_cuda(
     q,
@@ -3616,34 +3349,7 @@ def spas_fa2_attn_meansim_cuda(
     return_sparsity=False,
     out=None,
 ):
-    """
-    Auto-sparse attention using CDF thresholding (cdfthreshd). Mirrors SpargeAttn's mean-sim CDF path.
-    """
-    return _auto_sparse_attn_core(
-        q=q,
-        k=k,
-        v=v,
-        dropout_p=dropout_p,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        softcap=softcap,
-        alibi_slopes=alibi_slopes,
-        deterministic=deterministic,
-        return_attn_probs=return_attn_probs,
-        smooth_k=smooth_k,
-        simthreshd1=simthreshd1,
-        cdfthreshd=cdfthreshd,
-        topk=None,
-        attention_sink=attention_sink,
-        block_m=block_m,
-        block_k=block_k,
-        pv_threshold=pv_threshold,
-        enable_dynamic_skip=enable_dynamic_skip,
-        return_softmax_lse=return_softmax_lse,
-        return_sparsity=return_sparsity,
-        out=out,
-    )
-
+    raise ValueError("Not surpport spas_fa2_attn_meansim_cuda.Please use SpargeAttn")
 
 def spas_fa2_attn_meansim_topk_cuda(
     q,
@@ -3669,153 +3375,7 @@ def spas_fa2_attn_meansim_topk_cuda(
     return_sparsity=False,
     out=None,
 ):
-    """
-    Auto-sparse attention using Top-K ratio (topk). Mirrors SpargeAttn's mean-sim topk path.
-    """
-    return _auto_sparse_attn_core(
-        q=q,
-        k=k,
-        v=v,
-        dropout_p=dropout_p,
-        softmax_scale=softmax_scale,
-        causal=causal,
-        softcap=softcap,
-        alibi_slopes=alibi_slopes,
-        deterministic=deterministic,
-        return_attn_probs=return_attn_probs,
-        smooth_k=smooth_k,
-        simthreshd1=simthreshd1,
-        cdfthreshd=None,
-        topk=topk,
-        attention_sink=attention_sink,
-        block_m=block_m,
-        block_k=block_k,
-        pv_threshold=pv_threshold,
-        enable_dynamic_skip=enable_dynamic_skip,
-        return_softmax_lse=return_softmax_lse,
-        return_sparsity=return_sparsity,
-        out=out,
-    )
-
-
-class SparseLinearAttention(nn.Module):
-    def __init__(self, head_dim, topk, feature_map='softmax', use_bf16=True, use_fp8=False, tie_feature_map_qk=True):
-        R'''
-        Args:
-            head_dim: dimension of each head.
-            topk: ratio of keys selected for sparse attention, shared across all queries.
-            feature_map: feature map for linear attention, one of ['hedgehog', 'elu', 'relu', 'softmax'].
-            use_bf16: whether to use bfloat16 (default) or float16 for computation. The conversion to bf16/fp16 is done inside the module.
-            tie_feature_map_qk: whether to use the same feature map for query and key.
-        '''
-
-        super().__init__()
-        assert not (use_bf16 and use_fp8), "Only one of bf16 and fp8 can be used."
-        assert head_dim in (64, 128), "Dtype fp16/bf16 only support dim (64, 128)."
-        assert not (use_fp8 and head_dim==64), "Dtype fp8 only support dim 128."
-        self.dtype = torch.bfloat16 if use_bf16 else torch.float16
-        self.dtype = torch.float8_e4m3fn if use_fp8 else self.dtype
-        self.topk = topk
-        self.proj_l = nn.Linear(head_dim, head_dim, dtype=torch.float32)
-
-        if feature_map == 'elu':
-            def elu_feature_map(x):
-                return F.elu(x) + 1
-            self.feature_map_q = elu_feature_map
-            self.feature_map_k = elu_feature_map
-        elif feature_map == 'relu':
-            self.feature_map_q = nn.ReLU()
-            self.feature_map_k = nn.ReLU()
-        elif feature_map == 'softmax':
-            def softmax_feature_map(x):
-                return F.softmax(x, dim=-1)
-            self.feature_map_q = softmax_feature_map
-            self.feature_map_k = softmax_feature_map
-        else:
-            raise NotImplementedError(f'Not supported feature map {feature_map}.')
-
-        if tie_feature_map_qk:
-            self.feature_map_k = self.feature_map_q
-
-        self.init_weights_()
-
-    def init_weights_(self):
-        with torch.no_grad():
-            nn.init.zeros_(self.proj_l.weight)
-            nn.init.zeros_(self.proj_l.bias)
-
-    def forward(self, q, k, v, return_sparsity=False):
-        R'''
-        Args:
-            q: queries of shape (B, L, H, D).
-            k: keys of shape (B, L, H, D).
-            v: values of shape (B, L, H, D).
-            return_sparsity: whether to return the actual sparsity.
-        '''
-
-        B, seqlen_q, H, headdim = q.shape
-        if headdim == 64:
-            block_m = 64 if seqlen_q <= 2048 else 128
-        elif headdim == 128:
-            block_m = 64 if seqlen_q <= 2048 else 128
-        block_k = 64
-        if headdim == 64:
-            sparse_map, lut, real_topk = get_block_map(q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(), topk_ratio=self.topk, BLKQ=block_m, BLKK=block_k)
-        else:
-            sparse_map, lut, real_topk = get_block_map_fast(q, k, topk_ratio=self.topk, BLKQ=block_m, BLKK=block_k)
-
-        q = q.to(self.dtype)
-        k = k.to(self.dtype)
-        v = v.to(self.dtype)
-
-        ########## SPARGE BEGIN ##########
-        headdim = q.size(-1)
-        block_offset, block_count = block_map_to_block_offset_triton(sparse_map)
-        block_offset = block_offset * block_k
-        softmax_scale = 1.0 / (headdim ** 0.5)
-        assert headdim in [64, 128], "headdim should be in [64, 128]. For other headdim, you can use padding and specify the softmax scale."
-
-        seqlen_k = k.size(1)
-        num_blocks_q = (seqlen_q + block_m - 1) // block_m
-        num_blocks_k = (seqlen_k + block_k - 1) // block_k
-        column_count = torch.empty(
-            (B, H, num_blocks_q), dtype=torch.int32, device=q.device
-        )
-        column_index = torch.empty(
-            (B, H, num_blocks_q, 1), dtype=torch.int32, device=q.device
-        )
-
-        o_s = sparse_attn_func(
-            q, k, v,  # Use original BLHD layout
-            block_count=block_count,
-            block_offset=block_offset,
-            column_count=column_count,
-            column_index=column_index,
-            softmax_scale=softmax_scale,
-            is_sla=True,
-        )
-        # pdb.set_trace()
-
-        ########## SPARGE END ##########
-
-        '''
-        q = self.feature_map_q(q).contiguous().to(self.dtype) # c_q
-        k = self.feature_map_k(k).contiguous().to(self.dtype) # c_k
-        def calc_linear(q, k, v):
-            kvsum = k.transpose(-1, -2) @ v
-            ksum = torch.sum(k, dim=-2, keepdim=True)
-            return (q @ kvsum) / (1e-5 + (q * ksum).sum(dim=-1, keepdim=True))
-        o_l = calc_linear(q, k, v)
-
-        with torch.amp.autocast('cuda', dtype=self.dtype):
-            o_l = self.proj_l(o_l)
-        o = (o_s + o_l).to(dtype)
-        '''
-
-        if return_sparsity:
-            return o_s, real_topk / sparse_map.shape[-1]
-        else:
-            return o_s
+    raise ValueError("Not surpport spas_fa2_attn_meansim_cuda.Please use SpargeAttn")
 
 def sparse_attn_with_sla(
     q,
@@ -3828,78 +3388,33 @@ def sparse_attn_with_sla(
     *,
     return_sparsity=False,
 ):
-    """Compute attention with vertical and slash sparsity patterns.
-    Most Arguments are the same with the flash_attn_func interface, except for 4 extra args:
-    block_count and block_offset for slash sparsity patterns, and
-    column_count and column_index for vertical sparsity patterns.
-    For more details please refer to Appendix C.4.2 of paper https://arxiv.org/abs/2407.02490.
+    raise ValueError("Not surpport sparse_attn_with_sla.Please use SpargeAttn")
 
-    Arguments:
-        q: (batch_size, seqlen, nheads, headdim)
-        k: (batch_size, seqlen, nheads_k, headdim)
-        v: (batch_size, seqlen, nheads_k, headdim)
-        return_sparsity: bool. Whether to return the sparsity. This option is for
-           testing only. The returned probabilities are not guaranteed to be correct
-           (they might not have the right scaling).
-    Return:
-        out: (batch_size, seqlen, nheads, headdim).
-        softmax_lse [optional, if return_softmax_lse=True]: (batch_size, nheads, seqlen). The
-            logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
-            normalization factor).
-    """
 
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    dtype = torch.bfloat16 if use_bf16 else torch.float16
-    dtype = torch.float8_e4m3fn if use_fp8 else dtype
-    B, seqlen_q, H, headdim = q.shape
-    assert not (use_bf16 and use_fp8), "Only one of bf16 and fp8 can be used."
-    assert headdim in (64, 128), "Dtype fp16/bf16 only support dim (64, 128)."
-    assert not (use_fp8 and headdim==64), "Dtype fp8 only support dim 128."
-    if headdim == 64:
-        block_m = 64 if seqlen_q <= 2048 else 128
-    elif headdim == 128:
-        block_m = 64 if seqlen_q <= 2048 else 128
-    block_k = 64
-    if headdim == 64:
-        sparse_map, lut, real_topk = get_block_map(q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous(), topk_ratio=topk, BLKQ=block_m, BLKK=block_k)
-    else:
-        sparse_map, lut, real_topk = get_block_map_fast(q, k, topk_ratio=topk, BLKQ=block_m, BLKK=block_k)
-
-    q = q.to(dtype)
-    k = k.to(dtype)
-    v = v.to(dtype)
-
-    ########## SPARGE BEGIN ##########
-    headdim = q.size(-1)
-    block_offset, block_count = block_map_to_block_offset_triton(sparse_map)
-    block_offset = block_offset * block_k
-    softmax_scale = 1.0 / (headdim ** 0.5)
-    assert headdim in [64, 128], "headdim should be in [64, 128]. For other headdim, you can use padding and specify the softmax scale."
-
-    seqlen_k = k.size(1)
-    num_blocks_q = (seqlen_q + block_m - 1) // block_m
-    num_blocks_k = (seqlen_k + block_k - 1) // block_k
-    column_count = torch.empty(
-        (B, H, num_blocks_q), dtype=torch.int32, device=q.device
-    )
-    column_index = torch.empty(
-        (B, H, num_blocks_q, 1), dtype=torch.int32, device=q.device
-    )
-    o_s = sparse_attn_func(
-        q, k, v,  # Use original BLHD layout
-        block_count=block_count,
-        block_offset=block_offset,
-        column_count=column_count,
-        column_index=column_index,
-        softmax_scale=softmax_scale,
-        is_sla=True,
-    )
-
-    if return_sparsity:
-        return o_s, real_topk / sparse_map.shape[-1]
-    else:
-        return o_s
-
+def sparse_attn_func(
+    q,
+    k,
+    v,
+    block_count,
+    block_offset,
+    column_count,
+    column_index,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    softcap=0.0, # 0.0 means deactivated
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    *,
+    return_softmax_lse=False,
+    out=None,
+    pv_threshold=50.0,         # Dynamic PV skip threshold
+    enable_dynamic_skip=False, # Enable dynamic PV skip optimization (disabled by default for dense scenarios)
+    is_sla=False,
+    lse_out=None,
+):
+    raise ValueError("Not surpport sparse_attn_func. Please use SpargeAttn")
 
 def _require_hg_varlen_symbol(name: str):
     symbol = getattr(flash_attn_cuda, name, None)

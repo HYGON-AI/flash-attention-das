@@ -8,7 +8,6 @@ this_dir = os.path.dirname(os.path.abspath(__file__))
 CUDAExtension(
             name="flash_attn_2_cuda",
             sources=[
-                "csrc/flash_attn_cutlass/flash_api_sparse.cpp",
                 "csrc/flash_attn_cutlass/flash_api_attnmask.cpp",
                 "csrc/flash_attn_cutlass/flash_api.cpp",
                 "csrc/flash_attn_cutlass/flash_c_api.cpp",
@@ -117,13 +116,6 @@ CUDAExtension(
                 "csrc/flash_attn_cutlass/src/flash_fwd_hdim256_bf16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_fwd_hdim512_fp16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_fwd_hdim512_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim64_bf16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim64_fp16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim128_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim128_bf16_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hcu_exact.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim128_fp16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_fwd_sparse_hdim128_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim32_fp16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim32_bf16_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim64_fp16_sm80.cu",
@@ -172,7 +164,7 @@ CUDAExtension(
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim256_bf16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim512_fp16_causal_sm80.cu",
                 "csrc/flash_attn_cutlass/src/flash_bwd_hdim512_bf16_causal_sm80.cu",
-                "csrc/flash_attn_cutlass/src/flash_sparse_util.cu"
+
             ],
             include_dirs=[
                 Path(this_dir) / "csrc" / "flash_attn_cutlass",

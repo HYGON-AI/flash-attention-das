@@ -417,36 +417,12 @@ void run_mha_bwd_hdim64(Flash_bwd_params &params, hipStream_t stream, const bool
 }
 
 template<typename T>
-void run_mha_bwd_hdim96(Flash_bwd_params &params, hipStream_t stream, const bool configure) {
-    constexpr int Headdim = 96;
-    if (params.p_dropout < 1.f) {
-        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 1, true, T>, true>(params, stream, configure);
-    } else {
-        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 1, true, T>, false>(params, stream, configure);
-    }
-}
-
-template<typename T>
 void run_mha_bwd_hdim128(Flash_bwd_params &params, hipStream_t stream, const bool configure) {
     constexpr int Headdim = 128;
-    if constexpr (std::is_same<T,Float8_e4m3_t>::value){
-        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 128, 64, 32, 32, 2, true, T>, false>(params, stream, configure);
-    } else {
-        if (params.p_dropout < 1.f) {
-            run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 128, 32, 32, 32, 2, true, T>, true>(params, stream, configure);
-        } else {
-            run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 128, 32, 32, 32, 2, true, T>, false>(params, stream, configure);
-        }
-    }
-}
-
-template<typename T>
-void run_mha_bwd_hdim160(Flash_bwd_params &params, hipStream_t stream, const bool configure) {
-    constexpr int Headdim = 160;
     if (params.p_dropout < 1.f) {
-        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 2, true, T>, true>(params, stream, configure);
+        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 128, 32, 32, 32, 2, true, T>, true>(params, stream, configure);
     } else {
-        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 32, 32, 32, 32, 2, true, T>, false>(params, stream, configure);
+        run_flash_bwd<Flash_bwd_kernel_traits<Headdim, Headdim, 32, 128, 32, 32, 32, 2, true, T>, false>(params, stream, configure);
     }
 }
 

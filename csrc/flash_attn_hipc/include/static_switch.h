@@ -50,19 +50,6 @@
     }                                      \
   }()
 
-// #define ElementType_SWITCH(is_bf16, is_e4m3, ...)   \
-//   [&] {                                      \
-//     if (is_bf16) {                           \
-//       using elem_type = BFloat16;            \
-//       return __VA_ARGS__();                  \
-//     } else if (is_e4m3) {                    \
-//       using elem_type = Float8_e4m3_t;       \
-//       return __VA_ARGS__();                  \
-//     } else {                                 \
-//       using elem_type = Float16;             \
-//       return __VA_ARGS__();                  \
-//     }                                        \
-//   }()
 
 #define ElementType_SWITCH(is_bf16, is_e4m3, ...)   \
 [&] {                                      \
@@ -87,17 +74,9 @@
       constexpr static int kHeadDimQ = 64;    \
       constexpr static int kHeadDimV = 64;    \
       return __VA_ARGS__();                   \
-    } else if (HEADDIMQ <= 96) {              \
-      constexpr static int kHeadDimQ = 96;    \
-      constexpr static int kHeadDimV = 96;    \
-      return __VA_ARGS__();                   \
     } else if (HEADDIMQ <= 128) {             \
       constexpr static int kHeadDimQ = 128;   \
       constexpr static int kHeadDimV = 128;   \
-      return __VA_ARGS__();                   \
-    } else if (HEADDIMQ <= 160) {             \
-      constexpr static int kHeadDimQ = 160;   \
-      constexpr static int kHeadDimV = 160;   \
       return __VA_ARGS__();                   \
     } else if (HEADDIMQ <= 192) {             \
       constexpr static int kHeadDimQ = 192;   \
@@ -130,17 +109,9 @@
       constexpr static int kHeadDimQ = 64;    \
       constexpr static int kHeadDimV = 64;    \
       return __VA_ARGS__();                   \
-    } else if (HEADDIMQ <= 96) {              \
-      constexpr static int kHeadDimQ = 96;    \
-      constexpr static int kHeadDimV = 96;    \
-      return __VA_ARGS__();                   \
     } else if (HEADDIMQ <= 128) {             \
       constexpr static int kHeadDimQ = 128;   \
       constexpr static int kHeadDimV = 128;   \
-      return __VA_ARGS__();                   \
-    } else if (HEADDIMQ <= 160) {             \
-      constexpr static int kHeadDimQ = 160;   \
-      constexpr static int kHeadDimV = 160;   \
       return __VA_ARGS__();                   \
     } else if (HEADDIMQ <= 192) {             \
       constexpr static int kHeadDimQ = 192;   \

@@ -2317,7 +2317,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx938(const Params &params, c
 template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Is_even_K, bool Is_Varlen, bool Needs_extra_mask, bool Return_softmax, bool Has_alibi, int Layout, typename Params>
 inline __device__ void compute_attn_gfx938(const Params &params) {
 
-#if defined(__gfx938__) || defined(__gfx946__)
+#if defined(__gfx938__)
     constexpr bool Do_lpt = Is_causal;
 
     const int bidh = Do_lpt ? blockIdx.x: blockIdx.y;
