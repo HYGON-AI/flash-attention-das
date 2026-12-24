@@ -210,20 +210,21 @@ template<bool zero_init=true, bool Scale_max=true, typename Engine0, typename La
 __forceinline__ __device__ void generic_sm_exp_sum_interleave(
     Tensor<Engine0, Layout0>& tensor, Tensor<Engine1, Layout1> const& max,
     Tensor<Engine2, Layout2>& summary, const float scale) {
-    static_assert(decltype(size<0>(tensor))::value == 2 && decltype(size<1>(tensor))::value == 16);
+    constexpr int kRows = decltype(size<0>(tensor))::value;
+    static_assert((kRows == 1 || kRows == 2) && decltype(size<1>(tensor))::value == 16);
     using __float2 = __attribute__((ext_vector_type(2))) float;
     const __float2 scalex2 = {scale, scale};
     Tensor max_scaled = make_tensor<float>(layout(max));
-    __float2 sum_v[2] = {{zero_init ? 0.0f : summary(0), 0.0f},
-                         {zero_init ? 0.0f : summary(1), 0.0f}};
+    __float2 sum_v[kRows];
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < kRows; ++mi) {
+        sum_v[mi] = {zero_init ? 0.0f : summary(mi), 0.0f};
         max_scaled(mi) = max(mi) == -INFINITY ? 0.f : max(mi) * (Scale_max ? scale : float(M_LOG2E));
     }
     #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
         #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kRows; ++mi) {
             const __float2 max_scaledx2 = {-max_scaled(mi), -max_scaled(mi)};
             const __float2 vx2_0 = {tensor(mi, ni), tensor(mi, ni + 4)};
             const __float2 vx2_1 = {tensor(mi, ni + 8), tensor(mi, ni + 12)};
@@ -244,7 +245,7 @@ __forceinline__ __device__ void generic_sm_exp_sum_interleave(
         }
     }
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) summary(mi) = sum_v[mi].x + sum_v[mi].y;
+    for (int mi = 0; mi < kRows; ++mi) summary(mi) = sum_v[mi].x + sum_v[mi].y;
 }
 
 // Standard FP32 probabilities with a balanced tile-local sum. The rescaled
@@ -254,21 +255,22 @@ template<bool Scale_max=true, typename Engine0, typename Layout0,
 __forceinline__ __device__ void generic_sm_exp_sum_balanced(
     Tensor<Engine0, Layout0>& tensor, Tensor<Engine1, Layout1> const& max,
     Tensor<Engine2, Layout2>& summary, const float scale) {
-    static_assert(decltype(size<0>(tensor))::value == 2 && decltype(size<1>(tensor))::value == 16);
+    constexpr int kRows = decltype(size<0>(tensor))::value;
+    static_assert((kRows == 1 || kRows == 2) && decltype(size<1>(tensor))::value == 16);
     using __float2 = __attribute__((ext_vector_type(2))) float;
     const __float2 scalex2 = {scale, scale};
     Tensor max_scaled = make_tensor<float>(layout(max));
     // Pair adjacent groups immediately, retaining only the first half-tree.
-    __float2 even[2];
-    __float2 left[2];
+    __float2 even[kRows];
+    __float2 left[kRows];
     #pragma unroll
-    for (int mi = 0; mi < 2; ++mi) {
+    for (int mi = 0; mi < kRows; ++mi) {
         max_scaled(mi) = max(mi) == -INFINITY ? 0.f : max(mi) * (Scale_max ? scale : float(M_LOG2E));
     }
     #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
         #pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
+        for (int mi = 0; mi < kRows; ++mi) {
             const __float2 max_scaledx2 = {-max_scaled(mi), -max_scaled(mi)};
             const __float2 vx2_0 = {tensor(mi, ni), tensor(mi, ni + 4)};
             const __float2 vx2_1 = {tensor(mi, ni + 8), tensor(mi, ni + 12)};
@@ -319,7 +321,7 @@ struct Softmax {
         Tensor scores = make_tensor(acc_s.data(), flash::convert_layout_acc_rowcol(acc_s.layout()));
         static_assert(decltype(size<0>(scores))::value == kNRows);
         if constexpr (FixedShiftGuard) {
-            static_assert(kNRows == 2 && decltype(size<1>(scores))::value == 16);
+            static_assert((kNRows == 1 || kNRows == 2) && decltype(size<1>(scores))::value == 16);
             // The only data-dependent decision happened before the K/V loop.
             // This instantiation has no online-max or alpha-rescale path.
             if constexpr (Is_first) {

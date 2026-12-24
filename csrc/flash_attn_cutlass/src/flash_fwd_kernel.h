@@ -33,7 +33,7 @@ using namespace hute;
 // reduction and pack adjacent columns in the existing transposed PV layout.
 template<int Row, bool Use936, typename Scores, typename Probs, typename Sum>
 __device__ __forceinline__ void d128_exp_row(const Scores& rc, Probs& probs, Sum& sum, float scale) {
-    static_assert(decltype(size<0>(rc))::value == 2 && decltype(size<1>(rc))::value == 16);
+    static_assert(Row < decltype(size<0>(rc))::value && decltype(size<1>(rc))::value == 16);
     using Pair = float __attribute__((ext_vector_type(2)));
     const Pair scales = {scale, scale};
     auto exponentiate = [&](int col) {
@@ -118,14 +118,13 @@ template<typename T> struct d256_steady_schedule_traits<T, std::void_t<decltype(
     : std::bool_constant<T::kTuneD256Steady> {};
 
 struct FixedShiftWorkspaceLayout {
-    static constexpr int kQueryTile = 128;
     static constexpr int kKeyTile = 256;
     static constexpr int kBoundsPerTile = 2;
 
     template<typename Params>
-    __host__ __device__ explicit FixedShiftWorkspaceLayout(const Params& p)
+    __host__ __device__ FixedShiftWorkspaceLayout(const Params& p, int query_tile)
         : key_tiles(hute::ceil_div(p.seqlen_k, kKeyTile)),
-          query_tiles(hute::ceil_div(p.seqlen_q, kQueryTile)),
+          query_tiles(hute::ceil_div(p.seqlen_q, query_tile)),
           bounds_count(int64_t(p.b) * p.h_k * key_tiles * kBoundsPerTile),
           query_tile_count(int64_t(p.b) * p.h * query_tiles) {}
 
@@ -167,7 +166,7 @@ __device__ __forceinline__ bool fixed_shift_bf16_flag(
     const int64_t first_visible = Is_causal ? int64_t(binfo.actual_seqlen_k) - remaining_q + 1
                                            : binfo.actual_seqlen_k;
     if (first_visible < Traits::kBlockN) return false;
-    const FixedShiftWorkspaceLayout layout(params);
+    const FixedShiftWorkspaceLayout layout(params, Traits::kBlockM);
     const auto* flags = static_cast<const float*>(params.oaccum_ptr) + layout.bounds_count;
     return flags[(int64_t(bidb) * params.h + bidh) * layout.query_tiles + m_block] != 0.f;
 }
@@ -219,7 +218,7 @@ struct Bf16ScoreRangeScratch {
     int num_candidates;
 };
 
-template<int HeadDim, typename Params>
+template<int HeadDim, int kBlockM, typename Params>
 __device__ __forceinline__ bool classify_bf16_score_range(
     const Params& p, const float* partial, int batch, int head, int q_start,
     Bf16ScoreRangeScratch& scratch) {
@@ -230,8 +229,10 @@ __device__ __forceinline__ bool classify_bf16_score_range(
     const int kv_head = head / p.h_h_k_ratio;
     flash::BlockInfo<true> info(p, batch);
     const int q_length = info.actual_seqlen_q, k_length = info.actual_seqlen_k;
-    const FixedShiftWorkspaceLayout layout(p);
-    constexpr int kBlockM = FixedShiftWorkspaceLayout::kQueryTile;
+    const FixedShiftWorkspaceLayout layout(p, kBlockM);
+    static_assert(kBlockM == 64 || kBlockM == 128);
+    // Four waves each check one or two 16-row MMAC fragments.
+    constexpr int kQueryFragments = kBlockM / 64;
     constexpr int kBlockN = FixedShiftWorkspaceLayout::kKeyTile;
     if (q_start >= q_length || k_length <= 0) return false;
     using I = typename Params::index_t;
@@ -316,10 +317,10 @@ __device__ __forceinline__ bool classify_bf16_score_range(
     using U16x4 = uint16_t __attribute__((ext_vector_type(4)));
     using B16x4 = __bf16 __attribute__((ext_vector_type(4)));
     using F32x4 = float __attribute__((ext_vector_type(4)));
-    B16x4 query_fragments[2][kDotFragments];
+    B16x4 query_fragments[kQueryFragments][kDotFragments];
 #pragma unroll
-    for (int m = 0; m < 2; ++m) {
-        int q_row = q_start + 32 * wave + 16 * m + (lane & 15);
+    for (int m = 0; m < kQueryFragments; ++m) {
+        int q_row = q_start + 16 * (wave * kQueryFragments + m) + (lane & 15);
 #pragma unroll
         for (int d = 0; d < kDotFragments; ++d) {
             U16x4 bits = {};
@@ -333,7 +334,7 @@ __device__ __forceinline__ bool classify_bf16_score_range(
     for (int idx = 0; idx < num_candidates; ++idx) {
         int start = candidate_blocks[idx] * kBlockN;
         for (int n = start; n < start + kBlockN && n < k_length; n += 16) {
-            F32x4 score[2] = {};
+            F32x4 score[kQueryFragments] = {};
             int k_row = n + (lane & 15);
 #pragma unroll
             for (int d = 0; d < kDotFragments; ++d) {
@@ -343,12 +344,12 @@ __device__ __forceinline__ bool classify_bf16_score_range(
                                      sizeof(bits));
                 auto key_fragment = __builtin_bit_cast(B16x4, bits);
 #pragma unroll
-                for (int m = 0; m < 2; ++m)
+                for (int m = 0; m < kQueryFragments; ++m)
                     score[m] =
                         __builtin_hcu_mmac_f32_16x16x16_bf16(query_fragments[m][d], key_fragment, score[m]);
             }
 #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < kQueryFragments; ++m) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                     max_abs_score = fmaxf(max_abs_score, fabsf(score[m][j]));
@@ -374,7 +375,7 @@ __device__ __forceinline__ bool fixed_shift_cta_guard(
     const int64_t first_visible = Is_causal ? int64_t(actual_seqlen_k) - remaining_q + 1 : actual_seqlen_k;
     if (first_visible < Traits::kBlockN) return false;
 
-    const FixedShiftWorkspaceLayout layout(params);
+    const FixedShiftWorkspaceLayout layout(params, Traits::kBlockM);
     static_assert(decltype(size<0>(q))::value * decltype(size<2>(q))::value == HeadDim / 4,
                   "The Q fragment must contain one quarter of each row per lane");
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -2786,7 +2787,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
         && (kBlockM == 64 || kBlockM == 128) && kBlockN == 64
         && kStages == 3 && kNWarps == 4;
     flash::Softmax<size<1>(acc_o), kSkipIdentityRescale, kFixedShiftGuard> softmax;
-    static_assert(!kFixedShiftGuard || (kBlockM == 128
+    static_assert(!kFixedShiftGuard || ((kBlockM == 64 || kBlockM == 128)
                   && kHeadDimV == 128 && kNWarps == 4 && kBlockN == 64 && kStages == 3));
     if constexpr (kFixedShiftGuard && !kEarlyGuard) {
         if (!fixed_shift_cta_guard<Kernel_traits, Is_causal>(tGrQ, smem_, params, bidb, bidh, m_block, binfo)) {
@@ -2861,8 +2862,10 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
                     hute::gemm(tiled_mma, tGrQ(_, 0, 3), tSrK(_, 0, 3), scores(_, 0, 0));
                     d128_exp_row<0, kPack936>(rc, prc, softmax.row_sum, params.scale_softmax_log2);
                     advance_v();
-                    hute::gemm(tiled_mma, tGrQ(_, 1, 3), tSrK(_, 0, 3), scores(_, 1, 0));
-                    d128_exp_row<1, kPack936>(rc, prc, softmax.row_sum, params.scale_softmax_log2);
+                    if constexpr (kBlockM == 128) {
+                        hute::gemm(tiled_mma, tGrQ(_, 1, 3), tSrK(_, 0, 3), scores(_, 1, 0));
+                        d128_exp_row<1, kPack936>(rc, prc, softmax.row_sum, params.scale_softmax_log2);
+                    }
                     return packed;
                 } else {
                     hute::gemm(tiled_mma, tGrQ(_, _, 3), tSrK(_, _, 3), scores);
@@ -2882,7 +2885,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
                 // slice. Remaining columns consume only the resident fragments.
                 auto pv_slice = [&](auto k, auto n) {
                     #pragma unroll
-                    for (int m = 0; m < 2; ++m) {
+                    for (int m = 0; m < size<1>(acc_o); ++m) {
                         hute::gemm(tiled_mma_for_gemm1, p(_,m,k), tOrVt(_,n,k), acc_o(_,m,n));
                     }
                 };
@@ -4861,7 +4864,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         static_assert(Kernel_traits::kSmemSize >= sizeof(Bf16ScoreRangeScratch));
         auto& scratch = *reinterpret_cast<Bf16ScoreRangeScratch*>(smem_);
         safe = binfo.actual_seqlen_k >= kBlockN &&
-            classify_bf16_score_range<kHeadDim>(params, static_cast<const float*>(params.oaccum_ptr),
+            classify_bf16_score_range<kHeadDim, kBlockM>(params, static_cast<const float*>(params.oaccum_ptr),
                                                bidb, bidh, m_block * kBlockM, scratch);
         // Attention reuses the classification scratch for its pipelined transfers.
         __syncthreads();

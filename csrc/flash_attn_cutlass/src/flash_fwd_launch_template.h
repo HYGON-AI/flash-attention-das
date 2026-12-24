@@ -114,13 +114,13 @@ void flash_fwd_fixed_shift_bounds(const Flash_fwd_params params, float* partial)
     }
 }
 
-template<int HeadDim>
+template<int HeadDim, int BlockM>
 static __global__ __launch_bounds__(256)
 void flash_fwd_check_bf16_score_range(Flash_fwd_params p, const float* partial, float* flags) {
     __shared__ flash::Bf16ScoreRangeScratch scratch;
     const int batch = blockIdx.z, head = blockIdx.y;
-    const int q_start = int(blockIdx.x) * flash::FixedShiftWorkspaceLayout::kQueryTile;
-    const bool safe = flash::classify_bf16_score_range<HeadDim>(p, partial, batch, head, q_start, scratch);
+    const int q_start = int(blockIdx.x) * BlockM;
+    const bool safe = flash::classify_bf16_score_range<HeadDim, BlockM>(p, partial, batch, head, q_start, scratch);
     if (threadIdx.x == 0) {
         const int64_t flag_index = (int64_t(batch) * p.h + head) * gridDim.x + blockIdx.x;
         flags[flag_index] = safe;
@@ -299,14 +299,14 @@ static inline bool supports_d128_dma(const Flash_fwd_params &p) {
 template<typename Traits, bool Is_dropout, bool Is_causal>
 void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params params, cudaStream_t stream) {
     using Layout = flash::FixedShiftWorkspaceLayout;
-    static_assert(Traits::kBlockM == Layout::kQueryTile);
+    static_assert(Traits::kBlockM == 128 || (Traits::kHeadDim == 128 && Traits::kBlockM == 64));
 
     // Only BF16 uses extended score bounds. All fallbacks run in the original CTA.
     constexpr bool kCheckScores = flash::FixedShiftPolicy<typename Traits::Element>::kExtendedScores;
     constexpr bool kInlineClassification = kCheckScores && Traits::kHeadDim == 256 && !Is_causal;
     constexpr bool kSeparateScoreCheck = kCheckScores && !kInlineClassification;
 
-    const Layout layout(params);
+    const Layout layout(params, Traits::kBlockM);
     const int64_t scratch_count = layout.bounds_count + (kSeparateScoreCheck ? layout.query_tile_count : 0);
     auto scratch = at::empty({scratch_count}, at::TensorOptions().dtype(at::kFloat).device(at::kCUDA));
     auto* ptr = scratch.data_ptr<float>();
@@ -317,7 +317,7 @@ void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params params, cudaStream_t str
 
     if constexpr (kSeparateScoreCheck) {
         const dim3 score_grid(layout.query_tiles, params.h, params.b);
-        flash_fwd_check_bf16_score_range<Traits::kHeadDim><<<score_grid, 256, 0, stream>>>(
+        flash_fwd_check_bf16_score_range<Traits::kHeadDim, Traits::kBlockM><<<score_grid, 256, 0, stream>>>(
             params, ptr, ptr + layout.bounds_count);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -452,6 +452,17 @@ void run_mha_fwd_hdim128(Flash_fwd_params &params, cudaStream_t stream) {
         if (arch_after936()) {
             const int mblocks = (params.seqlen_q + 63) / 64;
             const bool is_local = !Is_causal && (params.window_size_left >= 0 || params.window_size_right >= 0);
+            if constexpr (std::is_same_v<T, hytlass::bfloat16_t> && !Is_dropout && !Is_causal) {
+                static const bool use_m64 = get_env_("FLASH_ATTENTION_D128_M64_FIXED_SHIFT");
+                if (use_m64 && !is_local && !fa_bi_enable && !params.alibi_slopes_ptr
+                    && params.d == Headdim && params.d_value == Headdim && params.softcap == 0.f
+                    && params.seqlen_q > 0 && params.seqlen_k >= 64 && supports_d128_dma(params)
+                    && get_device_name() == "gfx936") {
+                    using Traits64 = Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>;
+                    run_flash_fwd_fixed_shift_guarded<Traits64, false, false>(params, stream);
+                    return;
+                }
+            }
             if (params.seqlen_q <= 64 || params.h * params.b * mblocks < 4 * get_sm_count()
                 || is_local || params.alibi_slopes_ptr != nullptr || fa_bi_enable || params.d!=Headdim) {
                 run_flash_fwd_16x64_prefetch<Flash_fwd_kernel_16x64_prefetch_traits<Headdim, 64, 64, 4, T, 3>, Is_dropout, Is_causal>(params, stream);

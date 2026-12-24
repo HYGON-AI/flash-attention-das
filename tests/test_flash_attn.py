@@ -1,4 +1,5 @@
 import math
+import os
 import pdb
 import pytest
 import torch
@@ -3417,6 +3418,45 @@ def test_flash_attn_bwd_varlen_overflow(d, causal, dtype):
     assert not q.grad.isnan().any()
     assert not k.grad.isnan().any()
     assert not v.grad.isnan().any()
+
+
+@pytest.mark.skipif(
+    os.getenv("FLASH_ATTENTION_D128_M64_FIXED_SHIFT") != "1"
+    or not torch.version.hip
+    or not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"),
+    reason="Requires opt-in gfx936 BF16 M64 fixed shift",
+)
+@torch.no_grad()
+def test_varlen_m64_fixed_shift_independent_tiles():
+    """An unsafe query must only switch its own 64-row tile to online softmax."""
+    torch.manual_seed(341)
+    cu = torch.tensor([0, 257, 386], device="cuda", dtype=torch.int32)
+    q, k, v = torch.randn(386, 3, 384, device="cuda", dtype=torch.bfloat16).split(128, -1)
+    k[256, 1] = 0
+    k[256, 1, 0] = 32
+    k[-1, 2] = 0
+    k[-1, 2, 0] = 64
+
+    def forward():
+        return flash_attn_varlen_func(q, k, v, cu, cu, 257, 257, return_attn_probs=True)[:2]
+
+    baseline, _ = forward()
+    # The first peak requires the candidate score check. The second exceeds
+    # the norm limit in a partial tile of a different sequence and head.
+    q[127, 1] = 0
+    q[127, 1, 0] = 32
+    q[-1, 2] = 0
+    q[-1, 2, 0] = 64
+    out, lse = forward()
+    assert torch.equal(out[:64, 1], baseline[:64, 1])
+    assert not torch.equal(out[64:127, 1], baseline[64:127, 1])
+    for start, end in ((0, 257), (257, 386)):
+        qt, kt, vt = (t[start:end].transpose(0, 1).float() for t in (q, k, v))
+        scores = (qt @ kt.transpose(1, 2)) / math.sqrt(128)
+        ref = scores.softmax(-1) @ vt
+        error = out[start:end].transpose(0, 1).float() - ref
+        assert error.norm() < 0.005 * ref.norm()
+        torch.testing.assert_close(lse[:, start:end], scores.logsumexp(-1), atol=1e-4, rtol=1e-6)
 
 
 @pytest.mark.skipif(is_sm75, reason="BF16 requires SM80 or newer on CUDA")
