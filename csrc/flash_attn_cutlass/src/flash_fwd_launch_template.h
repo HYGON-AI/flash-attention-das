@@ -185,9 +185,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(Kernel_traits::Share_Q_K_smem, "Share_Q_K_smem must be true");
     constexpr size_t smem_size = Kernel_traits::kSmemSize;
     const int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;//2
-    dim3 grid;
-    if (Is_causal||(params.seqlen_q>8192&&params.h==40))grid=dim3(params.h, params.b,num_m_block);
-    else grid=dim3(num_m_block,params.h, params.b);
+    // Match compute_attn's block indexing, which switches axes only for causal attention.
+    const dim3 grid = Is_causal ? dim3(params.h, params.b, num_m_block)
+                                : dim3(num_m_block, params.h, params.b);
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
     const bool is_even_K = params.d == Kernel_traits::kHeadDim;
     const bool return_softmax = params.p_ptr != nullptr;
