@@ -375,7 +375,8 @@ static inline bool can_use_hg_b16_d192_varlen_fwd(
         const int head_size_qk,
         const int head_size_v,
         const int max_seqlen_k) {
-    return (is_gfx936() || is_gfx938())
+    // Use CUTLASS for gfx938 FP16/BF16 D192 varlen to avoid NaNs on short sequences.
+    return is_gfx936()
         && is_hg_f16bf16(q_dtype)
         && !paged_kv
         && !seqused_k.has_value()
