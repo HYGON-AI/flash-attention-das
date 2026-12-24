@@ -265,6 +265,8 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
 
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }
     if (is_causal) { window_size_right = 0; }
+    TORCH_CHECK(window_size_left < 0 && (is_causal || window_size_right < 0),
+                "FlashAttention with attn_mask does not support sliding window (local) attention");
     const bool use_additive_144_fast_path = use_additive_mask_bias
         && seqlen_q == 144
         && seqlen_k == 144
@@ -542,6 +544,8 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
 
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+    TORCH_CHECK(window_size_left < 0 && (is_causal || window_size_right < 0),
+                "FlashAttention with attn_mask does not support sliding window (local) attention");
 
     CHECK_SHAPE(q, total_q, num_heads, head_size_og);
     CHECK_SHAPE(k, total_k, num_heads_k, head_size_og);
@@ -877,6 +881,8 @@ mha_bwd_attnmask(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads x
 
     if (window_size_left >= seqlen_k) { window_size_left = -1; }
     if (window_size_right >= seqlen_k) { window_size_right = -1; }
+    TORCH_CHECK(window_size_left < 0 && (is_causal || window_size_right < 0),
+                "FlashAttention with attn_mask does not support sliding window (local) attention");
 
     if (!is_bhsd) {
         CHECK_SHAPE(q, batch_size, seqlen_q, num_heads, head_size);
@@ -1143,6 +1149,8 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
 
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+    TORCH_CHECK(window_size_left < 0 && (is_causal || window_size_right < 0),
+                "FlashAttention with attn_mask does not support sliding window (local) attention");
 
     CHECK_SHAPE(q, total_q, num_heads, head_size);
     CHECK_SHAPE(k, total_k, num_heads_k, head_size);
