@@ -172,10 +172,15 @@ __device__ __forceinline__ bool fixed_shift_bf16_flag(
     return flags[(int64_t(bidb) * params.h + bidh) * layout.query_tiles + m_block] != 0.f;
 }
 
-// D256 PV consumes adjacent BF16 columns. Separate bias adds
+// Keep the training specialization separate from the inference fallback.
+template<typename Online> struct Bf16TrainingTraits : Online {};
+template<typename T> inline constexpr bool kTrainingPack936 = false;
+template<typename Online> inline constexpr bool kTrainingPack936<Bf16TrainingTraits<Online>> = kIsGfx936;
+
+// PV consumes adjacent BF16 columns. Separate bias adds
 // avoid forcing the exponentials into consecutive VGPR pairs on gfx936.
 template<typename TensorS>
-__device__ __forceinline__ auto d256_pack_probabilities_936(const TensorS& scores) {
+__device__ __forceinline__ auto pack_probabilities_936(const TensorS& scores) {
     constexpr int count = decltype(size(scores))::value;
     static_assert(count % 2 == 0);
     Tensor packed = make_tensor<hytlass::bfloat16_t>(layout(scores));
@@ -2645,6 +2650,10 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
     constexpr bool kFixedShiftGuard = fixed_shift_guard_traits<Kernel_traits>::value && kPlainD128;
     constexpr bool kEarlyGuard = kFixedShiftGuard && kEarlyBf16Guard<Element, Is_dropout>;
     constexpr bool kPack936 = kEarlyGuard && kIsGfx936;
+    auto pack_p = [](const auto& scores) {
+        if constexpr (kTrainingPack936<Kernel_traits>) return pack_probabilities_936(scores);
+        else return flash::convert_type<Element>(scores);
+    };
 
     const int n_block_min = !Is_local ? 0 : std::max(0, (m_block * kBlockM + binfo.actual_seqlen_k - binfo.actual_seqlen_q - params.window_size_left) / kBlockN);
     int n_block_max = hute::ceil_div(binfo.actual_seqlen_k, kBlockN);
@@ -3005,7 +3014,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
             : softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/Is_causal || Is_local>(acc_s, acc_o, params.scale_softmax_log2);
 
         // Convert acc_s from fp32 to fp16/bf16
-        Tensor rP = flash::convert_type<Element>(acc_s);
+        Tensor rP = pack_p(acc_s);
 
         {   // dropout
             const int wave_id = (tidx >> 6);
@@ -3118,7 +3127,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
         }
 
         softmax.template softmax_rescale_o</*Is_first=*/false, /*Check_inf=*/ Is_local>(acc_s, acc_o, params.scale_softmax_log2);
-        Tensor rP = flash::convert_type<Element>(acc_s);
+        Tensor rP = pack_p(acc_s);
 
         {   // dropout
             const int wave_id = (tidx >> 6);
@@ -4802,10 +4811,10 @@ inline __device__ bool compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         && !Is_local && !Has_alibi && !Is_softcap && !Return_softmax;
     constexpr bool kFixedShiftGuard = fixed_shift_guard_traits<Kernel_traits>::value && kTuneD256;
     constexpr bool kEarlyGuard = kFixedShiftGuard && kEarlyBf16Guard<Element, Is_dropout>;
-    constexpr bool kPack936 = kEarlyGuard && kIsGfx936;
+    constexpr bool kPack936 = (kEarlyGuard && kIsGfx936) || kTrainingPack936<Kernel_traits>;
     constexpr bool kInlineClassification = kFixedShiftGuard && d256_steady_schedule_traits<Kernel_traits>::value;
     auto pack_p = [](const auto& scores) {
-        if constexpr (kPack936) return d256_pack_probabilities_936(scores);
+        if constexpr (kPack936) return pack_probabilities_936(scores);
         else return flash::convert_type<Element>(scores);
     };
     static_assert(!kFixedShiftGuard || (kHeadDim == 256 && kHeadDimV == 256
@@ -5476,7 +5485,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         if constexpr (!kTunedBf16) s_barrier();
         else __builtin_amdgcn_sched_barrier(0);
 
-        Tensor rP = flash::convert_type<Element>(acc_s);
+        Tensor rP = pack_p(acc_s);
 
         {   // dropout
             const int wave_id = (tidx >> 6);

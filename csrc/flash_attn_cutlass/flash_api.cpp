@@ -888,9 +888,8 @@ void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi
 #endif
 }
 
-extern "C"
-std::vector<at::Tensor>
-mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
+static std::vector<at::Tensor>
+mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x head_size
         const at::Tensor &v,         // batch_size x seqlen_k x num_heads_k x head_size
         c10::optional<at::Tensor> &out_,             // batch_size x seqlen_q x num_heads x head_size
@@ -903,8 +902,9 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         const float softcap,
         const bool return_softmax,
         c10::optional<at::Generator> gen_,
-        bool is_bhsd = false,
-        const c10::optional<at::Tensor> &s_aux_ = c10::nullopt) {  // Attention Sinks: precomputed LSE for sink tokens
+        bool is_bhsd,
+        const c10::optional<at::Tensor> &s_aux_,
+        bool needs_backward) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     auto q_dtype = q.dtype();
@@ -1106,6 +1106,7 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
     if (seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (!is_mla) {
+            params.needs_backward = needs_backward;
             run_mha_fwd(params, stream);
         } else {
             run_mha_fwd_mla(params, stream);
@@ -1124,9 +1125,8 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
 
     return {out, q_padded, k_padded, v_padded, out_padded, softmax_lse, p, rng_state};
 }
-extern "C"
-std::vector<at::Tensor>
-mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
+static std::vector<at::Tensor>
+mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \sum_{i=0}^{b} s_i
                const at::Tensor &k,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
                const at::Tensor &v,  // total_k x num_heads_k x head_size, total_k := \sum_{i=0}^{b} s_i or num_blocks x page_block_size x num_heads_k x head_size if there's a block_table.
                c10::optional<at::Tensor> &out_, // total_q x num_heads x head_size, total_k := \sum_{i=0}^{b} s_i
@@ -1150,8 +1150,8 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                c10::optional<at::Tensor> k_descale_,  // (b, h_k)
                c10::optional<at::Tensor> v_descale_,  // (b, h_k)
                c10::optional<at::Generator> gen_,
-               const c10::optional<at::Tensor> &s_aux_ = c10::nullopt
-            ) {
+               const c10::optional<at::Tensor> &s_aux_,
+               bool needs_backward) {
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
 
@@ -1603,6 +1603,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     if (max_seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
+        params.needs_backward = needs_backward;
         if (!is_mla)
             run_mha_fwd(params, stream, paged_KV);
         else
@@ -1620,6 +1621,30 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
     }
 
     return {out, q_padded, k_padded, v_padded, out_padded, softmax_lse, p, rng_state};
+}
+
+// Preserve the existing C entry points for callers that do not request backward.
+extern "C" std::vector<at::Tensor> mha_fwd(
+    at::Tensor &q, const at::Tensor &k, const at::Tensor &v, c10::optional<at::Tensor> &out,
+    c10::optional<at::Tensor> &alibi, float dropout, float scale, bool causal, int left, int right,
+    float softcap, bool return_softmax, c10::optional<at::Generator> gen,
+    bool bhsd = false, const c10::optional<at::Tensor> &s_aux = c10::nullopt) {
+    return mha_fwd_impl(q, k, v, out, alibi, dropout, scale, causal, left, right, softcap,
+                        return_softmax, gen, bhsd, s_aux, false);
+}
+
+extern "C" std::vector<at::Tensor> mha_varlen_fwd(
+    at::Tensor &q, const at::Tensor &k, const at::Tensor &v, c10::optional<at::Tensor> &out,
+    const at::Tensor &cu_q, const at::Tensor &cu_k, c10::optional<at::Tensor> &used_k,
+    c10::optional<const at::Tensor> &leftpad, c10::optional<at::Tensor> &blocks,
+    c10::optional<at::Tensor> &alibi, int max_q, int max_k, float dropout, float scale, bool zero,
+    bool causal, int left, int right, float softcap, bool return_softmax,
+    c10::optional<at::Tensor> q_descale, c10::optional<at::Tensor> k_descale,
+    c10::optional<at::Tensor> v_descale, c10::optional<at::Generator> gen,
+    const c10::optional<at::Tensor> &s_aux = c10::nullopt) {
+    return mha_varlen_fwd_impl(q, k, v, out, cu_q, cu_k, used_k, leftpad, blocks, alibi, max_q, max_k,
+                               dropout, scale, zero, causal, left, right, softcap, return_softmax,
+                               q_descale, k_descale, v_descale, gen, s_aux, false);
 }
 
 void run_mha_bwd(Flash_bwd_params &params, cudaStream_t stream) {
@@ -2742,7 +2767,7 @@ TORCH_LIBRARY(flash_attn2_c_op, m) {
         "int max_seqlen_q, int max_seqlen_k, float p_dropout, "
         "float softmax_scale, bool zero_tensors, bool is_causal, "
         "int window_size_left, int window_size_right, float softcap, "
-        "bool return_softmax) -> (Tensor, Tensor, Tensor, Tensor)");
+        "bool return_softmax, bool needs_backward=False) -> (Tensor, Tensor, Tensor, Tensor)");
 
     m.def(
         "fwd_kvcache(Tensor q, Tensor kcache, Tensor vcache, "
@@ -2777,7 +2802,8 @@ TORCH_LIBRARY_IMPL(flash_attn2_c_op, CUDA, m) {
         int64_t window_size_left,
         int64_t window_size_right,
         double softcap,
-        bool return_softmax
+        bool return_softmax,
+        bool needs_backward
     ) -> std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor> {
         at::Tensor q_mut = q;
         c10::optional<at::Tensor> out_mut = out;
@@ -2786,7 +2812,7 @@ TORCH_LIBRARY_IMPL(flash_attn2_c_op, CUDA, m) {
         c10::optional<at::Tensor> block_table_mut = block_table_;
         c10::optional<at::Tensor> alibi_slopes_mut = alibi_slopes_;
 
-        auto results = mha_varlen_fwd(
+        auto results = mha_varlen_fwd_impl(
             q_mut, k, v, out_mut,
             cu_seqlens_q, cu_seqlens_k,
             seqused_k_mut,
@@ -2800,7 +2826,7 @@ TORCH_LIBRARY_IMPL(flash_attn2_c_op, CUDA, m) {
             static_cast<float>(softcap), return_softmax,
             c10::nullopt, c10::nullopt, c10::nullopt,
             c10::nullopt,
-            c10::nullopt
+            c10::nullopt, needs_backward
         );
 
         auto p = results[6].defined() ? results[6] : at::empty({0}, q.options());
@@ -2954,6 +2980,8 @@ std::vector<at::Tensor> fa_sparse_attention_decode_fp8(
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.doc() = "FlashAttention";
+    m.def("fwd", &mha_fwd_impl);
+    m.def("varlen_fwd", &mha_varlen_fwd_impl);
     m.def("fwd", &mha_fwd, "Forward pass");
     m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
     m.def("bwd", &mha_bwd, "Backward pass");
