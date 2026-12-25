@@ -57,6 +57,7 @@ def _flash_attn_forward(
     return_softmax: bool,
     bhsd:bool = False,
     s_aux :Optional[torch.Tensor] = None,
+    needs_backward: bool = False,
 ) -> Tuple[
     torch.Tensor,
     torch.Tensor,
@@ -77,7 +78,7 @@ def _flash_attn_forward(
         window_size_right,
         softcap,
         return_softmax,
-        None, bhsd, s_aux,
+        None, bhsd, s_aux, needs_backward,
     )
     return out, softmax_lse, S_dmask, rng_state
 
@@ -97,6 +98,7 @@ def _flash_attn_forward_fake(
     return_softmax: bool,
     bhsd:bool = False,
     s_aux :Optional[torch.Tensor] = None,
+    needs_backward: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     batch_size, seqlen_q, num_heads, head_size = q.shape
@@ -139,6 +141,7 @@ def _flash_attn_varlen_forward(
     leftpad_k:Optional[torch.Tensor]=None,
     s_aux:Optional[torch.Tensor]=None,
     out:Optional[torch.Tensor]=None,
+    needs_backward: bool = False,
 )-> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.varlen_fwd(
@@ -167,6 +170,7 @@ def _flash_attn_varlen_forward(
         v_descale,
         None,
         s_aux,
+        needs_backward,
     )
     # if out.isnan().any() or softmax_lse.isnan().any():
     #     breakpoint()
@@ -193,7 +197,8 @@ def varlen_fwd_fake(
         window_size_left: int,
         window_size_right: int,
         softcap: float,
-        return_softmax: bool,) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return_softmax: bool,
+        needs_backward: bool = False,) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # q shape:total_q x num_heads x head_size
     num_heads = q.size(1)
     total_q = q.size(0)
@@ -752,6 +757,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0 and is_grad,
+            needs_backward=is_grad,
             bhsd=bhsd,
         )
         if is_grad:
@@ -812,6 +818,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
         alibi_slopes,
         deterministic,
         return_softmax,
+        needs_backward,
     ):
         is_grad = torch.is_grad_enabled() and qkv.requires_grad 
         if is_grad:
@@ -839,6 +846,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             window_size[0],
             window_size[1],
             softcap=softcap,
+            needs_backward=needs_backward,
             return_softmax=return_softmax and dropout_p > 0,
         )
         ctx.save_for_backward(qkv[:, 0], qkv[:, 1], qkv[:, 2], out, softmax_lse, cu_seqlens, rng_state)
@@ -883,7 +891,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             rng_state=rng_state,
         )
         dqkv = dqkv[..., : dout.shape[-1]]  # We could have padded the head dimension
-        return dqkv, None, None, None, None, None, None, None, None, None, None
+        return dqkv, None, None, None, None, None, None, None, None, None, None, None
 
 
 class FlashAttnKVPackedFunc(torch.autograd.Function):
@@ -926,6 +934,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0 and is_grad,
+            needs_backward=is_grad,
             bhsd=bhsd
         )
         if is_grad:
@@ -991,6 +1000,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         alibi_slopes,
         deterministic,
         return_softmax,
+        needs_backward,
     ):
         is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, kv])
         if is_grad:
@@ -1019,6 +1029,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             window_size[0],
             window_size[1],
             softcap=softcap,
+            needs_backward=needs_backward,
             return_softmax=return_softmax and dropout_p > 0,
         )
         ctx.save_for_backward(
@@ -1068,7 +1079,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         )
         dq = dq[..., : dout.shape[-1]]  # We could have padded the head dimension
         dkv = dkv[..., : dout.shape[-1]]
-        return dq, dkv, None, None, None, None, None, None, None, None, None, None, None, None
+        return dq, dkv, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 def _single_key_output(out, v, lse, cu_q=None, cu_k=None):
@@ -1137,6 +1148,7 @@ class FlashAttnFunc(torch.autograd.Function):
             softcap=softcap,
             alibi_slopes=alibi_slopes,
             return_softmax=return_softmax and dropout_p > 0 and is_grad,
+            needs_backward=is_grad,
             bhsd = bhsd,
             s_aux = s_aux,
         )
@@ -1264,7 +1276,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 v_descale=v_descale,
                 block_table=block_table,
                 s_aux=s_aux,
-                out=out
+                out=out,
+                needs_backward=is_grad,
             )
         else:
             out, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_varlen_forward(
@@ -1288,6 +1301,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 window_size[1],
                 softcap=softcap,
                 return_softmax=return_softmax and dropout_p > 0 and is_grad,
+                needs_backward=is_grad,
             )
         if ctx.single_key:
             _single_key_output(out, v, softmax_lse, cu_seqlens_q, cu_seqlens_k)
@@ -2020,6 +2034,7 @@ def flash_attn_varlen_qkvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
+        torch.is_grad_enabled() and qkv.requires_grad,
     )
 
 
@@ -2111,6 +2126,7 @@ def flash_attn_varlen_kvpacked_func(
         alibi_slopes,
         deterministic,
         return_attn_probs,
+        torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad),
     )
 
 # This interface references vLLM flash attention and is compatible with both FA2 and FA3. 

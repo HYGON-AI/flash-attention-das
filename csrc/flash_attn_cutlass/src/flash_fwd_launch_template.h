@@ -305,6 +305,15 @@ void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params params, cudaStream_t str
     constexpr bool kCheckScores = flash::FixedShiftPolicy<typename Traits::Element>::kExtendedScores;
     constexpr bool kInlineClassification = kCheckScores && Traits::kHeadDim == 256 && !Is_causal;
     constexpr bool kSeparateScoreCheck = kCheckScores && !kInlineClassification;
+    using GuardTraits = Flash_fwd_fixed_shift_traits<Traits, true, kInlineClassification>;
+
+    // BF16 rounding of unnormalized weights can bias the saved output used by dO * O.
+    if constexpr (kCheckScores) {
+        if (params.needs_backward) {
+            using Online = flash::Bf16TrainingTraits<typename GuardTraits::FixedShiftFallbackTraits>;
+            return run_flash_fwd_16x64_prefetch<Online, Is_dropout, Is_causal>(params, stream);
+        }
+    }
 
     const Layout layout(params);
     const int64_t scratch_count = layout.bounds_count + (kSeparateScoreCheck ? layout.query_tile_count : 0);
@@ -322,7 +331,6 @@ void run_flash_fwd_fixed_shift_guarded(Flash_fwd_params params, cudaStream_t str
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     params.oaccum_ptr = ptr;
-    using GuardTraits = Flash_fwd_fixed_shift_traits<Traits, true, kInlineClassification>;
     run_flash_fwd_16x64_prefetch<GuardTraits, Is_dropout, Is_causal>(params, stream);
 }
 

@@ -178,6 +178,7 @@ struct Flash_fwd_params : public Qkv_params {
     bool is_seqlens_k_cumulative;
 
     bool is_rotary_interleaved;
+    bool needs_backward = false;
 
     int num_splits;  // For split-KV version
 
