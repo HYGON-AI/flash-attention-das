@@ -364,16 +364,16 @@ def _get_aicc_clang_version():
     match = re.search(r"clang version\s+(\d+)",output)
     return int(match.groups()[0])
 
-def _set_bhsd_fp8_max_threads(ninja_path):
+def _set_kernel_cuda_flag(ninja_path, kernel, flag):
     with open(ninja_path, "r", encoding="utf-8") as f:
         lines = f.readlines()
     flags = next((line.split(" = ", 1)[1].strip() for line in lines
                   if line.startswith("cuda_post_cflags = ")), "")
-    # Match candidate 104 without changing the flags of other translation units.
+    # Only override the matching translation unit, preserving other edge flags.
     for index, line in enumerate(lines):
         if (line.startswith("build ")
                 and ": cuda_compile " in line
-                and re.search(r"(?:/|\s)paged_attention_refactoring_bhsd_fp8\.(cu|hip)\s*$", line)):
+                and re.search(rf"(?:/|\s){re.escape(kernel)}\.(cu|hip)\s*$", line)):
             override_index = None
             for edge_index in range(index + 1, len(lines)):
                 edge_line = lines[edge_index]
@@ -383,10 +383,10 @@ def _set_bhsd_fp8_max_threads(ninja_path):
                     override_index = edge_index
                     flags = edge_line.split(" = ", 1)[1].strip()
                     break
-            option = r"(?<!\S)--gpu-max-threads-per-block=\d+(?=\s|$)"
-            flags, replaced = re.subn(option, "--gpu-max-threads-per-block=512", flags)
+            option = r"(?<!\S)" + re.escape(flag.rsplit("=", 1)[0]) + r"=\S+"
+            flags, replaced = re.subn(option, flag, flags)
             if not replaced:
-                flags = (flags + " --gpu-max-threads-per-block=512").strip()
+                flags = (flags + " " + flag).strip()
             override = "  cuda_post_cflags = " + flags + "\n"
             if override_index is None:
                 lines.insert(index + 1, override)
@@ -430,6 +430,14 @@ def _patch_torch_write_ninja_file_for_main_ext_arch_flags():
     if getattr(original, "_flash_attn_arch_flags_patched", False):
         return
 
+    # Some AICC builds hoist QSA's atomicExch above its null check. Older
+    # builds of the same Clang version reject the workaround flag.
+    qsa_flag = "-mllvm=-enable-hcu-hoist-deferred-loads=false"
+    has_qsa_flag = subprocess.run(
+        ["aicc", "-x", "hip", "--cuda-device-only", f"--offload-arch={FLASH_ATTN_MAIN_EXT_ARCHS}",
+         "-c", "-", "-o", os.devnull, qsa_flag], input=b"", capture_output=True,
+    ).returncode == 0
+
     # Signature-agnostic wrapper. In all torch 2.x versions we care about
     # (2.3/2.5/2.7/2.9/2.10), the underlying `_write_ninja_file` has:
     #   - cuda_post_cflags at positional index 4
@@ -457,7 +465,9 @@ def _patch_torch_write_ninja_file_for_main_ext_arch_flags():
             ninja_path = args[0]
 
         if ninja_path:
-            _set_bhsd_fp8_max_threads(ninja_path)
+            _set_kernel_cuda_flag(ninja_path, "paged_attention_refactoring_bhsd_fp8", "--gpu-max-threads-per-block=512")
+            if has_qsa_flag:
+                _set_kernel_cuda_flag(ninja_path, "qsa_prepare_fp8", qsa_flag)
             _enable_sparse_exact_code_sinking(ninja_path)
 
         return result
