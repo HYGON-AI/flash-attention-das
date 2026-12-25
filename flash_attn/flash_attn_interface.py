@@ -6,6 +6,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import os
+import weakref
 import flash_attn_2_cuda as flash_attn_cuda
 
 DEFAULT_FA_VERSION = 2
@@ -3061,6 +3062,29 @@ def store_kv_fp8_func(
     _store_kv_fp8(k, v, k_cache, v_cache, slot_mapping, k_scale, v_scale)
 
 
+# A local copy follows the lifetime of the backing storage. A physical page
+# number or an allocator address alone can be reused by unrelated requests.
+_qsa_rope_copies = weakref.WeakKeyDictionary()
+
+
+def _qsa_rope_copy(state):
+    storage = state.untyped_storage()
+    layers = _qsa_rope_copies.setdefault(storage, {})
+    layout = (state.storage_offset(), state.shape[:2], state.stride()[:2])
+    copy = layers.get(layout)
+    if copy is None:
+        # Allocate during warmup. A zero fill captured in a graph would erase
+        # history on every replay. Only warm caches participate in recovery.
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        width = 128 + 4 * 4  # BF16 key and four int64 fields, matching HistoryRow.
+        copy = state.new_zeros((state.size(0) * state.size(1) + 1, width))
+        layers[layout] = copy
+    return copy
+
+
+# Keep defaults on the public wrapper only. Torch may elide a trailing
+# defaulted mutable tensor before its custom-op version counter is updated.
 @_torch_custom_op_wrapper(
     "flash_attn::_qsa_prepare_fp8", device_types="cuda",
     mutates_args=(
@@ -3071,6 +3095,7 @@ def store_kv_fp8_func(
         "main_gate_out",
         "main_k_cache",
         "main_v_cache",
+        "rope_valid",
     ),
 )
 def _qsa_prepare_fp8(
@@ -3108,6 +3133,7 @@ def _qsa_prepare_fp8(
     main_v_scale_t: Optional[torch.Tensor],
     main_k_scale: float,
     main_v_scale: float,
+    rope_valid: Optional[torch.Tensor],
 ) -> None:
     flash_attn_cuda.qsa_prepare_fp8(
         idx_q, idx_k, positions, cos_sin_cache, idx_q_norm_w, idx_k_norm_w, idx_eps,
@@ -3116,7 +3142,8 @@ def _qsa_prepare_fp8(
         compress_ratio, mrope_sec1, mrope_sec2, is_k_mrope, cache_has_rope_pos,
         main_qkv, main_q_norm_w, main_k_norm_w, main_eps, main_q_out, main_gate_out,
         main_k_cache, main_v_cache, main_slot_mapping, main_k_scale_t, main_v_scale_t,
-        main_k_scale, main_v_scale,
+        main_k_scale, main_v_scale, rope_valid,
+        _qsa_rope_copy(state_cache) if cache_has_rope_pos else None,
     )
 
 
@@ -3165,6 +3192,7 @@ def qsa_prepare_fp8_func(
     main_v_scale: Union[float, torch.Tensor] = 1.0,
     main_q_out: Optional[torch.Tensor] = None,
     main_gate_out: Optional[torch.Tensor] = None,
+    rope_valid: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fuse QSA indexer and main Q/K/V preparation for E5M2 or BF16 KV.
 
@@ -3175,6 +3203,13 @@ def qsa_prepare_fp8_func(
     scales as numbers or scalar FP32 tensors on the same device.
     k_work_metadata contains (request, group) rows, including group 0 for
     a request that only updates its history and emits no compressed key.
+
+    A 1-D decode can follow a visual prefix. Restore damaged historical
+    coordinates only when a local copy matches every required key and index.
+    Without a match the result is unreliable (estimated or zero placeholder).
+    To detect this, pass an int32 device scalar rope_valid initialized to 1.
+    Any failure clears it to 0. Discard outputs and cache updates on failure.
+    Invalid current coordinates trigger a device trap if no flag was supplied.
     """
     T = q.size(0)
     q, k = q.flatten(1), k.flatten(1)
@@ -3225,6 +3260,7 @@ def qsa_prepare_fp8_func(
         vs_t,
         ks_f,
         vs_f,
+        rope_valid,
     )
     return main_q_out, main_gate_out
 

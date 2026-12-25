@@ -6,6 +6,107 @@
 namespace {
 using namespace qsa_kv;
 
+struct RopePos {
+    int64_t t, h, w;
+};
+
+template<bool MultiAxis>
+__device__ __forceinline__ RopePos load_position(
+    const int64_t* positions, int tok, int64_t stride, int64_t axis) {
+    const auto* p = positions + int64_t(tok) * stride;
+    if constexpr (MultiAxis) return {p[0], p[axis], p[2 * axis]};
+    return {p[0], p[0], p[0]};
+}
+
+struct HistoryRow {
+    uint16_t key[128];
+    RopePos pos;
+    int64_t tag;  // logical position + 1, zero for uninitialized rows
+};
+
+struct RopeCheck {
+    int64_t rows;
+    int32_t* valid;
+    HistoryRow* copy;  // first row reserved for one warning per failure type
+
+    __device__ __forceinline__ bool require(bool ok) const {
+        if (__builtin_expect(!ok, 0) && threadIdx.x == 0) {
+            if (valid) {
+                atomicExch(valid, 0);
+            } else {
+                // HIP's full assertion formatter raises register pressure even
+                // on valid inputs. Keep its fail-fast behavior without formatting.
+                printf("QSA Prepare: invalid RoPE position or missing history\n");
+                __builtin_trap();
+            }
+        }
+        return ok;
+    }
+
+    template<bool MultiAxis>
+    __device__ __forceinline__ bool in_range(RopePos p, int sec1, int sec2) const {
+        const uint64_t n = rows;  // an unsigned comparison also rejects negative indices
+        return uint64_t(p.t) < n && (!MultiAxis ||
+               ((!sec1 || uint64_t(p.h) < n) && (!sec2 || uint64_t(p.w) < n)));
+    }
+
+    enum Failure { Estimated = 1, Missing = 2 };
+
+    __device__ __forceinline__ void report(Failure kind, int request, int block, int first) const {
+        if (threadIdx.x != 0) return;
+        if (valid) atomicExch(valid, 0);
+        else if (!copy || !atomicCAS(reinterpret_cast<int*>(copy) + kind, 0, 1))
+            printf("QSA Prepare: invalid history, request=%d block=%d first=%d action=%d "
+                   "(1=estimated, 2=invalid placeholder); verify or retry request\n",
+                   request, block, first, int(kind));
+    }
+};
+
+// Only the first group crossing a chunk boundary can require history.
+// A 1-D decode does not imply a text-only prefix.
+template<bool MultiAxis, bool ScalarInput>
+__device__ __forceinline__ bool recover_history(
+    const RopeCheck& rope, RopePos& pos, const uint16_t* ring, int64_t stride,
+    int request, int block, int size, int first, int start, int ratio,
+    const int64_t* positions, int64_t step, const int32_t* logical, bool finite,
+    int sec1, int sec2, int lane) {
+    const auto* saved = rope.copy ? rope.copy + 1 + int64_t(block) * size : nullptr;
+    if (saved && saved[first % size].tag) {
+        bool match = size >= ratio;
+        for (int i = first; match && i < start; ++i) {
+            const auto& prev = saved[i % size];
+            const auto* row = ring + int64_t(i % size) * stride;
+            match = prev.tag == int64_t(i) + 1 &&
+                    __all(reinterpret_cast<const uint32_t*>(row)[lane] ==
+                          reinterpret_cast<const uint32_t*>(prev.key)[lane]);
+        }
+        if (match) {
+            pos = saved[first % size].pos;
+            if (rope.in_range<MultiAxis>(pos, sec1, sec2)) return true;
+        }
+    } else if constexpr (ScalarInput) {
+        // No local history after P/D handoff. A linear continuation is only
+        // an estimate, so signal failure even if all remaining rows agree.
+        const uint64_t n = rope.rows;
+        bool linear = first + 1 < start && size >= ratio && first + ratio <= rope.rows &&
+                      uint64_t(pos.t) >= n && uint64_t(pos.h) >= n && uint64_t(pos.w) >= n && __all(finite);
+        for (int i = first + 1; linear && i < start; ++i) {
+            RopePos next;
+            __builtin_memcpy(&next, ring + int64_t(i % size) * stride + 128, sizeof(next));
+            linear = next.t == i && next.h == i && next.w == i;
+        }
+        for (int i = start; linear && i < first + ratio; ++i)
+            linear = logical[i - start] == i && positions[int64_t(i - start) * step] == i;
+        if (linear) {
+            rope.report(RopeCheck::Estimated, request, block, first);
+            pos = {first, first, first};
+            return true;
+        }
+    }
+    rope.report(RopeCheck::Missing, request, block, first);
+    return false;
+}
+
 struct MainParams {
     const uint16_t *qkv, *q_norm, *k_norm;
     int64_t qkv_stride;
@@ -25,12 +126,9 @@ struct __align__(4) bf16x2 {
 };
 
 __device__ __forceinline__ float wave64_reduce_sum(float val) {
-    val += __shfl_down(val, 32, 64);
-    val += __shfl_down(val, 16, 64);
-    val += __shfl_down(val, 8, 64);
-    val += __shfl_down(val, 4, 64);
-    val += __shfl_down(val, 2, 64);
-    val += __shfl_down(val, 1, 64);
+    // Same reduction tree as the previous down-shuffle, without a final broadcast.
+    #pragma unroll
+    for (int mask = 32; mask; mask >>= 1) val += __shfl_xor(val, mask, 64);
     return val;
 }
 
@@ -66,7 +164,6 @@ __device__ __forceinline__ bf16x2 wave64_norm_mrope_d128(
     int lane) {
     float sq = v0 * v0 + v1 * v1;
     sq = wave64_reduce_sum(sq);
-    sq = __shfl(sq, 0, 64);
     const float rrms = rsqrtf(sq * (1.0f / 128.0f) + eps);
 
     const bf16x2 wp = reinterpret_cast<const bf16x2*>(norm_w)[lane];
@@ -160,7 +257,7 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
     int mrope_sec2,
     // Keep state and indexer pointers restrict-qualified. Only the main branch
     // reads this group, including the independent K and V strides.
-    MainParams main, int num_requests) {
+    MainParams main, int num_requests, RopeCheck rope) {
     constexpr int D = 128;
     constexpr int MAIN_D = 256;
 
@@ -176,6 +273,7 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
         const int main_pid = pid - num_index_work;
         const int total_pairs = main.hq + main.hk;
         const int t = main_pid / total_pairs;
+        const auto pos = load_position<IS_2D_POS>(positions, t, pos_stride_tok, pos_stride_axis);
         const int pair_idx = main_pid % total_pairs;
         const bool is_kv = (pair_idx >= main.hq);
         const int h_local = is_kv ? (pair_idx - main.hq) : pair_idx;
@@ -201,7 +299,6 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             sq += v[j] * v[j];
         }
         sq = wave64_reduce_sum(sq);
-        sq = __shfl(sq, 0, 64);
         const float rrms = rsqrtf(sq * (1.0f / static_cast<float>(MAIN_D)) + main.eps);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -211,14 +308,7 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             v[j] = y;
         }
 
-        const int64_t pos_t = positions[static_cast<int64_t>(t) * pos_stride_tok];
-        int64_t pos_h = pos_t;
-        int64_t pos_w = pos_t;
-        if constexpr (IS_2D_POS) {
-            pos_h = positions[pos_stride_axis + static_cast<int64_t>(t) * pos_stride_tok];
-            pos_w = positions[2 * pos_stride_axis + static_cast<int64_t>(t) * pos_stride_tok];
-        }
-
+        if (!rope.require(rope.in_range<IS_2D_POS>(pos, mrope_sec1, mrope_sec2))) return;
         const int sec1_lim = mrope_sec1 * 3;
         const int sec2_lim = mrope_sec2 * 3;
         #pragma unroll
@@ -226,11 +316,11 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             const float partner = __shfl_xor(v[j], 8, 64);
             if (lane < 16) {
                 const int c = (lane & 7) * 4 + j;
-                int64_t p_val = pos_t;
+                int64_t p_val = pos.t;
                 if constexpr (IS_2D_POS) {
                     const int m3 = fast_mod3_u5(c);
-                    if (m3 == 1 && c < sec1_lim) p_val = pos_h;
-                    else if (m3 == 2 && c < sec2_lim) p_val = pos_w;
+                    if (m3 == 1 && c < sec1_lim) p_val = pos.h;
+                    else if (m3 == 2 && c < sec2_lim) p_val = pos.w;
                 }
                 const float cos_v = load_cs_val<COS_SIN_BF16>(cos_sin_cache, p_val * 64 + c);
                 const float sin_v = load_cs_val<COS_SIN_BF16>(cos_sin_cache, p_val * 64 + 32 + c);
@@ -277,20 +367,15 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
     if (pid >= num_k_work) {
         const int q_pid = pid - num_k_work;
         const int t = q_pid / idx_hq;
+        const auto pos = load_position<IS_2D_POS>(positions, t, pos_stride_tok, pos_stride_axis);
         const int h = q_pid % idx_hq;
 
         const bf16x2 qp = reinterpret_cast<const bf16x2*>(
             idx_q + static_cast<int64_t>(t) * idx_q_stride_tok + h * D)[lane];
-        const int64_t pos_t = positions[static_cast<int64_t>(t) * pos_stride_tok];
-        int64_t pos_h = pos_t;
-        int64_t pos_w = pos_t;
-        if constexpr (IS_2D_POS) {
-            pos_h = positions[pos_stride_axis + static_cast<int64_t>(t) * pos_stride_tok];
-            pos_w = positions[2 * pos_stride_axis + static_cast<int64_t>(t) * pos_stride_tok];
-        }
+        if (!rope.require(rope.in_range<IS_2D_POS>(pos, mrope_sec1, mrope_sec2))) return;
         const bf16x2 out_p = wave64_norm_mrope_d128<IS_2D_POS, COS_SIN_BF16>(
             bf16_bits_to_float(qp.v[0]), bf16_bits_to_float(qp.v[1]),
-            idx_q_norm_w, cos_sin_cache, pos_t, pos_h, pos_w,
+            idx_q_norm_w, cos_sin_cache, pos.t, pos.h, pos.w,
             mrope_sec1, mrope_sec2, idx_eps, lane);
         reinterpret_cast<bf16x2*>(
             idx_q_out + static_cast<int64_t>(t) * idx_q_out_stride_tok +
@@ -307,25 +392,39 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
 
     const int query_start = query_start_loc[request];
     const int query_end = query_start_loc[request + 1];
+    if (query_start < 0 || query_end > num_tokens || query_end <= query_start) return;
     const int query_len = query_end - query_start;
-    if (query_start < 0 || query_end > num_tokens || query_len <= 0) return;
 
     const int chunk_end = logical_positions[query_end - 1];
+    if (!rope.require(chunk_end >= query_len - 1 && chunk_end <= INT_MAX - compress_ratio)) return;
     const int chunk_start = chunk_end - query_len + 1;
-    const int num_groups = (chunk_end + 1) / compress_ratio - chunk_start / compress_ratio;
+    const int first_group = chunk_start / compress_ratio;
+    const int num_groups = (chunk_end + 1) / compress_ratio - first_group;
 
     if (work_in_req < num_groups) {
-        const int first_boundary = ((chunk_start + compress_ratio) / compress_ratio) * compress_ratio - 1;
-        const int end_position = first_boundary + work_in_req * compress_ratio;
-        const int boundary_token = query_start + end_position - chunk_start;
-        const bool valid_tok = (boundary_token >= query_start && boundary_token < query_end && boundary_token < num_tokens);
-        const int64_t comp_slot = valid_tok ? compressed_slots[boundary_token] : -1;
-        const bool valid = valid_tok && (comp_slot >= 0) && (comp_slot < static_cast<int64_t>(num_comp_blocks) * comp_page_size);
+        // Each complete group ends in this query; the first can start in the ring.
+        const int first_position = (first_group + work_in_req) * compress_ratio;
+        const int boundary_token = query_start + ((first_position + compress_ratio - 1) - chunk_start);
+        const int64_t comp_slot = compressed_slots[boundary_token];
 
-        if (valid) {
+        // An unresolvable group must not prevent the independent ring commit
+        // below. The first compression wave also owns that commit.
+        const auto compress_group = [&]() {
+            if (comp_slot < 0 || comp_slot >= int64_t(num_comp_blocks) * comp_page_size) return;
             const int state_block = state_block_table[static_cast<int64_t>(request) * state_table_stride_req];
             const bool state_blk_valid = (state_block >= 0 && state_block < num_state_blocks);
-            const int first_position = end_position - (compress_ratio - 1);
+            // Block 0 is valid for direct FA callers. Reject missing history
+            // only when this group actually needs a row from the ring.
+            const int64_t comp_blk = comp_slot / comp_page_size;
+            const int64_t comp_row = comp_slot % comp_page_size;
+            auto* dst = reinterpret_cast<bf16x2*>(
+                compressed_cache + comp_blk * comp_stride_blk + comp_row * comp_stride_tok);
+            if (first_position < chunk_start &&
+                (!state_blk_valid || chunk_start - first_position > state_size)) {
+                rope.report(RopeCheck::Missing, request, state_block, first_position);
+                dst[lane] = {{0, 0}};
+                return;
+            }
 
             float sum0 = 0.0f;
             float sum1 = 0.0f;
@@ -334,11 +433,9 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
                 const int src_pos = first_position + g;
                 bf16x2 kp = {{0, 0}};
                 if (src_pos >= chunk_start) {
-                    const int src_tok = query_start + src_pos - chunk_start;
-                    if (src_tok >= query_start && src_tok < query_end && src_tok < num_tokens) {
-                        kp = reinterpret_cast<const bf16x2*>(idx_k + static_cast<int64_t>(src_tok) * idx_k_stride_tok)[lane];
-                    }
-                } else if (state_blk_valid) {
+                    const int src_tok = query_start + (src_pos - chunk_start);
+                    kp = reinterpret_cast<const bf16x2*>(idx_k + int64_t(src_tok) * idx_k_stride_tok)[lane];
+                } else {
                     const uint16_t* cached_row = state_cache
                         + static_cast<int64_t>(state_block) * state_stride_blk
                         + static_cast<int64_t>(src_pos % state_size) * state_stride_tok;
@@ -353,71 +450,68 @@ __global__ void qsa_prepare_fp8_e5m2_kernel(
             const float p0 = bf16_bits_to_float(float_to_bf16_bits_rne(sum0 * inv_cr));
             const float p1 = bf16_bits_to_float(float_to_bf16_bits_rne(sum1 * inv_cr));
 
-            int64_t pos_t = first_position;
-            int64_t pos_h = first_position;
-            int64_t pos_w = first_position;
-            if constexpr (CACHE_HAS_ROPE_POS) {
-                if (first_position >= chunk_start) {
-                    const int first_tok = query_start + first_position - chunk_start;
-                    if (first_tok >= query_start && first_tok < query_end && first_tok < num_tokens) {
-                        pos_t = positions[static_cast<int64_t>(first_tok) * pos_stride_tok];
-                        if constexpr (IS_2D_POS) {
-                            pos_h = positions[pos_stride_axis + static_cast<int64_t>(first_tok) * pos_stride_tok];
-                            pos_w = positions[2 * pos_stride_axis + static_cast<int64_t>(first_tok) * pos_stride_tok];
-                        } else {
-                            pos_h = pos_t;
-                            pos_w = pos_t;
-                        }
-                    }
-                } else if (state_blk_valid) {
-                    const int64_t* tail = reinterpret_cast<const int64_t*>(
-                        state_cache
-                        + static_cast<int64_t>(state_block) * state_stride_blk
-                        + static_cast<int64_t>(first_position % state_size) * state_stride_tok
-                        + D);
-                    pos_t = tail[0];
-                    pos_h = tail[1];
-                    pos_w = tail[2];
+            RopePos pos{first_position, first_position, first_position};
+            if (CACHE_HAS_ROPE_POS && first_position < chunk_start) {
+                const auto* ring = state_cache + int64_t(state_block) * state_stride_blk;
+                const auto* row = ring + int64_t(first_position % state_size) * state_stride_tok;
+                __builtin_memcpy(&pos, row + D, sizeof(pos));
+                if (__builtin_expect(!rope.in_range<IS_K_MROPE>(pos, mrope_sec1, mrope_sec2), 0) &&
+                    !recover_history<IS_K_MROPE, !IS_2D_POS>(
+                        rope, pos, ring, state_stride_tok, request, state_block, state_size,
+                        first_position, chunk_start, compress_ratio, positions + int64_t(query_start) * pos_stride_tok,
+                        pos_stride_tok, logical_positions + query_start, isfinite(sum0) && isfinite(sum1),
+                        mrope_sec1, mrope_sec2, lane)) {
+                    dst[lane] = {{0, 0}};
+                    return;
                 }
+            } else {
+                if constexpr (CACHE_HAS_ROPE_POS)
+                    pos = load_position<IS_2D_POS>(positions, query_start + (first_position - chunk_start),
+                                                   pos_stride_tok, pos_stride_axis);
+                if (!rope.require(rope.in_range<IS_K_MROPE>(pos, mrope_sec1, mrope_sec2))) return;
             }
 
             const bf16x2 y_out = wave64_norm_mrope_d128<IS_K_MROPE, COS_SIN_BF16>(
-                p0, p1, idx_k_norm_w, cos_sin_cache, pos_t, pos_h, pos_w,
+                p0, p1, idx_k_norm_w, cos_sin_cache, pos.t, pos.h, pos.w,
                 mrope_sec1, mrope_sec2, idx_eps, lane);
 
-            const int64_t comp_blk = comp_slot / comp_page_size;
-            const int64_t comp_row = comp_slot % comp_page_size;
-            reinterpret_cast<bf16x2*>(
-                compressed_cache + comp_blk * comp_stride_blk + comp_row * comp_stride_tok)[lane] = y_out;
-        }
+            dst[lane] = y_out;
+        };
+        compress_group();
     }
 
     if (work_in_req == 0) {
-        // Single Wave64 executes in lockstep; fence memory before overwriting ring suffix
+        // Finish reads in the first wave before overwriting the ring.
         asm volatile("" ::: "memory");
         const int num_state_rows = (query_len < state_size) ? query_len : state_size;
-        #pragma unroll 4
+        #pragma unroll 2
         for (int s_off = 0; s_off < num_state_rows; ++s_off) {
             const int tok = query_end - num_state_rows + s_off;
-            if (tok < query_start || tok >= query_end || tok >= num_tokens) continue;
             const int64_t slot = state_slots[tok];
-            if (slot < 0 || slot >= static_cast<int64_t>(num_state_blocks) * state_size) continue;
-
+            const bf16x2 kp = reinterpret_cast<const bf16x2*>(idx_k + int64_t(tok) * idx_k_stride_tok)[lane];
+            RopePos pos{};
+            int64_t tag = 0;
+            if constexpr (CACHE_HAS_ROPE_POS) {
+                pos = load_position<IS_2D_POS>(positions, tok, pos_stride_tok, pos_stride_axis);
+                tag = int64_t(logical_positions[tok]) + 1;
+            }
+            if (uint64_t(slot) >= uint64_t(num_state_blocks) * state_size) continue;
+            if constexpr (CACHE_HAS_ROPE_POS)
+                if (!rope.require(rope.in_range<IS_2D_POS>(pos, mrope_sec1, mrope_sec2))) continue;
             uint16_t* state_row = state_cache
-                + (slot / state_size) * state_stride_blk
-                + (slot % state_size) * state_stride_tok;
-            const bf16x2 kp = reinterpret_cast<const bf16x2*>(idx_k + static_cast<int64_t>(tok) * idx_k_stride_tok)[lane];
+                + (uint64_t(slot) / unsigned(state_size)) * state_stride_blk
+                + (uint64_t(slot) % unsigned(state_size)) * state_stride_tok;
             reinterpret_cast<bf16x2*>(state_row)[lane] = kp;
 
             if constexpr (CACHE_HAS_ROPE_POS) {
-                if (lane == 0) {
-                    int64_t pt = positions[static_cast<int64_t>(tok) * pos_stride_tok];
-                    int64_t ph = IS_2D_POS ? positions[pos_stride_axis + static_cast<int64_t>(tok) * pos_stride_tok] : pt;
-                    int64_t pw = IS_2D_POS ? positions[2 * pos_stride_axis + static_cast<int64_t>(tok) * pos_stride_tok] : pt;
-                    int64_t* tail = reinterpret_cast<int64_t*>(state_row + D);
-                    tail[0] = pt;
-                    tail[1] = ph;
-                    tail[2] = pw;
+                if (lane == 0) __builtin_memcpy(state_row + D, &pos, sizeof(pos));
+                if (rope.copy) {
+                    auto& saved = rope.copy[slot + 1];
+                    reinterpret_cast<bf16x2*>(saved.key)[lane] = kp;
+                    if (lane == 0) {
+                        saved.pos = pos;
+                        saved.tag = tag;
+                    }
                 }
             }
         }
@@ -460,7 +554,9 @@ void qsa_prepare_fp8(
     c10::optional<at::Tensor> main_k_scale_t,
     c10::optional<at::Tensor> main_v_scale_t,
     double main_k_scale,
-    double main_v_scale) {
+    double main_v_scale,
+    c10::optional<at::Tensor> rope_valid,
+    c10::optional<at::Tensor> rope_copy) {
     qsa_kv::check_cache(idx_q, main_k_cache, main_v_cache, true);
     at::hip::HIPGuardMasqueradingAsCUDA guard{static_cast<char>(idx_q.get_device())};
     const bool main_kv_fp8_e5m2 = qsa_kv::is_e5m2(main_k_cache);
@@ -496,7 +592,8 @@ void qsa_prepare_fp8(
                 main_gate_out.sizes() == main_q_out.sizes() && main_hq > 0 &&
                 main_q_norm_w.numel() == 256 && main_k_norm_w.numel() == 256, "invalid main QKV shape");
     // Optional state suffix holds three int64 RoPE positions (12 BF16 slots).
-    TORCH_CHECK(compress_ratio > 0 && state_cache.dim() >= 3 && state_cache.size(1) > 0 &&
+    TORCH_CHECK(compress_ratio > 0 && compress_ratio <= INT_MAX &&
+                state_cache.dim() >= 3 && state_cache.size(1) > 0 &&
                 state_cache.size(-1) >= 128 + (cache_has_rope_pos ? 12 : 0) &&
                 compressed_cache.dim() >= 3 && compressed_cache.size(1) > 0 &&
                 compressed_cache.size(-1) == 128, "invalid state or compressed K cache");
@@ -517,8 +614,23 @@ void qsa_prepare_fp8(
 
     TORCH_CHECK(positions.device() == device && (is_2d_pos || positions.dim() == 1) &&
                 positions.size(-1) >= num_tokens && cos_sin_cache.dim() == 2 &&
-                cos_sin_cache.size(1) == 64 && (cs_bf16 || cos_sin_cache.scalar_type() == at::kFloat),
+                cos_sin_cache.size(0) > 0 && cos_sin_cache.size(1) == 64 &&
+                (cs_bf16 || cos_sin_cache.scalar_type() == at::kFloat),
                 "expected positions [T] or [3,T] and BF16/FP32 rotary cache [L,64]");
+    TORCH_CHECK(mrope_sec1 >= 0 && mrope_sec1 <= 32 && mrope_sec2 >= 0 && mrope_sec2 <= 32,
+                "invalid RoPE sections");
+    if (rope_valid) {
+        TORCH_CHECK(rope_valid->device() == device && rope_valid->scalar_type() == at::kInt &&
+                    rope_valid->numel() == 1, "rope_valid must be a single int32 on the Q device");
+    }
+    if (rope_copy) {
+        TORCH_CHECK(rope_copy->device() == device && rope_copy->scalar_type() == at::kBFloat16 &&
+                    rope_copy->is_contiguous() && rope_copy->sizes() == at::IntArrayRef({
+                        state_cache.size(0) * state_cache.size(1) + 1, int64_t(sizeof(HistoryRow) / sizeof(uint16_t))}),
+                    "invalid QSA history copy");
+    }
+    const RopeCheck rope{cos_sin_cache.size(0), rope_valid ? rope_valid->data_ptr<int32_t>() : nullptr,
+                         rope_copy ? static_cast<HistoryRow*>(rope_copy->data_ptr()) : nullptr};
 
     const auto* ks = main_k_scale_t ? main_k_scale_t->data_ptr<float>() : nullptr;
     const auto* vs = main_v_scale_t ? main_v_scale_t->data_ptr<float>() : nullptr;
@@ -546,7 +658,7 @@ void qsa_prepare_fp8(
             num_tokens, int(state_cache.size(0)), int(compressed_cache.size(0)), num_k_work, idx_hq,
             int(compress_ratio), int(state_cache.size(1)), int(compressed_cache.size(1)),
             int(mrope_sec1), int(mrope_sec2), main,
-            int(query_start_loc.numel() - 1));
+            int(query_start_loc.numel() - 1), rope);
     };
     BOOL_SWITCH(main_kv_fp8_e5m2, FP8, [&] {
         BOOL_SWITCH(cache_has_rope_pos, CachePos, [&] {

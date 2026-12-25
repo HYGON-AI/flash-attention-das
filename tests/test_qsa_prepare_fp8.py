@@ -127,3 +127,117 @@ def test_qsa_prepare_fp8(heads, kv_heads, dtype, mrope):
         scale.fill_(0.5)
         graph.replay()
         check_cache(vc, mv, scale)
+
+
+@pytest.mark.parametrize("heads,kv_heads", [(16, 2), (8, 1), (4, 1)])
+@pytest.mark.parametrize("warm", [False, True], ids=["handoff", "local"])
+def test_qsa_prepare_rope_history(heads, kv_heads, warm):
+    """A 1-D decode can finish a group whose first token used three RoPE axes."""
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a HIP device")
+    from flash_attn import qsa_prepare_fp8_func
+
+    torch.manual_seed(1019)
+
+    def rand(*shape):
+        return torch.randn(*shape, dtype=torch.bfloat16, device="cuda") * 0.25
+
+    def ids(values):
+        return torch.tensor(values, dtype=torch.int32, device="cuda")
+
+    # Requests 0 and 1 have identical K and suffix positions but different first axes.
+    first = ids([[32, 32, 32], [31, 31, 32], [42, 42, 42], [0, 35, 63]]).long()
+    second = ids([[33, 33, 33], [33, 33, 33], [43, 43, 43], [9, 23, 8]]).long()
+    prefix = torch.stack((first, second), 1)
+    suffix = ids([34, 35, 34, 35, 44, 45, 24, 25]).long()
+    blocks = ids([3, 1, 4, 2])
+    slots = (blocks.long()[:, None] * 8 + ids([0, 1])).flatten()
+    starts, before, after = ids([0, 2, 4, 6, 8]), ids([32, 33] * 4), ids([34, 35] * 4)
+    writes = ids([[-1, i * 16 + 8] for i in range(4)]).long().flatten()
+    work = ids([[i, 0] for i in range(4)])
+    state = rand(5, 8, 1, 140)
+    tails = state[..., 128:].view(torch.int64)
+    compressed = rand(4, 16, 1, 128)
+    out = compressed[:, 8]
+    kv = torch.zeros(2, 4, 64, kv_heads, 256, device="cuda", dtype=torch.uint8)
+    table, qw, kw = rand(64, 64), rand(128), rand(128)
+    q, k, qout = rand(8, 4, 128), rand(8, 128), rand(8, 4, 128)
+    k[2:4].copy_(k[:2])
+    main = dict(main_qkv=rand(8, (heads + kv_heads) * 512), main_eps=1e-6,
+                main_q_norm_weight=rand(256), main_k_norm_weight=rand(256),
+                main_k_cache=kv[0], main_v_cache=kv[1], main_slot_mapping=slots)
+    flag = ids(1)
+
+    def run(pos, logical, state_slots, valid=None):
+        qsa_prepare_fp8_func(q, k, pos, table, qw, kw, 1e-6, qout, state, state_slots,
+                             blocks[:, None], starts, logical, compressed, writes, work,
+                             **main, rope_valid=valid)
+
+    if warm:
+        run(prefix.reshape(-1, 3).T, before, slots)
+    else:
+        # Simulate a cache received from another worker without a local copy.
+        state[blocks, :2, 0, :128] = k.view(4, 2, 128)
+        tails[blocks, :2, 0] = prefix
+
+    decode = (suffix, after, slots + 2)
+    run(*decode, flag)
+    clean = out.clone()
+    pooled = k.view(4, 2, 128).float().mean(1, keepdim=True).bfloat16()
+    torch.testing.assert_close(clean, _norm_rope(pooled, kw, first.T, table), atol=0.001, rtol=0.01)
+    assert flag.item() == 1 and not torch.equal(clean[0], clean[1])
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(*decode)
+    bad = [-(1 << 62), -29, -7]
+    tails[blocks, 0, 0] = suffix.new_tensor([bad, bad, [42, 64, 42], [0, 35, 1 << 62]])
+    out.fill_(5)
+    graph.replay()
+    if warm:
+        assert torch.equal(out, clean)
+    else:
+        # The same visible inputs admit both a text and a visual prefix.
+        # Estimating the text position cannot recover both answers.
+        assert torch.equal(out[:2], clean[:1].expand_as(out[:2]))
+        assert out[2:].count_nonzero().item() == 0
+    out.fill_(5)
+    run(*decode, flag)
+    assert flag.item() == int(warm)
+
+    if warm:
+        assert torch.equal(out, clean)
+        # A changed K in either historical row disqualifies the local copy.
+        for row in (0, 1):
+            state[3, row, 0, 127] = 7
+            state[3, 2:4].zero_()
+            flag.fill_(1)
+            out.fill_(5)
+            run(*decode, flag)
+            assert flag.item() == 0 and out[0].count_nonzero().item() == 0
+            assert torch.equal(out[1:], clean[1:])
+            assert torch.equal(state[3, 2:4, 0, :128], k[:2])
+            assert torch.equal(tails[3, 2:4, 0], suffix[:2, None].expand(2, 3))
+            state[3, row, 0, 127] = k[row, 127]
+
+    tails[blocks, 0, 0] = first
+    run(*decode, flag)
+    assert flag.item() == 0 and torch.equal(out, clean)  # Previous failure stays visible.
+    flag.fill_(1)
+    blocks[0] = -1
+    out.fill_(5)
+    run(*decode, flag)
+    assert flag.item() == 0 and out[0].count_nonzero().item() == 0
+    assert torch.equal(out[1:], clean[1:])
+
+    # An invalid current position must not replace the ring key or its coordinates.
+    blocks[0] = 3
+    flag.fill_(1)
+    suffix[0] = -1
+    saved = state[3, 2].clone()
+    k[0].fill_(2)
+    run(*decode, flag)
+    assert flag.item() == 0
+    assert torch.equal(state[3, 2].view(torch.uint8), saved.view(torch.uint8))
+    with pytest.raises(RuntimeError, match="single int32"):
+        run(*decode, flag.long())

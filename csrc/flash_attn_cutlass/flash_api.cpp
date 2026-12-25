@@ -2915,7 +2915,8 @@ void qsa_prepare_fp8(
     double main_eps, const at::Tensor& main_q_out, const at::Tensor& main_gate_out,
     const at::Tensor& main_k_cache, const at::Tensor& main_v_cache, const at::Tensor& main_slot_mapping,
     c10::optional<at::Tensor> main_k_scale_t, c10::optional<at::Tensor> main_v_scale_t, double main_k_scale,
-    double main_v_scale);
+    double main_v_scale, c10::optional<at::Tensor> rope_valid,
+    c10::optional<at::Tensor> rope_copy);
 
 at::Tensor qsa_paged_select_tokens(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &page_table,
@@ -2988,7 +2989,20 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("q_blocks"), pybind11::arg("mask"), pybind11::arg("scale") = 0.0625);
     m.def("dmtp_paged_attention_fp8", &dmtp_paged_attention_fp8);
     m.def("store_kv_fp8", &store_kv_fp8);
-    m.def("qsa_prepare_fp8", &qsa_prepare_fp8);
+    m.def("qsa_prepare_fp8", &qsa_prepare_fp8,
+          pybind11::arg("idx_q"), pybind11::arg("idx_k"), pybind11::arg("positions"),
+          pybind11::arg("cos_sin_cache"), pybind11::arg("idx_q_norm_w"), pybind11::arg("idx_k_norm_w"),
+          pybind11::arg("idx_eps"), pybind11::arg("idx_q_out"), pybind11::arg("state_cache"),
+          pybind11::arg("state_slots"), pybind11::arg("state_block_table"), pybind11::arg("query_start_loc"),
+          pybind11::arg("logical_positions"), pybind11::arg("compressed_cache"), pybind11::arg("compressed_slots"),
+          pybind11::arg("k_work_metadata"), pybind11::arg("compress_ratio"), pybind11::arg("mrope_sec1"),
+          pybind11::arg("mrope_sec2"), pybind11::arg("is_k_mrope"), pybind11::arg("cache_has_rope_pos"),
+          pybind11::arg("main_qkv"), pybind11::arg("main_q_norm_w"), pybind11::arg("main_k_norm_w"),
+          pybind11::arg("main_eps"), pybind11::arg("main_q_out"), pybind11::arg("main_gate_out"),
+          pybind11::arg("main_k_cache"), pybind11::arg("main_v_cache"), pybind11::arg("main_slot_mapping"),
+          pybind11::arg("main_k_scale_t"), pybind11::arg("main_v_scale_t"),
+          pybind11::arg("main_k_scale"), pybind11::arg("main_v_scale"),
+          pybind11::arg("rope_valid") = pybind11::none(), pybind11::arg("rope_copy") = pybind11::none());
     m.def("qsa_paged_select_tokens", &qsa_paged_select_tokens,
           "Select request-relative tokens from paged compressed index keys",
           pybind11::arg("q"), pybind11::arg("k_cache"), pybind11::arg("page_table"),
