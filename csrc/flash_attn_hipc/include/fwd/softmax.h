@@ -1495,9 +1495,9 @@ __forceinline__ __device__ void prefix_prefill_hdim512_16x64_convert_p(
 
 } // namespace flash
 
-// Half-ulp BF16 rounding for finite P; LSE/output rounding is unchanged.
+// Round finite BF16 probabilities to nearest even.
 template<int WARP_M, int WARP_N>
-inline __device__ void convert_pk_bf16_half_ulp(
+inline __device__ void convert_pk_bf16_rne(
         union_vec2_f16x2<bhalf_t> p_reg[WARP_N / 32][4],
         union_vec4_fp32 s_reg[WARP_N / 32][4]) {
     static_assert(WARP_M == 32);
@@ -1513,8 +1513,8 @@ inline __device__ void convert_pk_bf16_half_ulp(
             for (int pair_idx = 0; pair_idx < 2; ++pair_idx) {
                 FloatBits low_value = {s_reg[n_loop][fragment_idx].f32[2 * pair_idx]};
                 FloatBits high_value = {s_reg[n_loop][fragment_idx].f32[2 * pair_idx + 1]};
-                const uint32_t rounded_low_bits = low_value.u32 + 0x8000u;
-                const uint32_t rounded_high_bits = high_value.u32 + 0x8000u;
+                const uint32_t rounded_low_bits = low_value.u32 + 0x7fffu + ((low_value.u32 >> 16) & 1u);
+                const uint32_t rounded_high_bits = high_value.u32 + 0x7fffu + ((high_value.u32 >> 16) & 1u);
                 p_reg[n_loop][fragment_idx].i32[pair_idx] = static_cast<int32_t>(
                     __builtin_amdgcn_perm(rounded_high_bits, rounded_low_bits, 0x07060302u));
             }
