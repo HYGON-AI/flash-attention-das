@@ -27,13 +27,26 @@ def _cache(layout, page):
     return pool, k, v
 
 
-@pytest.mark.parametrize("layout", ["NHD", "HND", "BLHNC"])
-@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
-def test_store_kv_fp8(fa, layout, slot_dtype):
-    torch.manual_seed(12)
-    page = 7
-    slots = torch.tensor([27, -1, 7, 6, 0], device="cuda", dtype=slot_dtype)
-    k, v = torch.randn(2, 5, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
+def _store_slots(tokens, page):
+    total = 4 * page
+    assert tokens <= total
+    values = [0, page - 1, page, page + 1, 2 * page - 1, 2 * page, 3 * page, total - 1]
+    slots = []
+    for value in values + list(range(total)):
+        value %= total
+        if value not in slots:
+            slots.append(value)
+        if len(slots) == tokens:
+            break
+    if tokens > 1:
+        slots[1] = -1
+    return slots
+
+
+def _check_store_kv_fp8(fa, layout, slot_dtype, slots, page):
+    tokens = len(slots)
+    slots = torch.tensor(slots, device="cuda", dtype=slot_dtype)
+    k, v = torch.randn(2, tokens, 2, 256, device="cuda", dtype=torch.bfloat16).unbind()
     # At this rounding boundary, taking the reciprocal in FP64 changes the E5M2 byte.
     v[0].fill_(1.03125)
     pool, kc, vc = _cache(layout, page)
@@ -50,6 +63,30 @@ def test_store_kv_fp8(fa, layout, slot_dtype):
     fa.store_kv_fp8_func(k, v, kc, vc, slots, kv_layout=layout, k_scale=0.5, v_scale=0.275)
     # Includes untouched slots and adjacent layers of the shared allocation.
     assert torch.equal(pool.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND", "BLHNC"])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_store_kv_fp8(fa, layout, slot_dtype):
+    torch.manual_seed(12)
+    _check_store_kv_fp8(fa, layout, slot_dtype, [27, -1, 7, 6, 0], 7)
+
+
+SIZE_STORE_TOKENS = (1, 2, 3, 4, 7, 8, 16, 17, 31, 32, 33, 64, 65, 129)
+SIZE_STORE_PAGES = (7, 16, 17, 32, 63, 64, 65)
+SIZE_STORE_CASES = ((5, 7),) + tuple(
+    (tokens, candidates[i % len(candidates)])
+    for i, tokens in enumerate(SIZE_STORE_TOKENS)
+    for candidates in ([p for p in SIZE_STORE_PAGES if 4 * p >= tokens],)
+)
+
+
+@pytest.mark.parametrize("layout", ["NHD", "HND", "BLHNC"])
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64], ids=["int32", "int64"])
+@pytest.mark.parametrize("tokens,page", SIZE_STORE_CASES)
+def test_store_kv_fp8_sizes(fa, layout, slot_dtype, tokens, page):
+    torch.manual_seed(16000 + tokens + page)
+    _check_store_kv_fp8(fa, layout, slot_dtype, _store_slots(tokens, page), page)
 
 
 def _attention_ref(q, k, v, table, lengths, window):
@@ -71,12 +108,44 @@ def _attention_ref(q, k, v, table, lengths, window):
     return result
 
 
-@pytest.mark.parametrize("q_len,heads,page,window,layout", [
+SIZE_Q_LENS = (1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65)
+# The paged cache has 2 KV heads, so query heads must be a multiple of 2.
+SIZE_HEADS = (2, 4, 8, 16, 32)
+SIZE_PAGES = (7, 16, 17, 32, 63, 64, 65)
+SIZE_WINDOWS = (-1, 1, 18, 41)
+SIZE_LAYOUTS = ("NHD", "HND", "BLHNC")
+
+
+def _dmtp_size_configs():
+    configs = []
+    for i, q_len in enumerate(SIZE_Q_LENS):
+        configs.append((
+            q_len,
+            SIZE_HEADS[(i * 2) % len(SIZE_HEADS)],
+            SIZE_PAGES[i % len(SIZE_PAGES)],
+            SIZE_WINDOWS[i % len(SIZE_WINDOWS)],
+            SIZE_LAYOUTS[i % len(SIZE_LAYOUTS)],
+        ))
+    for i, page in enumerate(SIZE_PAGES):
+        configs.append((
+            SIZE_Q_LENS[(i * 3) % len(SIZE_Q_LENS)],
+            SIZE_HEADS[i % len(SIZE_HEADS)],
+            page,
+            SIZE_WINDOWS[(i + 1) % len(SIZE_WINDOWS)],
+            SIZE_LAYOUTS[(i + 1) % len(SIZE_LAYOUTS)],
+        ))
+    return tuple(configs)
+
+
+DMTP_CONFIGS = (
     (4, 16, 64, -1, "NHD"),
     (8, 16, 17, 41, "HND"),
     (5, 6, 7, 18, "BLHNC"),
     (9, 16, 16, -1, "BLHNC"),
-])
+) + _dmtp_size_configs()
+
+
+@pytest.mark.parametrize("q_len,heads,page,window,layout", DMTP_CONFIGS)
 @pytest.mark.parametrize("splits", [1, 3, None])
 def test_dmtp_paged_attention(fa, q_len, heads, page, window, layout, splits):
     torch.manual_seed(51)

@@ -25,6 +25,8 @@ import sys
 import traceback
 from importlib.metadata import PackageNotFoundError, version
 
+import pytest
+
 TARGET_NAME = "bf16_varlen_softmax_extreme_logit_stability"
 
 SEQ_LEN = 19_418
@@ -37,26 +39,26 @@ REPEATS = 3
 PRIME_ELEMENTS = 1 << 20
 
 
-def probe(label, key, device, torch, attention):
-    q = torch.zeros((SEQ_LEN, 1, HEAD_DIM), device=device, dtype=torch.bfloat16)
+def probe(label, key, device, torch, attention, seq_len=SEQ_LEN, head_dim=HEAD_DIM):
+    q = torch.zeros((seq_len, 1, head_dim), device=device, dtype=torch.bfloat16)
     k = torch.zeros_like(q)
     v = torch.ones_like(q)
     q[:, 0, 0] = 1
     k[0, 0, 0] = key
-    cu = torch.tensor([0, SEQ_LEN], device=device, dtype=torch.int32)
+    cu = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
 
-    scale = 1 / math.sqrt(HEAD_DIM)
+    scale = 1 / math.sqrt(head_dim)
     output, lse, _ = attention(
-        q, k, v, cu, cu, SEQ_LEN, SEQ_LEN,
+        q, k, v, cu, cu, seq_len, seq_len,
         dropout_p=0.0, softmax_scale=scale, causal=False, return_attn_probs=True,
     )
-    if output.shape != q.shape or lse.numel() < SEQ_LEN:
+    if output.shape != q.shape or lse.numel() < seq_len:
         raise RuntimeError(f"Unexpected output shapes: O={output.shape}, LSE={lse.shape}")
 
     # B=H=1. Ignore any implementation-specific padding after the valid queries.
-    lse = lse.reshape(-1)[:SEQ_LEN]
+    lse = lse.reshape(-1)[:seq_len]
     peak = key * scale
-    expected_lse = peak + math.log1p((SEQ_LEN - 1) * math.exp(-peak))
+    expected_lse = peak + math.log1p((seq_len - 1) * math.exp(-peak))
 
     o_nan = output.isnan().sum().item()
     o_inf = output.isinf().sum().item()
@@ -126,6 +128,72 @@ def test_bf16_varlen_softmax_extreme_logit_stability():
     assert not failed, (
         f"{TARGET_NAME}: {len(failed)} probe(s) failed: " + ", ".join(failed)
     )
+
+
+
+SIZE_SEQ_LENS = (
+    1, 2, 7, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257,
+    511, 512, 513, 1023, 1024, 1025, 2047, 2048, 2049, 4095, 4096, 4097,
+    8191, 8192, 8193, 19417, 19418, 19419,
+)
+SIZE_HEAD_DIMS = (16, 32, 40, 48, 56, 59, 64, 72, 80, 96, 111, 112, 128, 160, 192, 224, 240, 256)
+SIZE_SHORT_SEQ_LENS = (63, 64, 65, 127, 128, 129, 511, 512, 513, 1024)
+SIZE_KEYS = (0, 1, 64, 384, 768, 1536, 3072)
+
+
+def _cuda_varlen():
+    import torch
+    import flash_attn
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("A visible GPU with a compatible PyTorch and FlashAttention build is required")
+    return torch, flash_attn.flash_attn_varlen_func
+
+
+@pytest.mark.parametrize("seq_len", SIZE_SEQ_LENS)
+def test_bf16_varlen_softmax_extreme_logit_seq_boundaries(seq_len):
+    """Extreme-logit probe on every sequence-length boundary with a rotated head_dim."""
+    head_dim = SIZE_HEAD_DIMS[SIZE_SEQ_LENS.index(seq_len) % len(SIZE_HEAD_DIMS)]
+    torch, attention = _cuda_varlen()
+    device = torch.device("cuda:0")
+    with torch.no_grad():
+        large_ok = probe(
+            f"seq={seq_len} d={head_dim} large", LARGE_KEY, device, torch, attention,
+            seq_len=seq_len, head_dim=head_dim,
+        )
+        safe_ok = probe(
+            f"seq={seq_len} d={head_dim} safe", SAFE_KEY, device, torch, attention,
+            seq_len=seq_len, head_dim=head_dim,
+        )
+    assert large_ok and safe_ok, f"seq_len={seq_len} head_dim={head_dim}"
+
+
+@pytest.mark.parametrize("head_dim", SIZE_HEAD_DIMS)
+def test_bf16_varlen_softmax_extreme_logit_head_dims(head_dim):
+    """Extreme-logit probe across head dims, including non-aligned tails."""
+    seq_len = SIZE_SHORT_SEQ_LENS[SIZE_HEAD_DIMS.index(head_dim) % len(SIZE_SHORT_SEQ_LENS)]
+    torch, attention = _cuda_varlen()
+    device = torch.device("cuda:0")
+    with torch.no_grad():
+        large_ok = probe(
+            f"d={head_dim} seq={seq_len} large", LARGE_KEY, device, torch, attention,
+            seq_len=seq_len, head_dim=head_dim,
+        )
+        safe_ok = probe(
+            f"d={head_dim} seq={seq_len} safe", SAFE_KEY, device, torch, attention,
+            seq_len=seq_len, head_dim=head_dim,
+        )
+    assert large_ok and safe_ok, f"head_dim={head_dim} seq_len={seq_len}"
+
+
+@pytest.mark.parametrize("key", SIZE_KEYS)
+def test_bf16_varlen_softmax_extreme_logit_key_scales(key):
+    """Sweep the peak logit magnitude at the 19418-token reference shape."""
+    torch, attention = _cuda_varlen()
+    device = torch.device("cuda:0")
+    with torch.no_grad():
+        ok = probe(f"key={key}", key, device, torch, attention)
+    assert ok, f"key={key}"
 
 
 def main():

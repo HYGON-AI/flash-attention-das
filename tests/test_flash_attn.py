@@ -20,6 +20,7 @@ from flash_attn.flash_attn_interface import _flash_attn_varlen_forward, _get_blo
 from flash_attn.layers.rotary import apply_rotary_emb
 
 MAX_HEADDIM_SM8x = 192
+_OUTPUT_HEAD_DIMS = [32, 40, 48, 56, 64, 72, 80, 96, 128, 192, 256]
 
 
 is_sm75 = torch.cuda.get_device_capability("cuda") == (7, 5)
@@ -966,7 +967,7 @@ def test_flash_attn_varlen_qkvpacked(
 # @pytest.mark.parametrize('d', [32, 64, 96, 128, 160, 192])
 # @pytest.mark.parametrize('d', [32, 40, 64, 80, 96, 128])
 # @pytest.mark.parametrize('d', [56, 80])
-@pytest.mark.parametrize("d", [64,128,256])
+@pytest.mark.parametrize("d", _OUTPUT_HEAD_DIMS)
 @pytest.mark.parametrize(
     "seqlen_q,seqlen_k",
     [
@@ -974,11 +975,13 @@ def test_flash_attn_varlen_qkvpacked(
         (128, 217),
         (113, 211),
         (108, 256),
+        (196, 392),
+        (392, 196),
         (256, 512),
         (512, 256),
         (1024, 1024),
-        #(1023, 1024),
-        # (1024, 1023),//有nan需要排查
+        (1023, 1024),
+        (1024, 1023),
         (2048, 2048),
     ],
 )
@@ -1812,7 +1815,7 @@ def test_flash_attn_output_mla(
 # @pytest.mark.parametrize("d", [32, 59, 64, 80, 96, 111, 128, 160, 192, 224, 256])
 # @pytest.mark.parametrize("d", [32, 64, 96, 128, 160, 192, 224, 256])
 # @pytest.mark.parametrize("d", [160, 192, 224, 256])
-@pytest.mark.parametrize('d', [64, 128])
+@pytest.mark.parametrize('d', _OUTPUT_HEAD_DIMS)
 @pytest.mark.parametrize(
     "seqlen_q,seqlen_k",
     [
@@ -1821,6 +1824,8 @@ def test_flash_attn_output_mla(
         (128, 217),
         (113, 211),
         (108, 256),
+        (196, 392),
+        (392, 196),
         (256, 512),
         (512, 256),
         (1024, 1024),
@@ -3594,3 +3599,59 @@ def test_flash_attn_varlen_tiny_dim64_fallback_matches_ref(dtype, mode):
         q, k, v, cu_seqlens_q, cu_seqlens_k, causal=True, upcast=False, return_lse=True
     )
     _assert_varlen_out_and_lse_close(out, sm_lse, out_ref, lse_ref, out_pt, lse_pt)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+def test_flash_attn_bhsd_layout(dtype):
+    """Test dense flash_attn_func with bhsd=True layout (forward + backward)."""
+    b, h, n, d = 2, 4, 129, 64
+    g = torch.Generator(device="cuda").manual_seed(11000)
+    q0 = torch.randn(b, h, n, d, generator=g, device="cuda", dtype=dtype)
+    k0 = torch.randn(b, h, n, d, generator=g, device="cuda", dtype=dtype)
+    v0 = torch.randn(b, h, n, d, generator=g, device="cuda", dtype=dtype)
+    q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
+    out = flash_attn_func(q, k, v, causal=True, bhsd=True)
+    go = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), go)
+
+    qr, kr, vr = (x.transpose(1, 2).detach().float().requires_grad_() for x in (q0, k0, v0))
+    out_ref, _ = attention_ref(qr, kr, vr, causal=True)
+    ref_grads = torch.autograd.grad(out_ref, (qr, kr, vr), go.transpose(1, 2).float())
+    for name, got, ref in zip(
+        ("out", "dQ", "dK", "dV"),
+        (out.transpose(1, 2), *(x.transpose(1, 2) for x in grads)),
+        (out_ref, *ref_grads),
+    ):
+        assert torch.isfinite(got).all(), f"bhsd {name} not finite"
+        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-8)
+        assert rel <= 5e-2, f"bhsd {name} rel_l2={rel.item():.4g}"
+
+
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
+def test_flash_attn_mla_no_mutation_and_grads(varlen, causal, dtype):
+    """Test MLA (d=192, dv=128) dense and varlen forward/backward with Q/K/V immutability."""
+    b, n, hq, d, dv = 1, 129, 2, 192, 128
+    g = torch.Generator(device="cuda").manual_seed(9000)
+    q0 = torch.randn(b, n, hq, d, generator=g, device="cuda", dtype=dtype)
+    k0 = torch.randn(b, n, hq, d, generator=g, device="cuda", dtype=dtype)
+    v0 = torch.randn(b, n, hq, dv, generator=g, device="cuda", dtype=dtype)
+    q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
+    if varlen:
+        cu = torch.tensor([0, n], device="cuda", dtype=torch.int32)
+        out = flash_attn_varlen_func(q[0], k[0], v[0], cu, cu, n, n, causal=causal)[None]
+    else:
+        out = flash_attn_func(q, k, v, causal=causal)
+    go = torch.randn_like(out)
+    grads = torch.autograd.grad(out, (q, k, v), go)
+
+    for name, cur, orig in zip(("Q", "K", "V"), (q, k, v), (q0, k0, v0)):
+        assert torch.equal(cur, orig), f"MLA {name} mutated in-place"
+    qr, kr, vr = (x.detach().float().requires_grad_() for x in (q0, k0, v0))
+    out_ref, _ = attention_ref(qr, kr, vr, causal=causal)
+    ref_grads = torch.autograd.grad(out_ref, (qr, kr, vr), go.float())
+    for name, got, ref in zip(("out", "dQ", "dK", "dV"), (out, *grads), (out_ref, *ref_grads)):
+        assert torch.isfinite(got).all(), f"MLA {name} not finite"
+        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-8)
+        assert rel <= 5e-2, f"MLA {name} rel_l2={rel.item():.4g}"
