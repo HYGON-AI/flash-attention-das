@@ -3307,6 +3307,21 @@ inline __device__ bool compute_attn_1rowblock_16x64_prefetch(const Params &param
     return true;
 }
 
+template<bool Is_dropout, typename Element, typename SoftmaxT, typename TensorO, typename Params>
+__forceinline__ __device__ auto normalize_with_optional_sink(
+        SoftmaxT &softmax, TensorO &acc_o, const Params &params, int bidh) {
+    if (params.s_aux_ptr == nullptr) {
+        return softmax.template normalize_softmax_lse<Is_dropout>(
+            acc_o, params.scale_softmax, params.rp_dropout);
+    }
+    const float sink = static_cast<float>(reinterpret_cast<const Element *>(params.s_aux_ptr)[bidh]);
+    typename SoftmaxT::TensorT sinks;
+    #pragma unroll
+    for (int mi = 0; mi < size(sinks); ++mi) { sinks(mi) = sink; }
+    return softmax.template normalize_softmax_lse_with_sinks<Is_dropout>(
+        acc_o, sinks, params.scale_softmax, params.scale_softmax_log2, params.rp_dropout);
+}
+
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params,  typename index_t, typename Binfo>
 inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params &params, const int bidb, const int bidh, const int m_block, index_t binfo_q_offset, index_t binfo_k_offset, index_t binfo_v_offset, index_t binfo_o_offset, const Binfo& binfo) {
 
@@ -3701,8 +3716,8 @@ inline __device__ void compute_attn_1rowblock_16x64_dim96_prefetch(const Params 
         }
     }
 
-    Tensor lse = softmax.template normalize_softmax_lse<Is_dropout>(acc_o, params.scale_softmax, params.rp_dropout);
-    
+    Tensor lse = normalize_with_optional_sink<Is_dropout, Element>(softmax, acc_o, params, bidh);
+
     Tensor mO = make_tensor(make_gmem_ptr(reinterpret_cast<Element*>(params.o_ptr) + binfo_o_offset),
                             make_shape(binfo.actual_seqlen_q, params.h, params.d_value),
                             make_stride(params.o_row_stride, params.o_head_stride, _1{}));
@@ -5631,7 +5646,7 @@ inline __device__ bool compute_attn_1rowblock_16x64_dim256_prefetch(const Params
         }
     }
 
-    Tensor lse = softmax.template normalize_softmax_lse<Is_dropout>(acc_o, params.scale_softmax, params.rp_dropout);
+    Tensor lse = normalize_with_optional_sink<Is_dropout, Element>(softmax, acc_o, params, bidh);
     s_waitcnt<0>();
 
     Tensor rO = flash::convert_type<Element>(acc_o);

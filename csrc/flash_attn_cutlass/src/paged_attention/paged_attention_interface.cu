@@ -217,8 +217,10 @@ void paged_attention_impl(torch::Tensor &out,
         params.s_aux_ptr = sinks.data_ptr();
         params.sink_per_head = sinks.size(0) == q_heads;
     }
-    params.use_simple = use_simple_pa(
-        dim, page_size, window_size_left, window_size_right, params.alibi_slopes_ptr, params.s_aux_ptr);
+    // Opt PA assumes a causal tail whenever there is more than one query token.
+    params.use_simple = (mtp > 1 && !is_causal) ||
+                        use_simple_pa(dim, page_size, window_size_left, window_size_right,
+                                      params.alibi_slopes_ptr, params.s_aux_ptr);
     // The generic layout 0 opt kernel widens the page ID before multiplying by the block stride.
     const bool allow_large_kv_cache = layout == PA_LAYOUT_CUSTOM && !params.use_simple;
 #if 0
@@ -233,6 +235,13 @@ void paged_attention_impl(torch::Tensor &out,
     params.reuse_kv = get_reusekv(params.num_heads, params.num_kv_heads);
     const int64_t target_blocks = 4LL * params.num_cus;
     int partitions = int(std::max<int64_t>(1, pa_simple::ceil_div(target_blocks, batch * kv_heads)));
+    // Match the other layouts' FP32 reduction instead of rounding BSHD partials to BF16.
+    if (use_gfx936 && !params.use_simple && layout == PA_LAYOUT_BSHD && cache_dtype == at::kBFloat16 &&
+        mtp == 1 && block_tables.size(1) <= kMinPartitionPages)
+    {
+        params.use_gfx936 = false;
+        partitions = 1;
+    }
     if (params.use_simple && window_size_left >= 0)
     {
         const int64_t window_pages = pa_simple::ceil_div(int64_t(window_size_left) + mtp + 63, 64);

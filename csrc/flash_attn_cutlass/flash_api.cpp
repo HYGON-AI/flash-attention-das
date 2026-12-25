@@ -908,6 +908,8 @@ mha_fwd(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
 
     auto dprops = at::cuda::getCurrentDeviceProperties();
     auto q_dtype = q.dtype();
+    TORCH_CHECK(q_dtype == torch::kFloat16 || q_dtype == torch::kBFloat16,
+                "FlashAttention dense forward only supports fp16 and bf16");
     if(q.data_ptr()==k.data_ptr()){
         q=q.clone();
     }

@@ -1071,6 +1071,31 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         return dq, dkv, None, None, None, None, None, None, None, None, None, None, None, None
 
 
+def _single_key_output(out, v, lse, cu_q=None, cu_k=None):
+    # A visible singleton has probability one. Keep the kernel's LSE (inf
+    # marks masked rows), but avoid rounding the FP16 weight below one.
+    if cu_q is not None:
+        rows = torch.arange(out.size(0), device=out.device, dtype=cu_q.dtype)
+        batch = torch.searchsorted(cu_q[1:], rows, right=True)
+        # A trailing empty sequence can start one past the last value.
+        v = v.index_select(0, cu_k[batch].clamp_max(v.size(0) - 1))
+    out.unflatten(-2, (v.size(-2), -1)).copy_(v.unsqueeze(-2))
+    out.masked_fill_(lse.transpose(-2, -1).isinf().unsqueeze(-1), 0)
+
+
+def _single_key_dv(dout, v, lse, cu_q=None, cu_k=None):
+    # O is independent of Q and K. Sum visible rows and grouped query heads.
+    grad = dout.masked_fill(lse.transpose(-2, -1).isinf().unsqueeze(-1), 0)
+    grad = grad.unflatten(-2, (v.size(-2), -1))
+    if cu_q is None:
+        return grad.sum((1, 3)).unsqueeze(1)
+    dv = torch.segment_reduce(grad.sum(-2, dtype=torch.float32), "sum", offsets=cu_q)
+    if v.size(0) != cu_k.numel() - 1:
+        rows = torch.arange(v.size(0), device=v.device, dtype=cu_k.dtype)
+        dv = dv.index_select(0, torch.searchsorted(cu_k[1:], rows, right=True))
+    return dv.to(v.dtype)
+
+
 class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1115,6 +1140,12 @@ class FlashAttnFunc(torch.autograd.Function):
             bhsd = bhsd,
             s_aux = s_aux,
         )
+        ctx.single_key = k.size(2 if bhsd else 1) == 1 and q.dtype == torch.float16 and dropout_p == 0 and s_aux is None
+        if ctx.single_key:
+            if bhsd:
+                _single_key_output(out_padded.transpose(1, 2), v.transpose(1, 2), softmax_lse)
+            else:
+                _single_key_output(out_padded, v, softmax_lse)
         if is_grad:
             ctx.save_for_backward(q, k, v, out_padded, softmax_lse, rng_state)
             ctx.dropout_p = dropout_p
@@ -1132,6 +1163,12 @@ class FlashAttnFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, rng_state = ctx.saved_tensors
+        if ctx.single_key:
+            if ctx.bhsd:
+                dv = _single_key_dv(dout.transpose(1, 2), v.transpose(1, 2), softmax_lse).transpose(1, 2)
+            else:
+                dv = _single_key_dv(dout, v, softmax_lse)
+            return (torch.zeros_like(q[..., :ctx.qk_headdim]), torch.zeros_like(k[..., :ctx.qk_headdim]), dv) + (None,) * 11
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _wrapped_flash_attn_backward(
             dout,
@@ -1200,6 +1237,11 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             max_seqlen_q=1
         if(k.shape[0]==cu_seqlens_k.shape[0]-1) and torch.all(torch.diff(cu_seqlens_k) == 1).item():
             max_seqlen_k=1
+        ctx.single_key = (
+            max_seqlen_k == 1 and k.size(0) > 0 and q.dtype == torch.float16 and dropout_p == 0
+            and s_aux is None and block_table is None and q_descale is k_descale is v_descale is None
+        )
+        out_buffer = out
         if any(x is not None for x in (q_descale, k_descale, v_descale, block_table, s_aux)):
             out, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_forward(
                 q,
@@ -1247,6 +1289,10 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
                 softcap=softcap,
                 return_softmax=return_softmax and dropout_p > 0 and is_grad,
             )
+        if ctx.single_key:
+            _single_key_output(out, v, softmax_lse, cu_seqlens_q, cu_seqlens_k)
+            if out_buffer is not None and out.size(-1) % 8:
+                out_buffer.copy_(out)
         if is_grad:
             ctx.qk_headdim = q.shape[-1]
             ctx.save_for_backward(
@@ -1266,6 +1312,9 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
     @staticmethod
     def backward(ctx, dout, *args):
         q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, rng_state = ctx.saved_tensors
+        if ctx.single_key:
+            dv = _single_key_dv(dout, v, softmax_lse, cu_seqlens_q, cu_seqlens_k)
+            return (torch.zeros_like(q), torch.zeros_like(k), dv) + (None,) * 19
         q, k, v, out = _pad_varlen_bwd(q, k, v, out)
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _wrapped_flash_attn_varlen_backward(
@@ -2263,11 +2312,18 @@ def flash_attn_varlen_func(
         and pa_q_rows <= 64
         and (pa_q_rows <= 32 or pa_q_rows % 2 == 0)
     )
-    use_direct_paged = (
-        (max_seqlen_q == 1 or is_mtp)
-        and block_size == 64
-        and head_dim_qk == head_dim_v
-        and pa_q_rows_valid
+    # HG misses D256 K/V tiles on gfx938 and doesn't return LSE on gfx936.
+    # Use direct PA for uniform queries that fit, otherwise gather K/V for CUTLASS.
+    d256_prefill = (
+        (is_gfx938 or (is_gfx936 and return_softmax_lse))
+        and is_prefix_prefill and block_size == 128 and layout == "bshd"
+        and head_dim_qk == head_dim_v == 256 and q.dtype in (torch.float16, torch.bfloat16)
+        and k.dtype == v.dtype == q.dtype and dropout_p == 0 and softcap == 0
+    )
+    use_direct_paged = pa_q_rows_valid and (
+        ((max_seqlen_q == 1 or is_mtp) and block_size == 64 and head_dim_qk == head_dim_v)
+        or (d256_prefill and total_q == bs * max_seqlen_q and not return_softmax_lse
+            and not return_attn_probs and (out is None or out.is_contiguous()))
     )
     if use_direct_paged and not FA_BATCH_INVARIANCE_ENABLE:
         # Preserve legacy behavior: direct PA ignores softcap.
@@ -2299,13 +2355,13 @@ def flash_attn_varlen_func(
         return out
     use_kv_contiguous = (
         block_size == 64 and head_dim_qk == head_dim_v
-    ) or use_b16_d192_contiguous_prefill or use_fp8_d192_d128_contiguous_prefill or (head_dim_qk==512 and block_size==32)
+    ) or d256_prefill or use_b16_d192_contiguous_prefill or use_fp8_d192_d128_contiguous_prefill or (head_dim_qk==512 and block_size==32)
     if use_kv_contiguous:
         kv_dtype = k.dtype
         if k.dtype == torch.float8_e5m2:
             kv_dtype = torch.bfloat16
         q=q.to(kv_dtype)
-        total_k = 0
+        total_k = bs * max_seqlen_k if d256_prefill else 0
         if not torch.cuda.is_current_stream_capturing():
             total_k = seqused_k.sum()
         if total_k < 16384 : #total_k不设置最小值，Qwen2.5 7B 会出现core dump，是崩溃在框架侧，而不是fa中，原因不明
