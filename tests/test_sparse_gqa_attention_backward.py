@@ -27,7 +27,15 @@ def _lists(partial, full):
     return tuple(x.reshape(n, 1, c, *x.shape[1:]) for x in tensors)
 
 
-@pytest.mark.parametrize("s,h", [(448, 8), (2048, 16), (16256, 16), (16384, 16)])
+@pytest.mark.parametrize("s,h", [
+    (448, 8), (2048, 16), (16256, 16), (16384, 16),
+    pytest.param(64, 8, id="size_ext-s64-h8"),
+    pytest.param(128, 16, id="size_ext-s128-h16"),
+    pytest.param(192, 8, id="size_ext-s192-h8"),
+    pytest.param(256, 16, id="size_ext-s256-h16"),
+    pytest.param(512, 8, id="size_ext-s512-h8"),
+    pytest.param(1024, 16, id="size_ext-s1024-h16"),
+])
 def test_sparse_gqa_backward_masks(s, h):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
@@ -123,7 +131,18 @@ def test_sparse_gqa_backward_workspace_replay(s):
     "batch,kv_heads,scale,token_major,shared",
     [(1, 2, 0.0625, True, False), (2, 3, 0.1, False, False),
      (3, 1, 0.03125, True, True), (4, 2, 0.0625, True, False),
-     (8, 1, 0.125, False, False)],
+     (8, 1, 0.125, False, False),
+     pytest.param(6, 2, 0.0625, True, False, id="size_ext_more-b6-kv2"),
+     pytest.param(7, 1, 0.03125, True, True, id="size_ext_more-b7-kv1"),
+     pytest.param(16, 1, 0.125, False, False, id="size_ext_more-b16-kv1"),
+     pytest.param(1, 8, 0.0625, True, False, id="size_ext_axes-b1-h64-kv8"),
+     pytest.param(2, 5, 0.0625, False, False, id="size_ext_axes-b2-h40-kv5"),
+     pytest.param(3, 4, 0.0625, True, True, id="size_ext_axes-b3-h32-kv4"),
+     pytest.param(5, 3, 0.0625, False, False, id="size_ext_axes-b5-h24-kv3"),
+     pytest.param(8, 4, 0.0625, True, False, id="size_ext_axes-b8-h32-kv4"),
+     pytest.param(15, 2, 0.0625, False, True, id="size_ext_axes-b15-h16-kv2"),
+     pytest.param(17, 2, 0.0625, True, False, id="size_ext_axes-b17-h16-kv2"),
+     pytest.param(32, 1, 0.0625, False, False, id="size_ext_axes-b32-h8-kv1")],
 )
 def test_sparse_gqa_backward_batch(batch, kv_heads, scale, token_major, shared):
     """Independent masks, both V layouts and forward/backward scale agreement."""
@@ -183,7 +202,33 @@ def test_sparse_gqa_backward_batch(batch, kv_heads, scale, token_major, shared):
     "batch,sq,sk,scale",
     [(1, 1, 73, 0.0625), (2, 31, 7, 0.0625), (3, 63, 65, 0.1),
      (2, 64, 192, 0.0625), (2, 65, 65, 0.0625), (1, 191, 128, 0.0625),
-     (2, 193, 257, 0.0625), (1, 129, 8193, 0.0625), (1, 8193, 71, 0.0625)],
+     (2, 193, 257, 0.0625), (1, 129, 8193, 0.0625), (1, 8193, 71, 0.0625),
+     pytest.param(1, 1, 8192, 0.0625, id="size_ext-b1-sq1-sk8192"),
+     pytest.param(3, 17, 31, 0.0625, id="size_ext-b3-sq17-sk31"),
+     pytest.param(4, 33, 32, 0.0625, id="size_ext-b4-sq33-sk32"),
+     pytest.param(2, 63, 64, 0.0625, id="size_ext-b2-sq63-sk64"),
+     pytest.param(2, 64, 65, 0.0625, id="size_ext-b2-sq64-sk65"),
+     pytest.param(2, 65, 63, 0.0625, id="size_ext-b2-sq65-sk63"),
+     pytest.param(1, 113, 203, 0.0625, id="size_ext-b1-sq113-sk203"),
+     pytest.param(2, 128, 217, 0.0625, id="size_ext-b2-sq128-sk217"),
+     pytest.param(3, 129, 127, 0.0625, id="size_ext-b3-sq129-sk127"),
+     pytest.param(6, 196, 392, 0.0625, id="size_ext-b6-sq196-sk392"),
+     pytest.param(1, 256, 512, 0.0625, id="size_ext-b1-sq256-sk512"),
+     pytest.param(1, 512, 256, 0.0625, id="size_ext-b1-sq512-sk256"),
+     pytest.param(1, 257, 255, 0.0625, id="size_ext-b1-sq257-sk255"),
+     pytest.param(2, 113, 211, 0.0625, id="size_ext_more-b2-sq113-sk211"),
+     pytest.param(2, 108, 256, 0.0625, id="size_ext_more-b2-sq108-sk256"),
+     pytest.param(1, 211, 113, 0.0625, id="size_ext_more-b1-sq211-sk113"),
+     # QSA backward accepts lengths up to 16384 on both axes.
+     pytest.param(1, 7, 16383, 0.0625, id="size_ext_more-b1-sq7-sk16383"),
+     pytest.param(1, 7, 16384, 0.0625, id="size_ext_more-b1-sq7-sk16384"),
+     pytest.param(1, 16384, 7, 0.0625, id="size_ext_more-b1-sq16384-sk7"),
+     # Cross both sides of 64-token mask tiles, including partial bytes.
+     *[pytest.param(2, sq, sk, 0.0625, id=f"size_ext_axes-b2-sq{sq}-sk{sk}")
+       for sq in (127, 128, 129) for sk in (127, 128, 129)],
+     *[pytest.param(1, sq, sk, 0.0625, id=f"size_ext_axes-b1-sq{sq}-sk{sk}")
+       for n in (511, 512, 513, 1023, 1024, 1025, 4095, 4096, 4097, 8191, 8192, 8193)
+       for sq, sk in ((17, n), (n, 17))]],
 )
 def test_sparse_gqa_backward_rectangular(batch, sq, sk, scale):
     """Cover both aspect ratios, truncated full blocks and packed row tails."""

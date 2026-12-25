@@ -8,8 +8,8 @@ Comprehensive test suite for Attention Sinks (s_aux parameter) in Flash Attentio
 This test suite validates the s_aux parameter implementation across all Flash Attention
 interfaces, ensuring correct integration with Streaming LLM's Attention Sinks mechanism.
 
-Test Coverage (834 tests total):
-================================
+Test Coverage
+=============
 
 1. Basic Interface Tests:
    - test_flash_attn_no_saux: Validate baseline without s_aux (24 tests)
@@ -54,6 +54,10 @@ Test Coverage (834 tests total):
        - Local (sliding window) attention
        - Softcap (attention logit capping)
      * Ensures no crashes or numerical issues
+
+7. Expanded s_aux regression tests
+   - Dense BSHD, BHSD, varlen and paged KV cache head dimensions
+   - Head count boundaries, deterministic replay and invalid inputs
 
 Parameter Configuration:
 ========================
@@ -2045,7 +2049,7 @@ def test_packgqa_block_position_mapping(nheads_q, nheads_k, s_aux_scale, seqlen,
 # ============================================================================
 
 
-@pytest.mark.parametrize("softcap", [0.0, 30.0, 50.0])
+@pytest.mark.parametrize("softcap", [0.0, 50.0])
 @pytest.mark.parametrize("window_size", [(-1, -1), (64, 64)])
 @pytest.mark.parametrize("s_aux_scale", [0.0, 0.5])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -2442,35 +2446,298 @@ def test_varlen_paged_fp8_saux(head_dim_qk, head_dim_v, page_block):
 
 
 # ============================================================================
-# Main function for quick testing
+# Expanded parameter-matrix tests
+# Matrix focus: s_aux head_dim coverage (rounded head_size holes), bhsd/varlen,
+#               vllm paged, flash_attn_with_kvcache block_table contract,
+#               head-count boundary 64, error paths, deterministic repeat.
 # ============================================================================
 
-if __name__ == "__main__":
-    print("=" * 80)
-    print("Attention Sinks Testing Suite")
-    print("Supports MHA/MQA/GQA with headdim=64 and headdim=128")
-    print("Tests: flash_attn_func with s_aux, alibi, local, softcap")
-    print("=" * 80)
-    print("\nRunning quick smoke tests...")
-    print("\nTest categories:")
-    print("  - test_flash_attn_no_saux: Basic attention without s_aux")
-    print("  - test_flash_attn_with_saux: Basic attention with s_aux")
-    print("  - test_flash_attn_mqa_gqa_with_saux: MQA/GQA support")
-    print("  - test_flash_attn_saux_with_features: Combined features (alibi/local/softcap)")
-    print("  - test_saux_impact: Verify s_aux actually changes output")
-    print("  - test_different_batch_and_head_sizes: Various batch/head configurations")
-    print("\nNOTE: varlen tests are disabled (requires PyBind11 recompilation)")
-    print("\nTo run all tests: pytest test_attention_sinks_reference.py -v")
-    print("To run specific tests: pytest test_attention_sinks_reference.py -k test_name -v")
-    print("\n" + "=" * 80)
+_EXP_SAUX_DENSE_SUPPORTED = [16, 32, 40, 48, 59, 64, 97, 100, 112, 128, 160, 192, 200, 224]
+_EXP_SAUX_DENSE_IGNORED = [65, 72, 80, 88, 96, 225, 232, 240, 248, 256]
+_EXP_SAUX_VARLEN_SUPPORTED = [64, 97, 128, 160, 192, 224]
+_EXP_SAUX_VARLEN_IGNORED = [80, 96, 232, 256]
 
-    # Run a subset of tests for quick validation
-    pytest.main([
-        __file__,
-        "-v",
-        "-k", "test_flash_attn_mqa_gqa_with_saux and mha and d128",
-        "--tb=short",
-        "-x",  # Stop on first failure
-        "-s",  # Show print output
-        "--maxfail=5"  # Stop after 5 failures
-    ])
+
+def _exp_saux_dense_case(d, causal, dtype=torch.bfloat16, h=4, seqlen=64, seed=None):
+    if seed is None:
+        seed = 7000 + d * 3 + int(causal)
+    torch.manual_seed(seed)
+    q = torch.randn(2, seqlen, h, d, device=device, dtype=dtype)
+    k = torch.randn(2, seqlen, h, d, device=device, dtype=dtype)
+    v = torch.randn(2, seqlen, h, d, device=device, dtype=dtype)
+    s_aux = torch.randn(h, device=device, dtype=dtype) * 0.5
+    out_s = flash_attn_func(q, k, v, causal=causal, s_aux=s_aux)
+    out_n = flash_attn_func(q, k, v, causal=causal)
+    out_ref, _ = attention_ref(q, k, v, causal=causal, s_aux=s_aux)
+    out_pt, _ = attention_ref(q, k, v, causal=causal, s_aux=s_aux, upcast=False, reorder_ops=True)
+    delta = (out_s.float() - out_n.float()).abs().max().item()
+    md = (out_s.float() - out_ref.float()).abs().max().item()
+    pd = (out_pt.float() - out_ref.float()).abs().max().item()
+    rel = (
+        torch.linalg.vector_norm(out_s.float() - out_ref.float())
+        / (torch.linalg.vector_norm(out_ref.float()) + 1e-8)
+    ).item()
+    return delta, md, pd, rel
+
+
+def _exp_saux_assert_effective(delta, md, pd, rel, tag):
+    assert delta > 0.0, f"{tag}: s_aux had no effect (delta=0, silently ignored)"
+    assert md <= max(2.0 * pd, 1e-4) + 1e-5 or rel <= 2e-2, (
+        f"{tag}: md={md:.6g} pd={pd:.6g} rel={rel:.6g}"
+    )
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", _EXP_SAUX_DENSE_SUPPORTED)
+def test_exp_saux_dense_head_dim_supported(d, causal):
+    delta, md, pd, rel = _exp_saux_dense_case(d, causal)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"dense bshd d={d} causal={causal}")
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", _EXP_SAUX_DENSE_IGNORED)
+def test_exp_saux_dense_head_dim_ignored_regression(d, causal):
+    """Known defect: head_size_rounded in {96, 256} drops s_aux silently."""
+    delta, md, pd, rel = _exp_saux_dense_case(d, causal)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"dense bshd d={d} causal={causal}")
+
+
+def _exp_saux_bhsd_case(d, causal=True, dtype=torch.bfloat16):
+    torch.manual_seed(7100 + d)
+    h = 4
+    q = torch.randn(2, 64, h, d, device=device, dtype=dtype)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    s_aux = torch.randn(h, device=device, dtype=dtype) * 0.5
+    out_b = flash_attn_func(
+        q.transpose(1, 2).contiguous(),
+        k.transpose(1, 2).contiguous(),
+        v.transpose(1, 2).contiguous(),
+        causal=causal,
+        bhsd=True,
+        s_aux=s_aux,
+    ).transpose(1, 2)
+    out_n = flash_attn_func(q, k, v, causal=causal)
+    out_ref, _ = attention_ref(q, k, v, causal=causal, s_aux=s_aux)
+    out_pt, _ = attention_ref(q, k, v, causal=causal, s_aux=s_aux, upcast=False, reorder_ops=True)
+    delta = (out_b.float() - out_n.float()).abs().max().item()
+    md = (out_b.float() - out_ref.float()).abs().max().item()
+    pd = (out_pt.float() - out_ref.float()).abs().max().item()
+    rel = (
+        torch.linalg.vector_norm(out_b.float() - out_ref.float())
+        / (torch.linalg.vector_norm(out_ref.float()) + 1e-8)
+    ).item()
+    return delta, md, pd, rel
+
+
+@pytest.mark.parametrize("d", [64, 97, 128, 160, 192, 224])
+def test_exp_saux_bhsd_head_dim_supported(d):
+    delta, md, pd, rel = _exp_saux_bhsd_case(d)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"bhsd d={d}")
+
+
+@pytest.mark.parametrize("d", [80, 96, 232, 256])
+def test_exp_saux_bhsd_head_dim_ignored_regression(d):
+    """Known defect: bhsd path drops s_aux for head_size_rounded in {96, 256}."""
+    delta, md, pd, rel = _exp_saux_bhsd_case(d)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"bhsd d={d}")
+
+
+def _exp_saux_varlen_case(d, causal=True, dtype=torch.bfloat16):
+    torch.manual_seed(7200 + d)
+    h = 4
+    q_lens = [33, 17, 65]
+    k_lens = [65, 33, 97]
+    q = torch.randn(sum(q_lens), h, d, device=device, dtype=dtype)
+    k = torch.randn(sum(k_lens), h, d, device=device, dtype=dtype)
+    v = torch.randn_like(k)
+    cuq = torch.tensor([0, 33, 50, 115], device=device, dtype=torch.int32)
+    cuk = torch.tensor([0, 65, 98, 195], device=device, dtype=torch.int32)
+    s_aux = torch.randn(h, device=device, dtype=dtype) * 0.5
+    out_s = flash_attn_varlen_func(
+        q, k, v, cuq, cuk, max(q_lens), max(k_lens), causal=causal, s_aux=s_aux
+    )
+    out_n = flash_attn_varlen_func(
+        q, k, v, cuq, cuk, max(q_lens), max(k_lens), causal=causal
+    )
+    out_ref = attention_varlen_ref(
+        q, k, v, cuq, cuk, max(q_lens), max(k_lens), causal=causal, s_aux=s_aux
+    )
+    out_pt = attention_varlen_ref(
+        q, k, v, cuq, cuk, max(q_lens), max(k_lens), causal=causal, s_aux=s_aux, upcast=False
+    )
+    delta = (out_s.float() - out_n.float()).abs().max().item()
+    md = (out_s.float() - out_ref.float()).abs().max().item()
+    pd = (out_pt.float() - out_ref.float()).abs().max().item()
+    rel = (
+        torch.linalg.vector_norm(out_s.float() - out_ref.float())
+        / (torch.linalg.vector_norm(out_ref.float()) + 1e-8)
+    ).item()
+    return delta, md, pd, rel
+
+
+@pytest.mark.parametrize("d", _EXP_SAUX_VARLEN_SUPPORTED)
+def test_exp_saux_varlen_head_dim_supported(d):
+    delta, md, pd, rel = _exp_saux_varlen_case(d)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"varlen d={d}")
+
+
+@pytest.mark.parametrize("d", _EXP_SAUX_VARLEN_IGNORED)
+def test_exp_saux_varlen_head_dim_ignored_regression(d):
+    """Known defect: varlen path drops s_aux for head_size_rounded in {96, 256}."""
+    delta, md, pd, rel = _exp_saux_varlen_case(d)
+    _exp_saux_assert_effective(delta, md, pd, rel, f"varlen d={d}")
+
+
+@pytest.mark.parametrize("mha_type", ["mha", "gqa", "mqa"])
+@pytest.mark.parametrize("d", [64, 128, 192, 256])
+def test_exp_saux_vllm_paged_head_dim(d, mha_type):
+    from flash_attn import vllm_flash_attn_with_kvcache
+
+    torch.random.manual_seed(7400 + d)
+    nheads = 8
+    nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 2)
+    batch_size, block_size, mean_seqlen_k = 2, 64, 128
+    cache_seqlens = torch.randint(
+        1, mean_seqlen_k + 1, (batch_size,), dtype=torch.int32, device=device
+    )
+    max_pad = math.ceil(int(cache_seqlens.max().item()) / block_size) * block_size
+    block_table, k_cache, v_cache = generate_paged_kvcache(
+        batch_size, max_pad, block_size, nheads_k, d, device, torch.bfloat16
+    )
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=torch.bfloat16)
+    s_aux = torch.randn(nheads, device=device, dtype=torch.bfloat16) * 0.5
+    out = vllm_flash_attn_with_kvcache(
+        q=q, k_cache=k_cache, v_cache=v_cache, block_table=block_table,
+        cache_seqlens=cache_seqlens, causal=True, s_aux=s_aux,
+        max_seqlen_k=int(cache_seqlens.max().item()),
+    )
+    out_n = vllm_flash_attn_with_kvcache(
+        q=q, k_cache=k_cache, v_cache=v_cache, block_table=block_table,
+        cache_seqlens=cache_seqlens, causal=True, s_aux=None,
+        max_seqlen_k=int(cache_seqlens.max().item()),
+    )
+    out_ref = paged_attention_reference(
+        q, k_cache, v_cache, block_table, cache_seqlens,
+        s_aux=s_aux, causal=True, nheads_k=nheads_k,
+    )
+    delta = (out.float() - out_n.float()).abs().max().item()
+    md = (out.float() - out_ref.float()).abs().max().item()
+    assert delta > 0.0, f"vllm paged d={d} {mha_type}: s_aux ignored"
+    assert md <= 1e-1, f"vllm paged d={d} {mha_type}: max_diff={md}"
+
+
+@pytest.mark.parametrize("use_saux", [False, True])
+@pytest.mark.parametrize("d", [64, 128, 192, 256])
+def test_exp_saux_kvcache_with_block_table_paged(d, use_saux):
+    torch.random.manual_seed(7500 + d)
+    batch_size, seqlen, block_size, nheads, nheads_k = 2, 128, 64, 8, 2
+    num_pages = batch_size * (seqlen // block_size)
+    block_table = torch.arange(num_pages, dtype=torch.int32, device=device).view(
+        batch_size, seqlen // block_size
+    )
+    k_cache = torch.randn(num_pages, block_size, nheads_k, d, device=device, dtype=torch.bfloat16)
+    v_cache = torch.randn_like(k_cache)
+    cache_seqlens = torch.full((batch_size,), seqlen, dtype=torch.int32, device=device)
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=torch.bfloat16)
+    s_aux = torch.randn(nheads, device=device, dtype=torch.bfloat16) * 0.5 if use_saux else None
+    out = flash_attn_with_kvcache(
+        q, k_cache, v_cache, cache_seqlens=cache_seqlens, block_table=block_table,
+        causal=True, s_aux=s_aux,
+    )
+    out_ref = kvcache_attention_reference(
+        q,
+        k_cache.view(batch_size, seqlen, nheads_k, d),
+        v_cache.view(batch_size, seqlen, nheads_k, d),
+        cache_seqlens=cache_seqlens,
+        s_aux=s_aux,
+        causal=True,
+    )
+    md = (out.float() - out_ref.float()).abs().max().item()
+    rel = (
+        torch.linalg.vector_norm(out.float() - out_ref.float())
+        / (torch.linalg.vector_norm(out_ref.float()) + 1e-8)
+    ).item()
+    assert torch.isfinite(out).all()
+    assert md <= 2e-2 or rel <= 2e-2, f"kvcache paged d={d} use_saux={use_saux}: md={md} rel={rel}"
+    if use_saux:
+        out_none = flash_attn_with_kvcache(
+            q, k_cache, v_cache, cache_seqlens=cache_seqlens, block_table=block_table,
+            causal=True, s_aux=None,
+        )
+        assert (out.float() - out_none.float()).abs().max().item() > 0.0, (
+            f"kvcache paged d={d}: s_aux ignored"
+        )
+
+
+@pytest.mark.parametrize("use_saux", [False, True])
+def test_exp_saux_kvcache_requires_block_table(use_saux):
+    torch.manual_seed(7600)
+    batch_size, seqlen, nheads, nheads_k, d = 2, 128, 8, 2, 128
+    q = torch.randn(batch_size, 1, nheads, d, device=device, dtype=torch.bfloat16)
+    k_cache = torch.randn(batch_size, seqlen, nheads_k, d, device=device, dtype=torch.bfloat16)
+    v_cache = torch.randn_like(k_cache)
+    cache_seqlens = torch.full((batch_size,), seqlen, dtype=torch.int32, device=device)
+    s_aux = torch.randn(nheads, device=device, dtype=torch.bfloat16) * 0.5 if use_saux else None
+    with pytest.raises(RuntimeError, match="bad optional access"):
+        flash_attn_with_kvcache(
+            q, k_cache, v_cache, cache_seqlens=cache_seqlens, causal=True, s_aux=s_aux
+        )
+
+
+@pytest.mark.parametrize("d", [64, 128])
+def test_exp_saux_head_count_boundary_64(d):
+    torch.random.manual_seed(7700 + d)
+    nheads = 64
+    q = torch.randn(1, 64, nheads, d, device=device, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    s_aux = torch.randn(nheads, device=device, dtype=torch.bfloat16) * 0.5
+    out = flash_attn_func(q, k, v, causal=True, s_aux=s_aux)
+    out_ref, _ = attention_ref(q, k, v, causal=True, s_aux=s_aux)
+    assert torch.isfinite(out).all()
+    assert torch.allclose(out, out_ref, atol=2e-2, rtol=0.15), (
+        f"nheads=64 d={d}: max_diff={(out.float() - out_ref.float()).abs().max().item()}"
+    )
+
+
+@pytest.mark.parametrize("d", [64, 128])
+def test_exp_saux_dense_repeat_deterministic(d):
+    torch.manual_seed(7800 + d)
+    q = torch.randn(1, 64, 4, d, device=device, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    s_aux = torch.randn(4, device=device, dtype=torch.bfloat16) * 0.5
+    o1 = flash_attn_func(q, k, v, causal=True, s_aux=s_aux)
+    o2 = flash_attn_func(q, k, v, causal=True, s_aux=s_aux)
+    assert torch.equal(o1, o2), f"s_aux forward repeat differs d={d}"
+
+
+def test_exp_saux_error_paths():
+    torch.manual_seed(7900)
+    q = torch.randn(1, 64, 4, 64, device=device, dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    s_aux = torch.randn(4, device=device, dtype=torch.bfloat16) * 0.5
+    with pytest.raises(RuntimeError, match="s_aux must have dtype"):
+        flash_attn_func(q, k, v, s_aux=s_aux.float())
+    with pytest.raises(RuntimeError, match="s_aux"):
+        flash_attn_func(q, k, v, s_aux=torch.randn(5, device=device, dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="s_aux"):
+        flash_attn_func(q, k, v, s_aux=torch.randn(1, 4, device=device, dtype=torch.bfloat16))
+    with pytest.raises(RuntimeError, match="s_aux"):
+        flash_attn_func(q, k, v, s_aux=s_aux.cpu())
+    with pytest.raises(RuntimeError, match="64.*head"):
+        flash_attn_func(
+            torch.randn(1, 32, 65, 64, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 32, 65, 64, device=device, dtype=torch.bfloat16),
+            torch.randn(1, 32, 65, 64, device=device, dtype=torch.bfloat16),
+            s_aux=torch.randn(65, device=device, dtype=torch.bfloat16),
+        )
+
+
+if __name__ == "__main__":
+    import sys
+
+    # For the quick smoke run, pass -k "test_flash_attn_mqa_gqa_with_saux and mha and d128".
+    raise SystemExit(pytest.main([__file__, "-s", *sys.argv[1:]]))

@@ -4,10 +4,10 @@ name: FlashAttention CI
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, dev]
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_target:
-    branches: [main]
+    branches: [main, dev]
     types: [labeled]
   workflow_dispatch:
 

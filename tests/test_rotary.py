@@ -54,12 +54,18 @@ def index_cos_sin(cos, sin, seqlen_offsets, seqlen):
 # @pytest.mark.parametrize('interleaved', [True])
 @pytest.mark.parametrize("inplace", [False, True])
 # @pytest.mark.parametrize('inplace', [False])
-def test_rotary_emb_func(inplace, interleaved, rotary_fraction, seqlen_offsets_type, dtype):
+@pytest.mark.parametrize("batch_size,nheads,seqlen,headdim", [
+    (32, 4, 217, 128),
+    pytest.param(1, 4, 63, 40, id="size_ext-b1-h4-s63-d40"),
+    pytest.param(6, 4, 196, 48, id="size_ext-b6-h4-s196-d48"),
+    pytest.param(2, 8, 257, 96, id="size_ext-b2-h8-s257-d96"),
+    pytest.param(64, 3, 17, 80, id="size_ext_more-b64-h3-s17-d80"),
+])
+def test_rotary_emb_func(
+    inplace, interleaved, rotary_fraction, seqlen_offsets_type, dtype,
+    batch_size, nheads, seqlen, headdim,
+):
     rtol = 1e-3
-    batch_size = 32
-    nheads = 4
-    seqlen = 217
-    headdim = 128
     device = "cuda"
     rotary_dim = int(rotary_fraction * headdim)
     torch.manual_seed(42)
@@ -103,12 +109,18 @@ def test_rotary_emb_func(inplace, interleaved, rotary_fraction, seqlen_offsets_t
 # @pytest.mark.parametrize('rotary_fraction', [1.0])
 @pytest.mark.parametrize("interleaved", [False, True])
 # @pytest.mark.parametrize('interleaved', [False])
-def test_rotary_emb_qkv(interleaved, rotary_fraction, seqlen_offsets_type, dtype):
+@pytest.mark.parametrize("batch_size,nheads,seqlen,headdim", [
+    (32, 4, 512, 128),
+    pytest.param(2, 4, 64, 48, id="size_ext-b2-h4-s64-d48"),
+    pytest.param(3, 8, 129, 56, id="size_ext-b3-h8-s129-d56"),
+    pytest.param(1, 2, 513, 128, id="size_ext-b1-h2-s513-d128"),
+    pytest.param(1, 6, 1023, 112, id="size_ext_more-b1-h6-s1023-d112"),
+])
+def test_rotary_emb_qkv(
+    interleaved, rotary_fraction, seqlen_offsets_type, dtype,
+    batch_size, nheads, seqlen, headdim,
+):
     rtol = 1e-3
-    batch_size = 32
-    nheads = 4
-    seqlen = 512
-    headdim = 128
     device = "cuda"
     rotary_dim = int(rotary_fraction * headdim)
     torch.manual_seed(42)
@@ -154,12 +166,18 @@ def test_rotary_emb_qkv(interleaved, rotary_fraction, seqlen_offsets_type, dtype
 # @pytest.mark.parametrize('rotary_fraction', [1.0])
 @pytest.mark.parametrize("interleaved", [False, True])
 # @pytest.mark.parametrize('interleaved', [False])
-def test_rotary_emb_kv(interleaved, rotary_fraction, seqlen_offsets_type, dtype):
+@pytest.mark.parametrize("batch_size,nheads,seqlen,headdim", [
+    (32, 4, 781, 64),
+    pytest.param(3, 4, 65, 48, id="size_ext-b3-h4-s65-d48"),
+    pytest.param(1, 8, 127, 64, id="size_ext-b1-h8-s127-d64"),
+    pytest.param(2, 2, 511, 96, id="size_ext-b2-h2-s511-d96"),
+    pytest.param(2, 12, 33, 160, id="size_ext_more-b2-h12-s33-d160"),
+])
+def test_rotary_emb_kv(
+    interleaved, rotary_fraction, seqlen_offsets_type, dtype,
+    batch_size, nheads, seqlen, headdim,
+):
     rtol = 1e-3
-    batch_size = 32
-    nheads = 4
-    seqlen = 781
-    headdim = 64
     device = "cuda"
     rotary_dim = int(rotary_fraction * headdim)
     torch.manual_seed(42)
@@ -202,12 +220,18 @@ def test_rotary_emb_kv(interleaved, rotary_fraction, seqlen_offsets_type, dtype)
 # @pytest.mark.parametrize("interleaved", [True])
 @pytest.mark.parametrize("inplace", [False, True])
 # @pytest.mark.parametrize("inplace", [False])
-def test_rotary_emb_varlen_func(inplace, interleaved, rotary_fraction, seqlen_offsets_type, dtype):
+@pytest.mark.parametrize("batch_size,nheads,seqlen,headdim", [
+    (32, 4, 217, 128),
+    pytest.param(7, 4, 33, 48, id="size_ext-b7-h4-s33-d48"),
+    pytest.param(4, 8, 128, 64, id="size_ext-b4-h8-s128-d64"),
+    pytest.param(2, 2, 1025, 128, id="size_ext-b2-h2-s1025-d128"),
+    pytest.param(16, 3, 257, 48, id="size_ext_more-b16-h3-s257-d48"),
+])
+def test_rotary_emb_varlen_func(
+    inplace, interleaved, rotary_fraction, seqlen_offsets_type, dtype,
+    batch_size, nheads, seqlen, headdim,
+):
     rtol = 1e-3
-    batch_size = 32
-    nheads = 4
-    seqlen = 217
-    headdim = 128
     device = "cuda"
     rotary_dim = int(rotary_fraction * headdim)
     torch.manual_seed(42)
@@ -252,4 +276,3 @@ def test_rotary_emb_varlen_func(inplace, interleaved, rotary_fraction, seqlen_of
     assert torch.allclose(out, out_pt, rtol=rtol, atol=2 * atol)
     atol = ((x_pt.grad + 0.3 - 0.3) - x_pt.grad).abs().max().item()
     assert torch.allclose(x_grad, x_pt.grad, rtol=rtol, atol=2 * atol)
-

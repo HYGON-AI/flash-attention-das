@@ -5,14 +5,68 @@ import torch
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_prefill_fp8_running_max_between_tiles(monkeypatch):
+@pytest.mark.parametrize("groups,heads,region_size,slots", [
+    (1, 1, 1, 1), (1, 8, 4, 7), (1, 16, 8, 8),
+    (2, 6, 7, 15), (2, 8, 8, 16), (2, 16, 9, 17),
+    (3, 12, 15, 31), (3, 24, 16, 32), (3, 48, 17, 33),
+    (4, 32, 8, 63), (4, 64, 8, 64), (4, 64, 8, 65),
+    (8, 64, 4, 127), (8, 128, 4, 128), (8, 64, 4, 129),
+    (4, 64, 8, 255), (4, 64, 8, 256), (4, 64, 8, 257),
+    (1, 4, 64, 3), (2, 4, 127, 2),
+])
+def test_prefill_fp8_size_ext_axes(groups, heads, region_size, slots):
+    """Test the public FP8 path, including empty rows and a partial last region."""
+    from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
+
+    rows, dim = 3, 192
+    device = "cuda"
+    q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device=device)
+    q[..., 0] = torch.arange(heads, device=device) % 16
+    tokens = slots * region_size
+    k = torch.zeros((tokens, groups, dim), dtype=torch.bfloat16, device=device)
+    k[..., 0] = 1
+    # Uniform logits make each output a mean over exactly the selected tokens.
+    # Distinct values per KV group expose head-to-group mapping mistakes.
+    values = torch.arange(tokens, device=device)[:, None] % 5
+    values = values + torch.arange(groups, device=device)[None, :]
+    v = values[:, :, None].expand(-1, -1, dim).to(torch.float8_e4m3fn).contiguous()
+    packed = torch.full((groups, rows, slots), -1, dtype=torch.int32, device=device)
+    counts = torch.zeros((groups, rows), dtype=torch.int32, device=device)
+    ids = torch.arange(slots, dtype=torch.int32, device=device)
+    tail = max(1, region_size // 2)
+    packed[:, 1] = (region_size << 24) | ids
+    packed[:, 1, -1] = (tail << 24) | (slots - 1)
+    counts[:, 1] = slots
+    packed[:, 2, 0] = (1 << 24) | (slots - 1)
+    counts[:, 2] = 1
+    out, lse = fa_sparse_attention_prefill_fp8(
+        q, k.to(torch.float8_e4m3fn), v, packed.flatten(0, 1), counts.flatten(),
+        num_kv_groups=groups, region_size=region_size,
+    )
+    assert not out[0].count_nonzero() and torch.isneginf(lse[0]).all()
+    last = (slots - 1) * region_size
+    for row, start, stop in ((1, 0, last + tail), (2, last, last + 1)):
+        expected = v[start:stop].float().mean(0).repeat_interleave(heads // groups, dim=0)
+        expected_lse = q[row, :, 0].float() / math.sqrt(dim) + math.log(stop - start)
+        torch.testing.assert_close(out[row].float(), expected, atol=0.02, rtol=0.01)
+        torch.testing.assert_close(lse[row], expected_lse, atol=0.001, rtol=0.001)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("rows", [
+    4096,
+    pytest.param(4095, id="size_ext-r4095"),
+    pytest.param(4097, id="size_ext-r4097"),
+    pytest.param(8192, id="size_ext-r8192"),
+])
+def test_prefill_fp8_running_max_between_tiles(monkeypatch, rows):
     monkeypatch.setenv("FLASH_ATTENTION_REGION_NATIVE_FP8", "1")
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
         pytest.skip("requires the gfx938 native FP8 prefill path")
 
-    rows, groups, heads, dim = 4096, 4, 64, 192
+    groups, heads, dim = 4, 64, 192
     regions, region_size = 64, 8
     device = "cuda"
     q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device=device)
@@ -52,23 +106,35 @@ def test_prefill_fp8_running_max_between_tiles(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_prefill_fp8_scaled_cancellation_matches_narrow_reduction(monkeypatch):
+@pytest.mark.parametrize("rows", [
+    4096,
+    pytest.param(4095, id="size_ext-r4095"),
+    pytest.param(4097, id="size_ext-r4097"),
+    pytest.param(8192, id="size_ext-r8192"),
+])
+@pytest.mark.parametrize("active", [
+    192,
+    pytest.param(128, id="size_ext_more-regions128"),
+    pytest.param(160, id="size_ext_more-regions160"),
+    pytest.param(224, id="size_ext_more-regions224"),
+    pytest.param(256, id="size_ext_more-regions256"),
+])
+def test_prefill_fp8_scaled_cancellation_matches_narrow_reduction(monkeypatch, rows, active):
     monkeypatch.setenv("FLASH_ATTENTION_REGION_NATIVE_FP8", "1")
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
         pytest.skip("requires the gfx938 native FP8 prefill path")
 
-    rows, groups, heads, dim, slots = 4096, 4, 64, 192, 256
+    groups, heads, dim, slots = 4, 64, 192, 256
     q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device="cuda")
-    kv = torch.zeros((192 * 8, groups, 2, dim), dtype=torch.float8_e4m3fn, device="cuda")
+    kv = torch.zeros((active * 8, groups, 2, dim), dtype=torch.float8_e4m3fn, device="cuda")
     k, v = kv.unbind(2)
     v[:256, 0] = 256
     v[-256:, 0] = -256
     v[256:-256:16, 0] = 2 ** -8
     packed = torch.full((groups, rows, slots), -1, dtype=torch.int32, device="cuda")
     counts = torch.zeros((groups, rows), dtype=torch.int32, device="cuda")
-    active = 192
     ids = (8 << 24) | torch.arange(active, dtype=torch.int32, device="cuda")
     packed[:, ::rows // 4, :active] = ids
     counts[:, ::rows // 4] = active
@@ -87,14 +153,20 @@ def test_prefill_fp8_scaled_cancellation_matches_narrow_reduction(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
-def test_prefill_fp8_unordered_window_replay(monkeypatch):
+@pytest.mark.parametrize("rows", [
+    4100,
+    pytest.param(4097, id="size_ext-r4097"),
+    pytest.param(8191, id="size_ext-r8191"),
+    pytest.param(8193, id="size_ext-r8193"),
+])
+def test_prefill_fp8_unordered_window_replay(monkeypatch, rows):
     monkeypatch.setenv("FLASH_ATTENTION_REGION_NATIVE_FP8", "1")
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
         pytest.skip("requires the gfx938 native FP8 prefill path")
 
-    rows, groups, heads, dim, slots = 4100, 4, 64, 192, 256
+    groups, heads, dim, slots = 4, 64, 192, 256
     q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device="cuda")
     kv = torch.zeros((2048 * 8, groups, 2, dim), dtype=torch.float8_e4m3fn, device="cuda")
     k, v = kv.unbind(2)

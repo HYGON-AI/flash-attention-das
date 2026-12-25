@@ -1,6 +1,7 @@
 """Cross-repository FA API tests. Run pytest -v tests/test_fa_api_gaps.py."""
 import math
 from importlib.metadata import version
+from itertools import accumulate
 
 import pytest
 import torch
@@ -46,6 +47,63 @@ def check(out, expected):
     assert (out.float() - expected).norm() <= 0.025 * expected.norm() + 1e-6
 
 
+
+SIZE_HEAD_DIMS = (
+    16, 32, 40, 48, 56, 59, 64, 72, 80, 96, 104, 111, 112, 120, 128, 160, 192,
+    224, 232, 239, 240, 248, 256,
+)
+SIZE_SEQ_LENS = (1, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 196, 255, 256, 257, 392)
+SIZE_HEADS = ((1, 1), (2, 2), (4, 4), (8, 8), (8, 4), (8, 2), (8, 1), (16, 4))
+SIZE_QK_PAIRS = (
+    (1, 239), (3, 799), (113, 203), (128, 217), (113, 211), (108, 256),
+    (127, 512), (127, 513), (256, 512), (512, 256), (1024, 1024),
+)
+SIZE_RAGGED = (
+    ((1, 17, 65), (1, 17, 65)),
+    ((1, 31, 127), (7, 64, 129)),
+    ((33, 65, 129), (31, 64, 127)),
+    ((1, 63, 196), (129, 33, 392)),
+)
+PACKED_SIZE_PAIRS = ((1, 128), (257, 80), (513, 64)) + tuple(
+    (SIZE_SEQ_LENS[i % len(SIZE_SEQ_LENS)], SIZE_HEAD_DIMS[(i * 3) % len(SIZE_HEAD_DIMS)])
+    for i in range(len(SIZE_SEQ_LENS))
+)
+
+
+def attention_gqa(q, k, v, causal=False):
+    group = q.size(1) // k.size(1)
+    if group > 1:
+        k = k.repeat_interleave(group, dim=1)
+        v = v.repeat_interleave(group, dim=1)
+    if not causal:
+        return attention(q, k, v, causal=False)
+    # Bottom-right causal mask; fully masked rows (q_len > k_len) produce zeros.
+    qf, kf, vf = (x.float().transpose(0, 1) for x in (q, k, v))
+    scores = qf @ kf.transpose(-1, -2) / math.sqrt(qf.size(-1))
+    visible = torch.ones_like(scores, dtype=torch.bool).tril(kf.size(1) - qf.size(1))
+    scores = scores.masked_fill(~visible, -torch.inf)
+    rows = visible.any(-1, keepdim=True)
+    weights = scores.masked_fill(~rows, 0).softmax(-1).masked_fill(~visible, 0)
+    return (weights @ vf).transpose(0, 1), scores.logsumexp(-1)
+
+
+def _ragged_size_cases():
+    cases = []
+    for i, (q_lengths, k_lengths) in enumerate(SIZE_RAGGED):
+        hq, hkv = SIZE_HEADS[(i + 2) % len(SIZE_HEADS)]
+        cases.append((
+            q_lengths, k_lengths, hq, hkv,
+            SIZE_HEAD_DIMS[(i * 4 + 2) % len(SIZE_HEAD_DIMS)],
+        ))
+    for i, (q_len, k_len) in enumerate(SIZE_QK_PAIRS):
+        hq, hkv = SIZE_HEADS[i % len(SIZE_HEADS)]
+        cases.append((
+            (q_len,), (k_len,), hq, hkv,
+            SIZE_HEAD_DIMS[(i * 5) % len(SIZE_HEAD_DIMS)],
+        ))
+    return tuple(cases)
+
+
 @pytest.mark.parametrize("entry,options", [
     pytest.param("hg_flash_attn_varlen_func", {}, id="hg"),
     pytest.param("vllm_flash_attn_varlen_func", {}, id="vllm_default"),
@@ -66,7 +124,7 @@ def test_ragged_cross_attention(fa, rand, entry, options, causal):
 
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("valid", [1, 7, 8])
+@pytest.mark.parametrize("valid", [1, 2, 3, 7, 8])
 def test_sparse_region(fa, rand, phase, fp8, valid, monkeypatch):
     if fp8:
         # Keep FP8 KV storage and use BF16 math for this precision check.
@@ -99,12 +157,16 @@ def test_sparse_region(fa, rand, phase, fp8, valid, monkeypatch):
 
 
 @pytest.mark.parametrize("fp8", [False, True], ids=["bf16", "fp8"])
-@pytest.mark.parametrize("size", [63, 64, 65])
+@pytest.mark.parametrize("size", [1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65,
+                                  127, 128, 129, 196, 255, 256])
 def test_sparse_paged_request_isolation(fa, rand, fp8, size):
     q = rand(2, 4, 256)
-    k, v = rand(4, 64, 1, 256), rand(4, 64, 1, 256)
+    # Keep the two requests disjoint even when a row spans more than two pages.
+    pages = [[3, 1], [2, 0]] if size <= 128 else [[3, 1, 7, 5], [2, 0, 6, 4]]
+    num_pages = 2 * len(pages[0])
+    k, v = rand(num_pages, 64, 1, 256), rand(num_pages, 64, 1, 256)
     indices = torch.arange(size, device="cuda", dtype=torch.int32).repeat(2, 1)
-    table, req = ints([[3, 1], [2, 0]]), ints([0, 1])
+    table, req = ints(pages), ints([0, 1])
     options = {}
     fn = fa.sparse_gqa_paged_attn_func
     if fp8:
@@ -113,12 +175,12 @@ def test_sparse_paged_request_isolation(fa, rand, fp8, size):
         scale = torch.ones(1, device="cuda")
         options.update(k_scale=scale, v_scale=scale)
     out = fn(q, k, v, indices, table, req, **options)
-    for row, pages in enumerate(([3, 1], [2, 0])):
-        keys, values = [x.float()[pages].reshape(128, 256)[:size] for x in (k, v)]
+    for row, row_pages in enumerate(pages):
+        keys, values = [x.float()[row_pages].reshape(-1, 256)[:size] for x in (k, v)]
         check(out[row], (q[row].float() @ keys.T / 16).softmax(-1) @ values)
 
 
-@pytest.mark.parametrize("length,dim", [(1, 128), (257, 80), (513, 64)])
+@pytest.mark.parametrize("length,dim", PACKED_SIZE_PAIRS)
 @pytest.mark.parametrize("packed", ["kv", "qkv"])
 def test_packed_training_gradients(fa, rand, length, dim, packed):
     # Same logical values in two public packing formats, including a one-token row.
@@ -138,3 +200,29 @@ def test_packed_training_gradients(fa, rand, length, dim, packed):
             torch.testing.assert_close(result[0].float(), expected, atol=1e-5, rtol=0)
         else:
             check(result[0], expected)
+
+
+# ---------------------------------------------------------------------------
+# Size coverage
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("q_lengths,k_lengths,hq,hkv,dim", _ragged_size_cases())
+def test_ragged_cross_attention_sizes(fa, rand, q_lengths, k_lengths, hq, hkv, dim, causal):
+    total_q, total_k = sum(q_lengths), sum(k_lengths)
+    q = rand(total_q, hq, dim)
+    k = rand(total_k, hkv, dim)
+    v = rand(total_k, hkv, dim)
+    out = fa.flash_attn_varlen_func(
+        q, k, v,
+        cu_seqlens_q=ints([0, *accumulate(q_lengths)]),
+        cu_seqlens_k=ints([0, *accumulate(k_lengths)]),
+        max_seqlen_q=max(q_lengths), max_seqlen_k=max(k_lengths), causal=causal,
+    )
+    refs = []
+    oq = ok = 0
+    for lq, lk in zip(q_lengths, k_lengths):
+        refs.append(attention_gqa(q[oq:oq + lq], k[ok:ok + lk], v[ok:ok + lk], causal)[0])
+        oq += lq
+        ok += lk
+    check(out, torch.cat(refs))

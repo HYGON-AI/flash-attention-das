@@ -2113,6 +2113,86 @@ def test_attnmask_dropout_backward(
 
 
 # ============================================================================
+# BF16 LSE/Backward & Varlen seqused_k coverage additions
+# ============================================================================
+
+@pytest.mark.parametrize("headdim", [64, 128])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("seqlen_q,seqlen_k", [(128, 128), (128, 256), (256, 128)])
+def test_attnmask_bf16_lse_and_backward(headdim: int, causal: bool, seqlen_q: int, seqlen_k: int, device: str):
+    """Cover BF16 forward, LSE, and backward for explicit attention masks."""
+    torch.manual_seed(42)
+    dtype = torch.bfloat16
+    batch_size, nheads = 2, 4
+    q = torch.randn(batch_size, seqlen_q, nheads, headdim, dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn(batch_size, seqlen_k, nheads, headdim, dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn(batch_size, seqlen_k, nheads, headdim, dtype=dtype, device=device, requires_grad=True)
+    attn_mask = generate_random_mask(batch_size, nheads, seqlen_q, seqlen_k, device=device)
+    dout = torch.randn(batch_size, seqlen_q, nheads, headdim, dtype=dtype, device=device)
+
+    out_flash, lse_flash, _ = flash_attn_with_mask_func(
+        q, k, v, attn_mask, causal=causal, return_attn_probs=True
+    )
+    dq_flash, dk_flash, dv_flash = torch.autograd.grad(out_flash, (q, k, v), dout)
+
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    v_ref = v.detach().clone().requires_grad_(True)
+    out_ref, lse_ref = attention_ref_with_mask(
+        q_ref, k_ref, v_ref, attn_mask, causal=causal, upcast=True, return_lse=True
+    )
+    dq_ref, dk_ref, dv_ref = torch.autograd.grad(out_ref, (q_ref, k_ref, v_ref), dout)
+
+    valid = torch.isfinite(lse_ref)
+    if valid.any():
+        assert (lse_flash[valid] - lse_ref[valid]).abs().max().item() <= 0.05
+    for name, got, ref in (
+        ("out", out_flash, out_ref), ("dQ", dq_flash, dq_ref),
+        ("dK", dk_flash, dk_ref), ("dV", dv_flash, dv_ref),
+    ):
+        assert torch.isfinite(got).all(), f"{name} non-finite"
+        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-8)
+        assert rel <= (0.03 if name == "out" else 0.08), f"{name} rel_l2={rel.item():.4g}"
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("headdim", [64, 128])
+def test_attnmask_varlen_seqused_k_perturbed_tail(dtype: torch.dtype, headdim: int, device: str):
+    """Ensure seqused_k bounds varlen mask attention and zeroes masked K/V gradients."""
+    torch.manual_seed(1234)
+    lengths, used = (64, 64), (31, 63)
+    cu = torch.tensor([0, 64, 128], device=device, dtype=torch.int32)
+    used_gpu = torch.tensor(used, device=device, dtype=torch.int32)
+    valid = torch.arange(64, device=device)[None, :] < used_gpu[:, None]
+    q0 = torch.randn(128, 4, headdim, dtype=dtype, device=device)
+    k0 = torch.randn(128, 4, headdim, dtype=dtype, device=device)
+    v0 = torch.randn(128, 4, headdim, dtype=dtype, device=device)
+    dout = torch.randn_like(q0)
+
+    q_exp, k_exp, v_exp = (x.clone().requires_grad_(True) for x in (q0, k0, v0))
+    mask_exp = torch.ones((2, 4, 64, 64), device=device, dtype=torch.bool) & valid[:, None, None, :]
+    out_exp = flash_attn_varlen_with_mask_func(q_exp, k_exp, v_exp, mask_exp, cu, cu, 64, 64, zero_tensors=True)
+    dq_exp, dk_exp, dv_exp = torch.autograd.grad(out_exp, (q_exp, k_exp, v_exp), dout)
+
+    q_pt, k_pt, v_pt = (x.clone().requires_grad_(True) for x in (q0, k0, v0))
+    with torch.no_grad():
+        k_pt[~valid.flatten()] += 2
+        v_pt[~valid.flatten()] -= 3
+    mask_all = torch.ones((2, 4, 64, 64), device=device, dtype=torch.bool)
+    out_pt = flash_attn_varlen_with_mask_func(
+        q_pt, k_pt, v_pt, mask_all, cu, cu, 64, 64, seqused_k=used_gpu, zero_tensors=True
+    )
+    dq_pt, dk_pt, dv_pt = torch.autograd.grad(out_pt, (q_pt, k_pt, v_pt), dout)
+
+    for name, a, b in (("out", out_pt, out_exp), ("dQ", dq_pt, dq_exp), ("dK", dk_pt, dk_exp), ("dV", dv_pt, dv_exp)):
+        assert torch.isfinite(a).all(), f"{name} non-finite"
+        rel = (a.float() - b.float()).norm() / (b.float().norm() + 1e-8)
+        assert rel <= 0.05, f"{name} rel_l2={rel.item():.4g}"
+    assert dk_pt[~valid.flatten()].count_nonzero() == 0
+    assert dv_pt[~valid.flatten()].count_nonzero() == 0
+
+
+# ============================================================================
 # Main entry point
 # ============================================================================
 
