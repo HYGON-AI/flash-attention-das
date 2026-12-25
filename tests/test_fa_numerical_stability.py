@@ -135,11 +135,14 @@ def reference(q, k, v, grad, causal):
     return (out.detach(), *torch.autograd.grad(out, (q, k, v), grad.double()))
 
 
-def training_step(fa, data, causal):
+def training_step(fa, data, causal, *, check_inputs=False):
     q, k, v, grad = (x.cuda() for x in data)
     inputs = tuple(x.requires_grad_() for x in (q, k, v))
     out = fa.flash_attn_func(*inputs, causal=causal)
     grads = torch.autograd.grad(out, inputs, grad)
+    if check_inputs:
+        for name, actual, saved in zip(("Q", "K", "V"), inputs, data):
+            assert torch.equal(actual.detach().cpu(), saved), f"{name} was modified in place"
     assert all(x.dtype == q.dtype for x in (out, *grads))
     return tuple(x.detach().cpu() for x in (out, *grads))
 
@@ -219,3 +222,16 @@ def test_decode_recycled_pages(fa, length):
         scores = q.float().transpose(1, 2) @ keys.transpose(-1, -2) / math.sqrt(128)
         expected = (scores.softmax(-1) @ values).transpose(1, 2)
         check(out.cpu(), expected, f"decode step={step}", atol=0.015, rtol=0.04, relative=0.02)
+
+
+# ---------------------------------------------------------------------------
+# FP64 reference head-dim sweep (from repro_fa48.py)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("head_dim", [48, 59, 111, 128, 192, 240])
+def test_fp64_reference_head_dims(fa, head_dim):
+    data = cpu_inputs((1, 65, 2, head_dim), torch.bfloat16, seed=2000 + head_dim)
+    ref = reference(*data, causal=True)
+    actual = training_step(fa, data, causal=True, check_inputs=True)
+    for name, value, target in zip(("O", "dQ", "dK", "dV"), actual, ref):
+        check(value, target, f"fp64_d{head_dim}_{name}", atol=0.05, rtol=0.06, relative=0.05)

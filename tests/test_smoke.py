@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""FlashAttention smoke test: forward and backward on three attention shapes.
+"""FlashAttention smoke test: forward and backward on small attention shapes.
 
 Packaged as a standalone accuracy script (not pytest) so a broken wheel is
 reported in seconds instead of after the full correctness suite.  Exactly one
@@ -27,6 +27,33 @@ CASES = (
     ("mha_noncausal", dict(sq=8, sk=8, hq=4, hkv=4, d=32)),
     ("gqa_causal", dict(sq=7, sk=11, hq=4, hkv=2, d=32, causal=True)),
     ("gqa_local", dict(sq=9, sk=13, hq=4, hkv=2, d=32, window=(3, 1))),
+    ("mha_d40", dict(batch=1, sq=31, sk=33, hq=2, hkv=2, d=40)),
+    ("mha_d48", dict(batch=6, sq=196, sk=392, hq=4, hkv=4, d=48)),
+    ("gqa_causal_d48", dict(sq=113, sk=203, hq=8, hkv=2, d=48, causal=True)),
+    ("gqa_local_d56", dict(sq=63, sk=65, hq=8, hkv=4, d=56, window=(3, 1))),
+    ("mha_d64", dict(batch=3, sq=129, sk=129, hq=4, hkv=4, d=64)),
+    ("gqa_causal_d96", dict(sq=128, sk=217, hq=8, hkv=1, d=96, causal=True)),
+    ("mha_d128", dict(batch=1, sq=512, sk=256, hq=2, hkv=2, d=128)),
+    ("gqa_causal_d192", dict(sq=17, sk=129, hq=4, hkv=2, d=192, causal=True)),
+    ("mha_d256", dict(batch=1, sq=64, sk=64, hq=4, hkv=4, d=256)),
+    ("mha_b64_d48", dict(batch=64, sq=17, sk=33, hq=2, hkv=2, d=48)),
+    ("gqa_6x2_d48", dict(batch=1, sq=113, sk=211, hq=6, hkv=2, d=48, causal=True)),
+    ("gqa_12x4_d80", dict(batch=1, sq=108, sk=256, hq=12, hkv=4, d=80)),
+    ("mqa_longkv_d128", dict(batch=1, sq=7, sk=8193, hq=4, hkv=1, d=128, causal=True)),
+    ("mha_reverse_d160", dict(batch=1, sq=257, sk=127, hq=3, hkv=3, d=160)),
+    # Probe head padding and sequence tile tails with small forward/backward cases.
+    ("mha_min_d16", dict(batch=1, sq=1, sk=17, hq=1, hkv=1, d=16)),
+    ("mha_d47", dict(sq=31, sk=32, hq=2, hkv=2, d=47)),
+    ("gqa_d49", dict(sq=32, sk=33, hq=4, hkv=2, d=49, causal=True)),
+    ("mha_d59", dict(sq=63, sk=64, hq=4, hkv=4, d=59)),
+    ("gqa_d63", dict(sq=64, sk=65, hq=8, hkv=2, d=63, causal=True)),
+    ("mha_d65", dict(sq=65, sk=63, hq=2, hkv=2, d=65)),
+    ("gqa_local_d111", dict(sq=127, sk=129, hq=4, hkv=2, d=111, window=(3, 1))),
+    ("mha_d127", dict(batch=1, sq=128, sk=128, hq=4, hkv=4, d=127)),
+    ("gqa_d129", dict(batch=1, sq=129, sk=255, hq=4, hkv=1, d=129, causal=True)),
+    ("mha_d191", dict(batch=1, sq=255, sk=256, hq=2, hkv=2, d=191)),
+    ("gqa_d193", dict(batch=1, sq=256, sk=257, hq=4, hkv=2, d=193, causal=True)),
+    ("mha_d255", dict(batch=1, sq=257, sk=255, hq=2, hkv=2, d=255)),
 )
 
 
@@ -54,12 +81,12 @@ def reference(q, k, v, causal=False, window=None):
     )
 
 
-def run_case(name, sq, sk, hq, hkv, d, causal=False, window=None):
+def run_case(name, sq, sk, hq, hkv, d, causal=False, window=None, batch=2):
     """比对 flash_attn_func 与参考实现的前向输出和输入梯度。"""
     torch.manual_seed(1234)
-    q = torch.randn(2, sq, hq, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
-    k = torch.randn(2, sk, hkv, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
-    v = torch.randn(2, sk, hkv, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
+    q = torch.randn(batch, sq, hq, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
+    k = torch.randn(batch, sk, hkv, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
+    v = torch.randn(batch, sk, hkv, d, device=DEVICE, dtype=DTYPE, requires_grad=True)
 
     out = flash_attn_func(
         q, k, v, 0.0,

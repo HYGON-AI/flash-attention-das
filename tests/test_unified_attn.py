@@ -1478,6 +1478,24 @@ def _expected_hg_symbol_from_env(seqlen_q):
         pytest.param("corner", 7, 4, 2049, id="corner-decode-bs7-sq4-sk2049"),
         pytest.param("corner", 64, 7, 2049, id="corner-decode-bs64-sq7-sk2049"),
         pytest.param("corner", 128, 15, 513, id="corner-decode-bs128-sq15-sk513"),
+        pytest.param("corner", 2, 63, 63, id="size_ext-corner-prefill-bs2-sq63-sk63"),
+        pytest.param("corner", 2, 64, 64, id="size_ext-corner-prefill-bs2-sq64-sk64"),
+        pytest.param("corner", 2, 65, 65, id="size_ext-corner-prefill-bs2-sq65-sk65"),
+        pytest.param("corner", 1, 113, 203, id="size_ext-corner-prefill-bs1-sq113-sk203"),
+        pytest.param("corner", 2, 128, 217, id="size_ext-corner-prefill-bs2-sq128-sk217"),
+        pytest.param("corner", 3, 129, 257, id="size_ext-corner-prefill-bs3-sq129-sk257"),
+        pytest.param("corner", 6, 196, 392, id="size_ext-corner-prefill-bs6-sq196-sk392"),
+        pytest.param("corner", 1, 256, 512, id="size_ext-corner-prefill-bs1-sq256-sk512"),
+        pytest.param("corner", 1, 1, 8191, id="size_ext-corner-decode-bs1-sq1-sk8191"),
+        pytest.param("corner", 1, 1, 8192, id="size_ext-corner-decode-bs1-sq1-sk8192"),
+        pytest.param("corner", 1, 1, 8193, id="size_ext-corner-decode-bs1-sq1-sk8193"),
+        pytest.param("corner", 3, 113, 211, id="size_ext_more-prefill-bs3-sq113-sk211"),
+        pytest.param("corner", 2, 108, 256, id="size_ext_more-prefill-bs2-sq108-sk256"),
+        pytest.param("corner", 32, 17, 257, id="size_ext_more-prefill-bs32-sq17-sk257"),
+        pytest.param("corner", 64, 1, 129, id="size_ext_more-decode-bs64-sq1-sk129"),
+        pytest.param("corner", 1, 7, 19417, id="size_ext_more-decode-bs1-sq7-sk19417"),
+        pytest.param("corner", 1, 7, 19418, id="size_ext_more-decode-bs1-sq7-sk19418"),
+        pytest.param("corner", 1, 7, 19419, id="size_ext_more-decode-bs1-sq7-sk19419"),
     ],
 )
 def test_unified_attn_2d(
@@ -1675,6 +1693,38 @@ def test_unified_attn_2d(
             "decode-sq15-sk1025-bs1", 1, 15, 1025, 64, 128, 128, False, (-1, -1), False, (1.0, 1.0, 1.0),
             torch.bfloat16, id="decode-sq15-sk1025-bs1",
         ),
+        pytest.param(
+            "size_ext-prefill-sq63-sk64-bs2", 2, 63, 64, 64, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-prefill-sq63-sk64-bs2",
+        ),
+        pytest.param(
+            "size_ext-prefill-sq64-sk65-bs2", 2, 64, 65, 64, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-prefill-sq64-sk65-bs2",
+        ),
+        pytest.param(
+            "size_ext-prefill-sq113-sk203-bs1", 1, 113, 203, 64, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-prefill-sq113-sk203-bs1",
+        ),
+        pytest.param(
+            "size_ext-prefill-sq128-sk217-bs2", 2, 128, 217, 64, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-prefill-sq128-sk217-bs2",
+        ),
+        pytest.param(
+            "size_ext-prefill-sq196-sk392-bs6", 6, 196, 392, 64, 256, 256, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-prefill-sq196-sk392-bs6",
+        ),
+        pytest.param(
+            "size_ext-decode-sq1-sk8192-bs1", 1, 1, 8192, 128, 128, 128, True, (-1, -1), False, (1.0, 1.0, 1.0),
+            torch.bfloat16, id="size_ext-decode-sq1-sk8192-bs1",
+        ),
+        pytest.param(
+            "size_ext_more-prefill-bs3-sq113-sk211", 3, 113, 211, 64, 128, 128, True, (-1, -1),
+            False, (1.0, 1.0, 1.0), torch.bfloat16, id="size_ext_more-prefill-bs3-sq113-sk211",
+        ),
+        pytest.param(
+            "size_ext_more-decode-bs1-sq7-sk19418", 1, 7, 19418, 128, 128, 128, True, (-1, -1),
+            False, (1.0, 1.0, 1.0), torch.bfloat16, id="size_ext_more-decode-bs1-sq7-sk19418",
+        ),
     ],
 )
 def test_unified_attn_e5m2_gfx936(
@@ -1773,18 +1823,80 @@ def test_unified_attn_e5m2_gfx936(
         pytest.param("decode-sq1-bf16-causal", [1], [512], 64, torch.bfloat16, True, (-1, -1), False, None, id="decode-sq1-bf16-causal"),
         pytest.param("decode-sq4-fp16-causal", [4], [512], 64, torch.float16, True, (-1, -1), False, None, id="decode-sq4-fp16-causal"),
         pytest.param("decode-sq4-bf16-causal", [4], [512], 64, torch.bfloat16, True, (-1, -1), False, None, id="decode-sq4-bf16-causal"),
+        pytest.param(
+            "size_ext-prefill63-float16", [63, 64, 65], [127, 128, 129], 64, torch.float16,
+            True, (-1, -1), False, None, id="size_ext-prefill63-float16",
+        ),
+        pytest.param(
+            "size_ext-prefill63-bfloat16", [63, 64, 65], [127, 128, 129], 64, torch.bfloat16,
+            True, (-1, -1), False, None, id="size_ext-prefill63-bfloat16",
+        ),
+        pytest.param(
+            "size_ext-prefill113-float16", [113, 128, 196], [203, 217, 392], 64, torch.float16,
+            True, (-1, -1), False, None, id="size_ext-prefill113-float16",
+        ),
+        pytest.param(
+            "size_ext-prefill113-bfloat16", [113, 128, 196], [203, 217, 392], 64, torch.bfloat16,
+            True, (-1, -1), False, None, id="size_ext-prefill113-bfloat16",
+        ),
+        pytest.param(
+            "size_ext-decode1-float16", [1, 1, 1], [511, 512, 513], 64, torch.float16,
+            True, (-1, -1), False, None, id="size_ext-decode1-float16",
+        ),
+        pytest.param(
+            "size_ext-decode1-bfloat16", [1, 1, 1], [511, 512, 513], 64, torch.bfloat16,
+            True, (-1, -1), False, None, id="size_ext-decode1-bfloat16",
+        ),
+        pytest.param(
+            "size_ext_more-mixed-float16", [1, 17, 113, 196], [513, 129, 211, 392], 64, torch.float16,
+            True, (-1, -1), False, None, id="size_ext_more-mixed-float16",
+        ),
+        pytest.param(
+            "size_ext_more-mixed-bfloat16", [1, 17, 113, 196], [513, 129, 211, 392], 64, torch.bfloat16,
+            True, (-1, -1), False, None, id="size_ext_more-mixed-bfloat16",
+        ),
     ],
 )
 def test_unified_attn_2d_bhsd(
     case_name, seqlen_qs, seqlen_ks, block_size, dtype,
     causal, window_size, noncontiguous_q, expect_error,
 ):
+    _check_unified_bhsd(
+        case_name, seqlen_qs, seqlen_ks, block_size, dtype, causal, window_size,
+        noncontiguous_q, expect_error, nheads=16, nheads_k=2,
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=["fp16", "bf16"])
+@pytest.mark.parametrize("nheads,nheads_k,batch,sq,sk", [
+    (4, 4, 2, 63, 129), (8, 8, 1, 128, 217),
+    (8, 1, 3, 113, 211), (8, 2, 4, 108, 256),
+    (12, 4, 2, 196, 392), (24, 8, 1, 257, 513),
+    (32, 4, 1, 17, 1025), (40, 8, 3, 7, 129),
+    # Keep short queries for large batches and long KV to bound reference memory.
+    (8, 2, 32, 17, 257), (8, 1, 64, 7, 129),
+    (4, 1, 127, 1, 63), (4, 1, 128, 1, 64), (4, 1, 129, 1, 65),
+    (8, 2, 240, 2, 33), (4, 1, 384, 1, 17),
+    (8, 1, 1, 7, 19417), (8, 1, 1, 7, 19418), (8, 1, 1, 7, 19419),
+    (8, 2, 1, 4, 51200), (4, 1, 1, 1, 131071),
+    (4, 1, 1, 1, 131072), (4, 1, 1, 1, 131073),
+])
+def test_unified_attn_bhsd_size_ext_axes(nheads, nheads_k, batch, sq, sk, dtype):
+    name = f"h{nheads}-kv{nheads_k}-b{batch}-sq{sq}-sk{sk}"
+    _check_unified_bhsd(
+        name, [sq] * batch, [sk] * batch, 64, dtype, True, (-1, -1),
+        False, None, nheads=nheads, nheads_k=nheads_k,
+    )
+
+
+def _check_unified_bhsd(
+    case_name, seqlen_qs, seqlen_ks, block_size, dtype, causal, window_size,
+    noncontiguous_q, expect_error, *, nheads, nheads_k,
+):
     device = torch.device("cuda")
     torch.manual_seed(42)
     if block_size == 128:
         pytest.skip()
-    nheads = 16
-    nheads_k = 2
     d = 128
     d_v = 128
     softmax_scale = d ** (-0.5)

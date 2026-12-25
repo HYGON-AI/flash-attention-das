@@ -116,7 +116,16 @@ def test_page800_multi_request_score_dispatch(select):
     check_indices(result, args, 2048, 4, rows_to_check=[0, 15, 16, 249, 250, 251, 252, 255, 256, 512])
 
 
-@pytest.mark.parametrize("page,rows", [(536, 127), (536, 128), (536, 193), (530, 193), (544, 193)])
+@pytest.mark.parametrize("page,rows", [
+    (536, 127), (536, 128), (536, 193), (530, 193), (544, 193),
+    pytest.param(536, 129, id="size_ext-p536-r129"),
+    pytest.param(530, 255, id="size_ext-p530-r255"),
+    pytest.param(530, 256, id="size_ext-p530-r256"),
+    pytest.param(530, 257, id="size_ext-p530-r257"),
+    pytest.param(544, 127, id="size_ext-p544-r127"),
+    pytest.param(544, 128, id="size_ext-p544-r128"),
+    pytest.param(544, 129, id="size_ext-p544-r129"),
+])
 def test_prefill_runtime_page_boundaries(select, page, rows):
     # A 16-column score tile can cross two unrelated physical pages.
     # 536 splits it 8+8, 530 splits it 2+14, and 544 is aligned.
@@ -134,7 +143,10 @@ def test_prefill_runtime_page_boundaries(select, page, rows):
 
 
 @pytest.mark.parametrize("page", [16, 800, 3200])
-@pytest.mark.parametrize("batch", [1, 3, 16, 33])
+@pytest.mark.parametrize("batch", [
+    1, 3, 16, 33,
+    pytest.param(2, id="size_ext-b2"), pytest.param(8, id="size_ext-b8"),
+])
 def test_prefill_aligned_pages(select, page, batch):
     # Three requests cut packets at rows 43 and 86. Larger batches exercise
     # both column schedules on 33 four-row groups, with a partial stripe.
@@ -367,6 +379,20 @@ def _deterministic_expected(scores, length, top, ratio):
     (8193, 65, 800, 512, 4),  # Long prefill.
     (62500, 1, 16, 512, 4),   # Oversized cutoff bucket.
     (513, 1, 16, 31, 3),     # Generic K and compression ratio.
+    pytest.param(511, 1, 16, 512, 4, id="size_ext-g511-r1"),
+    pytest.param(513, 63, 16, 512, 4, id="size_ext-g513-r63"),
+    pytest.param(513, 64, 16, 512, 4, id="size_ext-g513-r64"),
+    pytest.param(8191, 65, 800, 512, 4, id="size_ext-g8191-r65"),
+    pytest.param(8192, 65, 800, 512, 4, id="size_ext-g8192-r65"),
+    pytest.param(513, 1, 32, 31, 1, id="size_ext_more-g513-r1-p32-top31"),
+    pytest.param(513, 1, 32, 32, 1, id="size_ext_more-g513-r1-p32-top32"),
+    pytest.param(513, 1, 32, 33, 1, id="size_ext_more-g513-r1-p32-top33"),
+    pytest.param(1025, 17, 64, 127, 1, id="size_ext_more-g1025-r17-p64-top127"),
+    pytest.param(1025, 17, 64, 128, 1, id="size_ext_more-g1025-r17-p64-top128"),
+    pytest.param(1025, 17, 64, 129, 1, id="size_ext_more-g1025-r17-p64-top129"),
+    pytest.param(2049, 33, 128, 511, 1, id="size_ext_more-g2049-r33-p128-top511"),
+    pytest.param(2049, 33, 128, 512, 1, id="size_ext_more-g2049-r33-p128-top512"),
+    pytest.param(2049, 33, 128, 513, 1, id="size_ext_more-g2049-r33-p128-top513"),
 ])
 def test_deterministic_cutoff_and_token_order(select, groups, rows, page, top, ratio):
     scores = torch.zeros(groups)
@@ -418,6 +444,12 @@ def test_deterministic_graph_and_batch(select):
 @pytest.mark.parametrize("rows,blocks,tied", [
     (7, 8192, False), (8, 8191, False), (8, 8192, False), (9, 8193, False),
     (64, 16385, True), (96, 17003, False), (97, 17003, False),
+    pytest.param(31, 8191, False, id="size_ext_more-r31-blocks8191"),
+    pytest.param(32, 8192, False, id="size_ext_more-r32-blocks8192"),
+    pytest.param(33, 8193, False, id="size_ext_more-r33-blocks8193"),
+    pytest.param(63, 16383, True, id="size_ext_more-r63-blocks16383"),
+    pytest.param(64, 16384, True, id="size_ext_more-r64-blocks16384"),
+    pytest.param(65, 16385, True, id="size_ext_more-r65-blocks16385"),
 ])
 def test_grouped_decode_boundaries(select, rows, blocks, tied):
     # Grouped decode covers 8..96 rows and >=8192 columns on gfx936.
@@ -446,3 +478,358 @@ def test_prefill_short_packet_tail(select, page):
     check_indices(ids, args, 2048, 4, rows_to_check=[0, 72, 73, 74, 511, 512, 528])
     ordered = select(*args, max_seq_len=length, deterministic=True)
     torch.testing.assert_close(ordered, ids.sort(dim=1, descending=True).values)
+
+
+# ============================================================================
+# Expanded parameter-matrix tests
+# Matrix focus: head_dim {4..512}, nheads {1..128}, page_size {1..257},
+#               topk/ratio combinations, boundary positions (length 63/64),
+#               invalid pages/requests/positions, empty queries, deterministic
+#               repeat, out writeback/workspace, cross-dimension combinations,
+#               error paths with exact RuntimeError messages.
+# ============================================================================
+
+def _exp_qsa_inputs(head_dim, nheads, page_size, pages, requests, positions, lengths):
+    table = torch.tensor(pages, dtype=torch.int32)
+    nphysical = int(table.max()) + 1 if table.numel() else 0
+    slots = torch.arange(nphysical * page_size)
+    keys = torch.zeros(nphysical * page_size, head_dim, dtype=torch.bfloat16)
+    for start, rank in ((0, slots), (2, len(slots) - 1 - slots)):
+        keys[:, start] = rank // 128
+        keys[:, start + 1] = (rank % 128) / 128
+    keys = keys.view(nphysical, page_size, 1, head_dim)
+    q = torch.zeros(len(requests), nheads, head_dim, dtype=torch.bfloat16)
+    q[::2, :, :2] = 1
+    q[1::2, :, 2:4] = 1
+    metadata = (table, torch.tensor(requests, dtype=torch.int32),
+                torch.tensor(positions, dtype=torch.int64), torch.tensor(lengths, dtype=torch.int32))
+    return tuple(x.cuda() for x in (q, keys, *metadata))
+
+
+@pytest.mark.parametrize("d", [4, 8, 16, 32, 64, 96, 128, 160, 192, 256, 384, 512])
+def test_exp_qsa_head_dim_matrix(select, d):
+    pos = [0, 1, 2, 5, 10, 17, 31, 62]
+    args = _exp_qsa_inputs(
+        head_dim=d, nheads=4, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1, 1, 0, 0], positions=pos, lengths=[63, 63],
+    )
+    res = select(*args, 8, 2)
+    check_indices(res, args, 8, 2)
+
+
+@pytest.mark.parametrize("h", [1, 2, 3, 5, 7, 8, 16, 33, 64, 65, 96, 128])
+def test_exp_qsa_nheads_matrix(select, h):
+    pos = [0, 1, 2, 5, 10, 17, 31, 62]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=h, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1, 1, 0, 0], positions=pos, lengths=[63, 63],
+    )
+    res = select(*args, 8, 2)
+    check_indices(res, args, 8, 2)
+
+
+@pytest.mark.parametrize(
+    "page", [1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 63, 64, 65,
+             127, 128, 129, 193, 255, 256, 257],
+)
+def test_exp_qsa_page_size_matrix(select, page):
+    ratio = 4
+    length = 2 * page * ratio - 1
+    pos = [0, ratio - 2, ratio - 1, length - 3, length - 1]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=page, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1], positions=pos, lengths=[length, length],
+    )
+    res = select(*args, 8, ratio)
+    check_indices(res, args, 8, ratio)
+
+
+@pytest.mark.parametrize(
+    "ratio,topk",
+    [
+        (1, 1), (1, 4), (1, 512), (1, 2048),
+        (2, 2), (2, 8), (2, 64),
+        (3, 3), (3, 9), (3, 24),
+        (4, 4), (4, 16), (4, 40), (4, 2048),
+        (8, 8), (8, 32),
+        (16, 16), (16, 48),
+    ],
+)
+def test_exp_qsa_topk_ratio_matrix(select, ratio, topk):
+    page = 4
+    length = 10 * ratio + ratio - 1
+    pos = [0, ratio - 1, ratio, 5 * ratio, length - 1, length - 2]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=page, pages=[[1, 0, 2]],
+        requests=[0] * 6, positions=pos, lengths=[length],
+    )
+    res = select(*args, topk, ratio)
+    check_indices(res, args, topk, ratio)
+
+
+@pytest.mark.parametrize(
+    "length,pos",
+    [
+        (length, pos)
+        for length in (63, 64)
+        for pos in (0, 1, 2, 3, length - 1, length, length + 1, length + 100)
+    ],
+)
+def test_exp_qsa_boundary_positions(select, length, pos):
+    ratio = 2
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0], positions=[pos, pos], lengths=[length, length],
+    )
+    res = select(*args, 8, ratio)
+    check_indices(res, args, 8, ratio)
+
+
+@pytest.mark.parametrize("length", [64 * 4 - 1, 20 * 4])
+def test_exp_qsa_invalid_pages_masked(select, length):
+    ratio = 4
+    pos = [0, length - 1]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=16,
+        pages=[[2, -1, -2, 0], [0, 1, -2, 2]],
+        requests=[0, 0], positions=pos, lengths=[length, length],
+    )
+    res = select(*args, 32, ratio)
+    check_indices(res, args, 32, ratio, unique_scores=False)
+
+
+def test_exp_qsa_invalid_requests_and_negative_position(select):
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, -1, 2, 1, 0], positions=[5, 5, 5, 5, -1],
+        lengths=[63, 63],
+    )
+    res = select(*args, 8, 2)
+    check_indices(res, args, 8, 2)
+    assert torch.all(res[1] == -1) and torch.all(res[2] == -1)
+    assert torch.all(res[4] == -1)
+
+
+def test_exp_qsa_empty_queries(select):
+    args = _exp_qsa_inputs(
+        head_dim=256, nheads=8, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[], positions=[], lengths=[63, 63],
+    )
+    res = select(*args, 8, 2)
+    assert res.shape == (0, 9) and res.dtype == torch.int32
+    check_indices(res, args, 8, 2)
+
+
+def test_exp_qsa_deterministic_repeat(select):
+    pos = [0, 1, 2, 5, 10, 17, 31, 62]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1, 1, 0, 0], positions=pos, lengths=[63, 63],
+    )
+    det = [select(*args, 8, 2, deterministic=True) for _ in range(3)]
+    assert torch.equal(det[0], det[1]) and torch.equal(det[0], det[2]), (
+        "deterministic selector repeat differs"
+    )
+    dflt = [select(*args, 8, 2) for _ in range(3)]
+    assert torch.equal(dflt[0], dflt[1]) and torch.equal(dflt[0], dflt[2]), (
+        "default selector repeat differs"
+    )
+    # check_indices assumes the default ascending within-block order;
+    # deterministic=True emits valid tokens in descending logical order but
+    # must select the same token set when scores are unique.
+    check_indices(dflt[0], args, 8, 2)
+    assert torch.equal(
+        det[0].sort(dim=1, descending=True).values,
+        dflt[0].sort(dim=1, descending=True).values,
+    ), "deterministic output token set differs from default output"
+
+
+def test_exp_qsa_out_writeback_and_workspace(select):
+    pos = [0, 1, 2, 5, 10, 17, 31, 62]
+    args = _exp_qsa_inputs(
+        head_dim=256, nheads=8, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1, 1, 0, 0], positions=pos, lengths=[63, 63],
+    )
+    out = torch.full((len(pos), 8 + 2 - 1), -777, dtype=torch.int32, device=args[0].device)
+    ret = select(*args, 8, 2, out=out, workspace_mib=1, max_seq_len=64)
+    assert ret.data_ptr() == out.data_ptr()
+    check_indices(ret, args, 8, 2)
+
+
+@pytest.mark.parametrize(
+    "d,h,page,ratio,topk",
+    [
+        (4, 1, 3, 1, 4),
+        (64, 3, 5, 2, 8),
+        (192, 33, 17, 4, 32),
+        (256, 64, 64, 8, 64),
+        (512, 128, 129, 4, 16),
+    ],
+)
+def test_exp_qsa_cross_dimension_combinations(select, d, h, page, ratio, topk):
+    length = 2 * page * ratio - 1
+    pos = [0, ratio - 1, ratio, min(length - 1, 2 * ratio + 1), length - 1]
+    args = _exp_qsa_inputs(
+        head_dim=d, nheads=h, page_size=page, pages=[[1, 0]],
+        requests=[0] * len(pos), positions=pos, lengths=[length],
+    )
+    res = select(*args, topk, ratio)
+    check_indices(res, args, topk, ratio)
+
+
+def _exp_qsa_base_args():
+    pos = [0, 1, 2, 5, 10, 17, 31, 62]
+    args = _exp_qsa_inputs(
+        head_dim=128, nheads=4, page_size=16, pages=[[2, 0], [1, 3]],
+        requests=[0, 0, 1, 0, 1, 1, 0, 0], positions=pos, lengths=[63, 63],
+    )
+    return list(args), pos
+
+
+def _exp_qsa_error_call(kind, select, base, pos):
+    q, keys, table, req, positions, lengths = base
+    dev = q.device
+    rows = len(pos)
+    width = 8 + 2 - 1
+    if kind == "topk_zero":
+        return select(*base, 0, 2)
+    if kind == "topk_negative":
+        return select(*base, -8, 2)
+    if kind == "topk_not_multiple":
+        return select(*base, 7, 2)
+    if kind == "topk_lt_ratio":
+        return select(*base, 2, 4)
+    if kind == "ratio_zero":
+        return select(*base, 8, 0)
+    if kind == "ratio_negative":
+        return select(*base, 8, -2)
+    if kind == "ratio_huge":
+        return select(*base, 2 ** 31, 2 ** 31)
+    if kind == "max_seq_len_negative":
+        return select(*base, 8, 2, max_seq_len=-1)
+    if kind == "workspace_zero":
+        return select(*base, 8, 2, workspace_mib=0)
+    if kind == "workspace_negative":
+        return select(*base, 8, 2, workspace_mib=-1)
+    if kind == "out_wrong_width":
+        return select(*base, 8, 2, out=torch.empty(
+            rows, width + 1, dtype=torch.int32, device=dev))
+    if kind == "out_wrong_rows":
+        return select(*base, 8, 2, out=torch.empty(
+            rows + 1, width, dtype=torch.int32, device=dev))
+    if kind == "out_float":
+        return select(*base, 8, 2, out=torch.empty(
+            rows, width, dtype=torch.float32, device=dev))
+    if kind == "out_int64":
+        return select(*base, 8, 2, out=torch.empty(
+            rows, width, dtype=torch.int64, device=dev))
+    if kind == "out_cpu":
+        return select(*base, 8, 2, out=torch.empty(rows, width, dtype=torch.int32))
+    if kind == "out_noncontig":
+        return select(*base, 8, 2, out=torch.empty(
+            rows, width * 2, dtype=torch.int32, device=dev)[:, ::2])
+    if kind == "out_alias_input":
+        alias = q.view(torch.int32).view(-1)[:rows * width].view(rows, width)
+        return select(*base, 8, 2, out=alias)
+    if kind == "q_float16":
+        return select(q.half(), *base[1:], 8, 2)
+    if kind == "k_float32":
+        return select(q, keys.float(), *base[2:], 8, 2)
+    if kind == "q_cpu":
+        return select(q.cpu(), *base[1:], 8, 2)
+    if kind == "k_cpu":
+        return select(q, keys.cpu(), *base[2:], 8, 2)
+    if kind == "q_2d":
+        return select(q.reshape(-1, q.shape[-1]), *base[1:], 8, 2)
+    if kind == "k_not_4d":
+        return select(q, keys.reshape(-1, keys.shape[-2], keys.shape[-1]), *base[2:], 8, 2)
+    if kind == "qk_dim_mismatch":
+        return select(q[..., :64].contiguous(), *base[1:], 8, 2)
+    if kind == "table_int64":
+        return select(q, keys, table.long(), *base[3:], 8, 2)
+    if kind == "table_cpu":
+        return select(q, keys, table.cpu(), *base[3:], 8, 2)
+    if kind == "requests_int64":
+        return select(q, keys, table, req.long(), *base[4:], 8, 2)
+    if kind == "requests_noncontig":
+        return select(q, keys, table, torch.zeros(rows * 2, dtype=torch.int32, device=dev)[::2],
+                      positions, lengths, 8, 2)
+    if kind == "positions_int32":
+        return select(q, keys, table, req, positions.int(), lengths, 8, 2)
+    if kind == "positions_noncontig":
+        return select(q, keys, table, req, torch.zeros(rows * 2, dtype=torch.int64, device=dev)[::2],
+                      lengths, 8, 2)
+    if kind == "lengths_int64":
+        return select(q, keys, table, req, positions, lengths.long(), 8, 2)
+    if kind == "lengths_mismatch":
+        return select(q, keys, table, req, positions, lengths[:1].clone(), 8, 2)
+    if kind == "score_scale_zero":
+        return select(*base, 8, 2, score_scale=0.0)
+    if kind == "score_scale_negative":
+        return select(*base, 8, 2, score_scale=-1.0)
+    if kind == "score_scale_nan":
+        return select(*base, 8, 2, score_scale=float("nan"))
+    if kind == "score_scale_inf":
+        return select(*base, 8, 2, score_scale=float("inf"))
+    if kind == "empty_cache":
+        return select(
+            q[:2].clone(), keys[:0].clone(), table[:1].clone(),
+            req[:2].clone(), positions[:2].clone(), lengths[:1].clone(), 8, 2)
+    if kind == "empty_table":
+        return select(
+            q[:2].clone(), keys, table[:0].clone(),
+            req[:2].clone(), positions[:2].clone(), lengths[:0].clone(), 8, 2)
+    raise ValueError(f"unknown kind: {kind}")
+
+
+@pytest.mark.parametrize(
+    "kind,match",
+    [
+        ("topk_zero", "token_topk must be a positive multiple of compress_ratio"),
+        ("topk_negative", "token_topk must be a positive multiple of compress_ratio"),
+        ("topk_not_multiple", "token_topk must be a positive multiple of compress_ratio"),
+        ("topk_lt_ratio", "token_topk must be a positive multiple of compress_ratio"),
+        ("ratio_zero", "compress_ratio must be positive"),
+        ("ratio_negative", "compress_ratio must be positive"),
+        ("ratio_huge", "selector output width exceeds int32"),
+        ("max_seq_len_negative", "max_seq_len must be nonnegative"),
+        ("workspace_zero", "workspace_mib must be a positive representable MiB budget"),
+        ("workspace_negative", "workspace_mib must be a positive representable MiB budget"),
+        ("out_wrong_width", "out must be contiguous"),
+        ("out_wrong_rows", "out must be contiguous"),
+        ("out_float", "out must be int32"),
+        ("out_int64", "out must be int32"),
+        ("out_cpu", "out must be on the accelerator"),
+        ("out_noncontig", "out must be contiguous"),
+        ("out_alias_input", "out must not overlap selector input storage"),
+        ("q_float16", "mqa_paged_score requires BF16 q and k_cache"),
+        ("k_float32", "mqa_paged_score requires BF16 q and k_cache"),
+        ("q_cpu", "q must be"),
+        ("k_cpu", "k_cache must be on the accelerator"),
+        ("q_2d", "q must be"),
+        ("k_not_4d", "k_cache must be"),
+        ("qk_dim_mismatch", "k_cache must be"),
+        ("table_int64", "page_table must be int32"),
+        ("table_cpu", "page_table must be on the accelerator"),
+        ("requests_int64", "token_to_req must be int32"),
+        ("requests_noncontig", "token_to_req must be contiguous"),
+        ("positions_int32", "query_positions must be int64"),
+        ("positions_noncontig", "query_positions must be contiguous"),
+        ("lengths_int64", "sequence_lengths must be int32"),
+        ("lengths_mismatch", "sequence_lengths must be contiguous"),
+        ("score_scale_zero", "score_scale must be finite and positive"),
+        ("score_scale_negative", "score_scale must be finite and positive"),
+        ("score_scale_nan", "score_scale must be finite and positive"),
+        ("score_scale_inf", "score_scale must be finite and positive"),
+        ("empty_cache", "nonempty queries require nonempty cache and page table"),
+        ("empty_table", "nonempty queries require nonempty cache and page table"),
+    ],
+)
+def test_exp_qsa_error_paths(select, kind, match):
+    base, pos = _exp_qsa_base_args()
+    with pytest.raises(RuntimeError, match=match):
+        _exp_qsa_error_call(kind, select, base, pos)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-s"]))

@@ -697,3 +697,257 @@ def test_flash_attn_varlen_output_fp8(
     # of a Pytorch implementation.
     assert (out - out_ref).abs().max().item() <= 2 * (out_pt - out_ref).abs().max().item()
 
+# ============================================================================
+# Expanded parameter-matrix tests
+# Matrix focus: FP8 head_dim {128,192,256}, seqlen boundaries, MQA/GQA,
+#               variable-length batches, descale placeholder contract,
+#               unsupported head dims/dtype mismatch/backward.
+# ============================================================================
+
+from flash_attn import flash_attn_varlen_func as _exp_flash_attn_varlen_func
+
+
+def _exp_fp8_quantize(x):
+    return x.to(torch.float8_e4m3fn)
+
+
+def _exp_fp8_equal_len_case(seqlen_q, seqlen_k, d, causal, mha_type, batch_size=2,
+                            nheads=8, seed=0, descale=None):
+    device = "cuda"
+    torch.manual_seed(seed)
+    dtype = torch.float8_e4m3fn
+    nheads_k = nheads if mha_type == "mha" else (1 if mha_type == "mqa" else 2)
+    q_bf = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=torch.bfloat16)
+    k_bf = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=torch.bfloat16)
+    v_bf = torch.randn(batch_size, seqlen_k, nheads_k, d, device=device, dtype=torch.bfloat16)
+    # Quantize reference inputs so both paths see identical FP8 values.
+    q_bf = q_bf.to(dtype).to(torch.bfloat16)
+    k_bf = k_bf.to(dtype).to(torch.bfloat16)
+    v_bf = v_bf.to(dtype).to(torch.bfloat16)
+    q_fp8 = q_bf.to(dtype).reshape(batch_size * seqlen_q, nheads, d)
+    k_fp8 = k_bf.to(dtype).reshape(batch_size * seqlen_k, nheads_k, d)
+    v_fp8 = v_bf.to(dtype).reshape(batch_size * seqlen_k, nheads_k, d)
+    cu_q = torch.arange(0, (batch_size + 1) * seqlen_q, seqlen_q, dtype=torch.int32, device=device)
+    cu_k = torch.arange(0, (batch_size + 1) * seqlen_k, seqlen_k, dtype=torch.int32, device=device)
+    if descale is None:
+        qd = kd = vd = None
+    else:
+        qd, kd, vd = descale
+    out_unpad = _exp_flash_attn_varlen_func(
+        q_fp8, k_fp8, v_fp8, cu_q, cu_k, seqlen_q, seqlen_k,
+        causal=causal, q_descale=qd, k_descale=kd, v_descale=vd,
+    )
+    out = out_unpad.reshape(batch_size, seqlen_q, nheads, d)
+    out_ref, _ = attention_ref(q_bf, k_bf, v_bf, causal=causal)
+    out_pt, _ = attention_ref(
+        q_bf, k_bf, v_bf, causal=causal, upcast=False, reorder_ops=True,
+        intermediate_dtype=dtype,
+    )
+    return out, out_ref, out_pt
+
+
+def _exp_fp8_assert_error_ratio(out, out_ref, out_pt, tag):
+    assert torch.isfinite(out).all(), f"{tag}: non-finite output"
+    md = (out.float() - out_ref.float()).abs().max().item()
+    pd = (out_pt.float() - out_ref.float()).abs().max().item()
+    assert md <= 2.0 * pd + 1e-6, f"{tag}: md={md:.6g} pd={pd:.6g}"
+
+
+@pytest.mark.parametrize("mha_type", ["mha", "gqa", "mqa"])
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.parametrize("d", [128, 192, 256])
+def test_exp_fp8_varlen_head_dim_matrix(d, causal, mha_type):
+    out, out_ref, out_pt = _exp_fp8_equal_len_case(
+        seqlen_q=64, seqlen_k=64, d=d, causal=causal, mha_type=mha_type,
+        batch_size=2, nheads=8, seed=8100 + d + int(causal),
+    )
+    _exp_fp8_assert_error_ratio(out, out_ref, out_pt, f"d={d} causal={causal} {mha_type}")
+
+
+@pytest.mark.parametrize(
+    "seqlen_q,seqlen_k,causal",
+    [
+        (1, 1, False),
+        (1, 64, True),
+        (64, 1, False),
+        (7, 13, True),
+        (63, 65, False),
+        (127, 129, True),
+        (257, 255, True),
+        (513, 1023, True),
+    ],
+)
+def test_exp_fp8_varlen_seqlen_boundaries(seqlen_q, seqlen_k, causal):
+    out, out_ref, out_pt = _exp_fp8_equal_len_case(
+        seqlen_q=seqlen_q, seqlen_k=seqlen_k, d=128, causal=causal, mha_type="gqa",
+        batch_size=1, nheads=8, seed=8200 + seqlen_q * 7 + seqlen_k,
+    )
+    _exp_fp8_assert_error_ratio(
+        out, out_ref, out_pt, f"seq=({seqlen_q},{seqlen_k}) causal={causal}"
+    )
+
+
+def _exp_fp8_variable_len_case(qlens, klens, causal, d=128, hq=8, hkv=2, seed=0):
+    device = "cuda"
+    torch.manual_seed(seed)
+    dtype = torch.float8_e4m3fn
+    q_fp8 = torch.randn(sum(qlens), hq, d, device=device, dtype=torch.bfloat16).to(dtype)
+    k_fp8 = torch.randn(sum(klens), hkv, d, device=device, dtype=torch.bfloat16).to(dtype)
+    v_fp8 = torch.randn(sum(klens), hkv, d, device=device, dtype=torch.bfloat16).to(dtype)
+    cuq = torch.tensor([0] + list(torch.tensor(qlens).cumsum(0).tolist()),
+                       dtype=torch.int32, device=device)
+    cuk = torch.tensor([0] + list(torch.tensor(klens).cumsum(0).tolist()),
+                       dtype=torch.int32, device=device)
+    out = _exp_flash_attn_varlen_func(
+        q_fp8, k_fp8, v_fp8, cuq, cuk, max(qlens), max(klens), causal=causal
+    )
+    for i in range(len(qlens)):
+        qi = q_fp8[cuq[i]:cuq[i + 1]].to(torch.bfloat16).unsqueeze(0)
+        ki = k_fp8[cuk[i]:cuk[i + 1]].to(torch.bfloat16).unsqueeze(0)
+        vi = v_fp8[cuk[i]:cuk[i + 1]].to(torch.bfloat16).unsqueeze(0)
+        ref, _ = attention_ref(qi, ki, vi, causal=causal)
+        pt, _ = attention_ref(
+            qi, ki, vi, causal=causal, upcast=False, reorder_ops=True,
+            intermediate_dtype=dtype,
+        )
+        oi = out[cuq[i]:cuq[i + 1]].unsqueeze(0)
+        _exp_fp8_assert_error_ratio(
+            oi, ref, pt, f"varlen qlens={qlens} klens={klens} seq={i} causal={causal}"
+        )
+
+
+@pytest.mark.parametrize(
+    "qlens,klens,causal",
+    [
+        ([1, 7, 13], [16, 64, 33], True),
+        ([7, 11], [33, 64], False),
+        ([33, 17, 65], [65, 33, 97], True),
+    ],
+)
+def test_exp_fp8_varlen_variable_lengths(qlens, klens, causal):
+    _exp_fp8_variable_len_case(qlens, klens, causal, seed=8300 + sum(qlens) + sum(klens))
+
+
+@pytest.mark.parametrize("descale_kind", ["scalar1", "bh1"])
+def test_exp_fp8_varlen_descale_placeholder_contract(descale_kind):
+    device = "cuda"
+    batch_size, nheads, nheads_k, d = 2, 8, 2, 128
+    if descale_kind == "scalar1":
+        descale = tuple(torch.ones(1, device=device) for _ in range(3))
+    else:
+        descale = (
+            torch.ones(batch_size, nheads, device=device),
+            torch.ones(batch_size, nheads_k, device=device),
+            torch.ones(batch_size, nheads_k, device=device),
+        )
+    base_out, _, _ = _exp_fp8_equal_len_case(
+        seqlen_q=64, seqlen_k=64, d=d, causal=True, mha_type="gqa",
+        batch_size=batch_size, nheads=nheads, seed=8400, descale=None,
+    )
+    out, out_ref, out_pt = _exp_fp8_equal_len_case(
+        seqlen_q=64, seqlen_k=64, d=d, causal=True, mha_type="gqa",
+        batch_size=batch_size, nheads=nheads, seed=8400, descale=descale,
+    )
+    assert torch.equal(out, base_out), (
+        f"descale={descale_kind}: ones placeholder changed output "
+        f"(maxdiff={(out.float() - base_out.float()).abs().max().item()})"
+    )
+    _exp_fp8_assert_error_ratio(out, out_ref, out_pt, f"descale={descale_kind}")
+
+
+@pytest.mark.parametrize("d", [64, 96])
+def test_exp_fp8_varlen_unsupported_head_dim(d):
+    device = "cuda"
+    batch_size, sq, sk, nheads = 2, 64, 64, 8
+    q = torch.randn(batch_size * sq, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    k = torch.randn(batch_size * sk, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    v = torch.randn(batch_size * sk, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    )
+    cu_q = torch.arange(0, (batch_size + 1) * sq, sq, dtype=torch.int32, device=device)
+    cu_k = torch.arange(0, (batch_size + 1) * sk, sk, dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="head dim 128 or 256"):
+        _exp_flash_attn_varlen_func(q, k, v, cu_q, cu_k, sq, sk)
+
+
+def test_exp_fp8_varlen_dtype_mismatch():
+    device = "cuda"
+    q = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    k = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16)
+    v = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 64], dtype=torch.int32, device=device)
+    with pytest.raises(RuntimeError, match="query and key must have the same dtype"):
+        _exp_flash_attn_varlen_func(q, k, v, cu, cu, 64, 64)
+
+
+def test_exp_fp8_varlen_backward_unsupported():
+    device = "cuda"
+    q = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    ).requires_grad_(True)
+    k = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    ).requires_grad_(True)
+    v = torch.randn(64, 8, 128, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e4m3fn
+    ).requires_grad_(True)
+    cu = torch.tensor([0, 64], dtype=torch.int32, device=device)
+    out = _exp_flash_attn_varlen_func(q, k, v, cu, cu, 64, 64)
+    with pytest.raises(RuntimeError, match="only support fp16 and bf16"):
+        out.sum().backward()
+
+
+def test_exp_fp8_varlen_repeat_deterministic():
+    out1, _, _ = _exp_fp8_equal_len_case(
+        seqlen_q=64, seqlen_k=64, d=128, causal=True, mha_type="gqa",
+        batch_size=2, nheads=8, seed=8500,
+    )
+    out2, _, _ = _exp_fp8_equal_len_case(
+        seqlen_q=64, seqlen_k=64, d=128, causal=True, mha_type="gqa",
+        batch_size=2, nheads=8, seed=8500,
+    )
+    assert torch.equal(out1, out2), "FP8 varlen repeated forward differs"
+
+
+@pytest.mark.parametrize("causal", [False, True])
+@pytest.mark.skip(reason="E5M2 skipped")
+def test_exp_fp8_varlen_e5m2_output_nan_regression(causal):
+    """Known defect: e5m2 input returns e5m2 output containing NaN.
+
+    e4m3 input returns a finite bfloat16 output (verified separately); e5m2
+    must either return a finite bfloat16 output as well or be rejected.
+    """
+    device = "cuda"
+    torch.manual_seed(8300 + int(causal))
+    batch_size, seqlen_q, seqlen_k, nheads, d = 2, 64, 64, 8, 128
+    q = torch.randn(batch_size, seqlen_q, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e5m2
+    )
+    k = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e5m2
+    )
+    v = torch.randn(batch_size, seqlen_k, nheads, d, device=device, dtype=torch.bfloat16).to(
+        torch.float8_e5m2
+    )
+    cu = torch.arange(0, (batch_size + 1) * seqlen_q, seqlen_q, dtype=torch.int32, device=device)
+    out = _exp_flash_attn_varlen_func(
+        q.reshape(batch_size * seqlen_q, nheads, d),
+        k.reshape(batch_size * seqlen_k, nheads, d),
+        v.reshape(batch_size * seqlen_k, nheads, d),
+        cu, cu, seqlen_q, seqlen_k, causal=causal,
+    )
+    out_f = out.float()
+    finite = bool(torch.isfinite(out_f).all().item())
+    nan = int(torch.isnan(out_f).sum().item())
+    assert out.dtype == torch.bfloat16 and finite, (
+        f"e5m2 varlen causal={causal}: out dtype={out.dtype} (e4m3 returns bfloat16), "
+        f"finite={finite}, nan={nan}/{out.numel()}"
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-s"]))

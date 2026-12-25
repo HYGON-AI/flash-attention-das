@@ -28,7 +28,7 @@ class Case(NamedTuple):
     layouts: tuple
 
 
-CASES = (
+BASE_CASES = (
     Case(
         "self_attention",
         2, 4, 257, 257, 64, "none", 1.0,
@@ -59,6 +59,71 @@ CASES = (
         ("contiguous", "vision_qk_projected_v"),
     ),
 )
+
+SIZE_HEAD_DIMS = (
+    16, 32, 40, 48, 56, 59, 64, 72, 80, 96, 111, 112, 120, 128, 160, 192,
+    224, 232, 239, 240, 248, 256,
+)
+SIZE_SEQ_LENS = (
+    17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 196, 255, 256, 257, 392,
+    511, 512, 513,
+)
+SIZE_BATCHES = (1, 2, 3, 4, 6, 7, 8)
+# heads > 1 keeps transposed/mixed strides non-contiguous.
+SIZE_HEADS = (2, 4, 8, 16)
+SIZE_MASKS = ("none", "causal", "padding")
+SIZE_LAYOUTS = ("contiguous", "transposed", "packed_qkv", "mixed", "offset")
+# packed_qkv stacks Q/K/V, so it needs equal query and key lengths.
+SIZE_CROSS_LAYOUTS = ("contiguous", "transposed", "mixed", "offset")
+SIZE_QK_PAIRS = (
+    (1, 239), (3, 799), (113, 203), (128, 217), (113, 211), (108, 256),
+    (127, 512), (127, 513), (256, 512), (512, 256), (1024, 1024),
+)
+
+
+def _make_size_cases():
+    cases = []
+    # Square self-attention: each head_dim paired with a rotated sequence length.
+    for i, head_dim in enumerate(SIZE_HEAD_DIMS):
+        n = SIZE_SEQ_LENS[(i * 5) % len(SIZE_SEQ_LENS)]
+        cases.append(Case(
+            f"size_square_d{head_dim}_n{n}",
+            SIZE_BATCHES[i % len(SIZE_BATCHES)],
+            SIZE_HEADS[(i * 3) % len(SIZE_HEADS)],
+            n, n, head_dim,
+            SIZE_MASKS[(i + 1) % len(SIZE_MASKS)],
+            1.0,
+            (SIZE_LAYOUTS[i % len(SIZE_LAYOUTS)],),
+        ))
+    # Every sequence boundary at d=64 across layouts and masks.
+    for i, n in enumerate(SIZE_SEQ_LENS):
+        cases.append(Case(
+            f"size_seq_n{n}",
+            SIZE_BATCHES[(i + 3) % len(SIZE_BATCHES)],
+            SIZE_HEADS[(i + 1) % len(SIZE_HEADS)],
+            n, n, 64,
+            SIZE_MASKS[i % len(SIZE_MASKS)],
+            1.0,
+            (SIZE_LAYOUTS[(i * 2) % len(SIZE_LAYOUTS)],),
+        ))
+    # Unequal query/key lengths from test_flash_attn.py. Non-causal masks only:
+    # the reference aligns causal masks to the left, not bottom-right.
+    for i, (q_len, kv_len) in enumerate(SIZE_QK_PAIRS):
+        head_dim = SIZE_HEAD_DIMS[(i * 3 + 1) % len(SIZE_HEAD_DIMS)]
+        cases.append(Case(
+            f"size_cross_q{q_len}_k{kv_len}",
+            SIZE_BATCHES[(i + 1) % len(SIZE_BATCHES)],
+            SIZE_HEADS[(i * 2) % len(SIZE_HEADS)],
+            q_len, kv_len, head_dim,
+            "padding" if i % 2 else "none",
+            1.0,
+            (SIZE_CROSS_LAYOUTS[(i + 2) % len(SIZE_CROSS_LAYOUTS)],),
+        ))
+    return tuple(cases)
+
+
+SIZE_CASES = _make_size_cases()
+CASES = BASE_CASES + SIZE_CASES
 
 PARAMS = [(case, layout) for case in CASES for layout in case.layouts]
 PARAM_IDS = [f"{case.name}-{layout}" for case, layout in PARAMS]

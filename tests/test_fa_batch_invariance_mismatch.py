@@ -26,8 +26,10 @@ or directly for a manual check::
 
 The pytest entry point re-executes this file in two isolated Python processes
 with ``FA_BATCH_INVARIANCE_ENABLE=1`` so the variable is set before
-``flash_attn`` is imported, and requires all 220 result hashes to match across
-both processes.
+``flash_attn`` is imported, and requires all 280 result hashes to match across
+both processes.  A second test repeats the check on the sequence-length
+boundaries from the size regression (63/64/65, 127, 255/256/257, 511, 1023,
+2047/2048/2049).
 """
 
 from __future__ import annotations
@@ -54,9 +56,12 @@ DEFAULT_LOG_DIR = Path("/tmp/flash_attn_fa_bi_logs")
 
 SWEEP_LENGTHS = (128, 129, 256, 320, 512, 513, 1024, 1025, 2048, 4096)
 QUICK_LENGTHS = (129, 513, 1024, 4096)
-DECODE_BATCHES = (1, 2, 4, 8, 10, 12, 16, 32, 64)
+SIZE_SWEEP_LENGTHS = (63, 64, 65, 127, 255, 256, 257, 511, 1023, 2047, 2048, 2049)
+DECODE_BATCHES = (1, 2, 3, 4, 6, 7, 8, 10, 12, 16, 32, 64)
 MIXED_BATCH = 4
-EXPECTED_SWEEP_RECORDS = 220
+EXPECTED_SWEEP_RECORDS = 280
+SIZE_DECODE_BATCHES = (1, 2, 3, 4, 7, 8, 16, 64)
+SIZE_EXPECTED_RECORDS = 2 * len(SIZE_SWEEP_LENGTHS) * (len(SIZE_DECODE_BATCHES) + 2)
 
 torch.set_num_threads(1)
 
@@ -85,8 +90,10 @@ def run(inputs, dtype, batch, mixed=False):
     cache[table[:, t // 64], 1, :, t % 64, :] = v0
     k, v = cache.to(dtype).cuda().unbind(1)
     assert k.shape[1:] == (4, 64, 128)
-    qlens = [1] + [72 if mixed else 1] * (batch - 1)
-    klens = [n] + [72 if mixed else n] * (batch - 1)
+    # Keep the prefill request within the pages allocated for n tokens.
+    mixed_len = min(72, n)
+    qlens = [1] + [mixed_len if mixed else 1] * (batch - 1)
+    klens = [n] + [mixed_len if mixed else n] * (batch - 1)
     q = q0.expand(sum(qlens), -1, -1).contiguous().cuda()
     scale = torch.ones(1, device="cuda", dtype=torch.float32)
     out = torch.full_like(q, float("nan"))
@@ -154,7 +161,7 @@ def report(ref, y, mode, b):
     }
 
 
-def _run_cases(lengths):
+def _run_cases(lengths, decode_batches=DECODE_BATCHES):
     failures = []
     records = []
     print(version("flash-attn"), torch.__version__, torch.cuda.get_device_properties(0))
@@ -163,7 +170,7 @@ def _run_cases(lengths):
             print("case", dt, n)
             inputs = make_inputs(n, dt)
             ref = run(inputs, dt, 1)
-            cases = [("decode", b) for b in DECODE_BATCHES]
+            cases = [("decode", b) for b in decode_batches]
             cases += [("mixed", MIXED_BATCH), ("repeat", 1)]
             for mode, b in cases:
                 y = run(inputs, dt, b, mixed=mode == "mixed")
@@ -180,6 +187,11 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--sweep", action="store_true")
     ap.add_argument(
+        "--sizes",
+        action="store_true",
+        help="Sweep the sequence-length boundaries from the size regression",
+    )
+    ap.add_argument(
         "--check",
         action="store_true",
         help="Fail on any bit difference with BI enabled",
@@ -193,8 +205,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.check and os.environ.get("FA_BATCH_INVARIANCE_ENABLE") != "1":
         ap.error("Set FA_BATCH_INVARIANCE_ENABLE=1 before starting Python")
-    lengths = SWEEP_LENGTHS if a.sweep else QUICK_LENGTHS
-    records, failures = _run_cases(lengths)
+    if a.sizes:
+        lengths, decode_batches = SIZE_SWEEP_LENGTHS, SIZE_DECODE_BATCHES
+    elif a.sweep:
+        lengths, decode_batches = SWEEP_LENGTHS, DECODE_BATCHES
+    else:
+        lengths, decode_batches = QUICK_LENGTHS, DECODE_BATCHES
+    records, failures = _run_cases(lengths, decode_batches)
     if a.json is not None:
         a.json.write_text(json.dumps(records, indent=2) + "\n", encoding="utf-8")
     if a.check and failures:
@@ -211,7 +228,7 @@ def _log_dir():
     return log_dir
 
 
-def _run_process(log_path, json_path):
+def _run_process(log_path, json_path, sizes=False):
     """Run the public API sweep in a clean process with BI enabled."""
     env = os.environ.copy()
     env["FA_BATCH_INVARIANCE_ENABLE"] = "1"
@@ -220,7 +237,7 @@ def _run_process(log_path, json_path):
         "-I",
         "-u",
         str(SCRIPT),
-        "--sweep",
+        "--sizes" if sizes else "--sweep",
         "--check",
         "--json",
         str(json_path),
@@ -264,10 +281,10 @@ def test_flash_attn_public_api_batch_invariance():
 
     for dtype in ("torch.bfloat16", "torch.float8_e5m2"):
         rows = [r for r in first if r["dtype"] == dtype]
-        assert len(rows) == 110, (dtype, len(rows))
+        assert len(rows) == 140, (dtype, len(rows))
         assert sum(
             1 for r in rows if r["mode"] == "decode" and r["batch"] != 1
-        ) == 80, dtype
+        ) == 110, dtype
         assert sum(1 for r in rows if r["mode"] == "mixed") == 10, dtype
         bad = [r for r in rows if r["bits_different_elements"] != 0]
         assert not bad, (dtype, bad[:5])
@@ -286,6 +303,25 @@ def test_flash_attn_public_api_batch_invariance():
     assert first_hashes == second_hashes, (
         f"FA output hashes differ between the two operator processes; logs={log_dir}"
     )
+
+
+def test_flash_attn_public_api_batch_invariance_size_boundaries():
+    """Bit-exact batch invariance on the sequence-length size boundaries."""
+    assert torch.cuda.is_available(), "A visible HCU/GPU device is required"
+    log_dir = _log_dir()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    log_path = log_dir / f"{stamp}_fa-bi-operator-sizes.log"
+    json_path = log_dir / f"{stamp}_fa-bi-operator-sizes.json"
+    records = _run_process(log_path, json_path, sizes=True)
+    assert len(records) == SIZE_EXPECTED_RECORDS, (
+        f"expected {SIZE_EXPECTED_RECORDS} size records, got {len(records)}; logs={log_dir}"
+    )
+    per_dtype = len(SIZE_SWEEP_LENGTHS) * (len(SIZE_DECODE_BATCHES) + 2)
+    for dtype in ("torch.bfloat16", "torch.float8_e5m2"):
+        rows = [r for r in records if r["dtype"] == dtype]
+        assert len(rows) == per_dtype, (dtype, len(rows))
+        bad = [r for r in rows if r["bits_different_elements"] != 0]
+        assert not bad, (dtype, bad[:5])
 
 
 if __name__ == "__main__":
