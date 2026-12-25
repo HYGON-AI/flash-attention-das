@@ -7841,10 +7841,9 @@ inline __device__ void compute_attn(const Params &params) {
 
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Return_softmax, typename Params>
 inline __device__ void compute_attn_16x64(const Params &params) {
-    bool need_switch = Is_causal || (params.seqlen_q>8192&&params.h==40);
-    const int m_block = need_switch?blockIdx.z:blockIdx.x;
-    const int bidb = need_switch?blockIdx.y:blockIdx.z;
-    const int bidh = need_switch?blockIdx.x:blockIdx.y;
+    const int m_block = Is_causal?gridDim.z - 1 - blockIdx.z:blockIdx.x;
+    const int bidb = Is_causal?blockIdx.y:blockIdx.z;
+    const int bidh = Is_causal?blockIdx.x:blockIdx.y;
     const BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
     using index_t = typename Kernel_traits::index_t;
     index_t binfo_q_offset = binfo.q_offset(params.q_batch_stride, params.q_row_stride, bidb);
