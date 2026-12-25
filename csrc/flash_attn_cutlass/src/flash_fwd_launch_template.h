@@ -213,7 +213,7 @@ void run_flash_fwd_16x64(Flash_fwd_params &params, cudaStream_t stream) {
     constexpr size_t smem_size = Kernel_traits::kSmemSize;
     const int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;//2
     dim3 grid;
-    if (Is_causal||(params.seqlen_q>8192&&params.h==40))grid=dim3(params.h, params.b,num_m_block);
+    if constexpr(Is_causal)grid=dim3(params.h, params.b,num_m_block);
     else grid=dim3(num_m_block,params.h, params.b);
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
     const bool is_even_K = params.d == Kernel_traits::kHeadDim;
