@@ -45,6 +45,22 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_mls_ds(
     v_srsrc[2] = seqlen_v_stride; // stride
     v_srsrc[3] = 0;
 
+    // The last 64 columns of D192 use two 16-row loads per 32-row slice.
+    // A fully masked half must not start outside V. Reuse the first rows
+    // of this block, as the corresponding probabilities are already zero.
+    auto set_v_tail_src = [&](int slice) {
+        int row = slice * WARP_K + (warp_id % 2) * 16;
+        int filter = 0;
+        if constexpr (!Is_even_MN) {
+            if (row >= max_seq_kv_offset) { row = 0; }
+            filter = inline_min_max<0, 15>(row + 16 - max_seq_kv_offset);
+        }
+        const int col = (WARP_NUM + warp_id / 2) * 32;
+        *(uint64_t*)&v_srsrc = VA_LIMIT_BITS(*(uint64_t*)&v_ptr + (row * seqlen_v_stride + col) * ELEMENT_BYTES);
+        v_srsrc[3] = filter << 8;
+        if constexpr (TailTile16 == 2) { v_srsrc[3] += 0x20000; }
+    };
+
     int lds_stage_id = 1;
     for (int n_loop = 1; n_loop < (kBlockK / WARP_K); ++n_loop) {
         if constexpr (kHeadDimV == 128) {
@@ -64,16 +80,7 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_mls_ds(
             flash::wait_all_warp_arrived();
             inline_matrix_load_32x32_b16_lds<0, 1>(v_lds, v_srsrc, lds_offset, 0);
         } else if constexpr (kHeadDimV == 192) {
-            int warp_id_m = warp_id % 2;    // w0 w2
-            int warp_id_n = warp_id / 2;    // w1 w3
-            int n_load = 1;   
-            int n_loop_ = n_loop - 1; // Add this to support headdimv>128, we have to deal with previous n_loop
-            *(uint64_t*)&v_srsrc = VA_LIMIT_BITS(*(uint64_t*)&v_ptr + (n_loop_ * WARP_K * seqlen_v_stride + warp_id_m * 16 * seqlen_v_stride + warp_id_n * 32 + n_load * WARP_NUM * 32) * ELEMENT_BYTES);
-            if constexpr (true) {
-                int nm_filter = inline_min_max<0, 16>(n_loop_ * WARP_K + warp_id_m * 16 + 16 - max_seq_kv_offset); // 重新计算 nm_filter
-                v_srsrc[3]    = max_seq_kv_offset % kBlockK == 0 ? 0: nm_filter << 8;
-                if constexpr (TailTile16 == 2) { v_srsrc[3] += 0x20000; }
-            }
+            set_v_tail_src(n_loop - 1);
             int lds_offset = (lds_stage_id * WARP_K * kHeadDimV_OPT + warp_id * 32 * 16) * ELEMENT_BYTES;
             flash::wait_all_warp_arrived();
             inline_matrix_load_32x16_b16_lds<0, 1>(v_lds, v_srsrc, lds_offset, 0);
@@ -216,23 +223,8 @@ __forceinline__ __device__ void pv_gemm_prefetch_k_mls_ds(
         constexpr int n_loop = kBlockK / WARP_K;
         // MLS for special headdimV
         if constexpr (kHeadDimV == 192) {
-            int warp_id_m = warp_id % 2;    // w0 w2
-            int warp_id_n = warp_id / 2;    // w1 w3
-            constexpr int n_loop_ = n_loop - 1;
-            int n_load = 1;
             lds_stage_id ^= 1;
-            
-            if constexpr (Is_even_MN) {
-                *(uint64_t*)&v_srsrc = VA_LIMIT_BITS(*(uint64_t*)&v_ptr + (n_loop_ * WARP_K * seqlen_v_stride + warp_id_m * 16 * seqlen_v_stride + warp_id_n * 32 + n_load * WARP_NUM * 32) * ELEMENT_BYTES);
-                if constexpr (TailTile16 == 2) { v_srsrc[3] += 0x20000; }
-            } else {
-                int nm_filter_max = n_loop_ * WARP_K + warp_id_m * 16 + 16 - max_seq_kv_offset;
-                int real_mls_loop = nm_filter_max >= 16 ? 0: n_loop_; // 如果全越界了, 则只访问 n_loop = 0 的那波数据
-                int nm_filter     = inline_min_max<0, 16>(real_mls_loop * WARP_K + warp_id_m * 16 + 16 - max_seq_kv_offset); // 重新计算 nm_filter
-                v_srsrc[3]        = nm_filter << 8;
-                if constexpr (TailTile16 == 2) { v_srsrc[3] += 0x20000; }
-                *(uint64_t*)&v_srsrc = VA_LIMIT_BITS(*(uint64_t*)&v_ptr + (real_mls_loop * WARP_K * seqlen_v_stride + warp_id_m * 16 * seqlen_v_stride + warp_id_n * 32 + n_load * WARP_NUM * 32) * ELEMENT_BYTES);
-            }
+            set_v_tail_src(n_loop - 1);
             int lds_offset = (lds_stage_id * WARP_K * kHeadDimV_OPT + warp_id * 32 * 16) * ELEMENT_BYTES;
             flash::wait_all_warp_arrived();
             inline_matrix_load_32x16_b16_lds<0, 1>(v_lds, v_srsrc, lds_offset, 0);
