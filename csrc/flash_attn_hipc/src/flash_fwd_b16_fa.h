@@ -574,7 +574,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
             if constexpr (std::is_same_v<Element, bhalf_t> && !Is_causal && !Is_local &&
                           !Has_alibi && Is_even_MN && WARP_M == 32 &&
                           kHeadDim == 128 && kHeadDimV == 128 && Layout == 1) {
-                convert_pk_bf16_half_ulp<WARP_M, kBlockN>(p_reg, s_reg);
+                convert_pk_bf16_rne<WARP_M, kBlockN>(p_reg, s_reg);
             } else
 #endif
             {
@@ -714,7 +714,7 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
             if constexpr (std::is_same_v<Element, bhalf_t> && !Is_causal && !Is_local &&
                           !Has_alibi && Is_even_MN && WARP_M == 32 &&
                           kHeadDim == 128 && kHeadDimV == 128 && Layout == 1) {
-                convert_pk_bf16_half_ulp<WARP_M, kBlockN>(p_reg, s_reg);
+                convert_pk_bf16_rne<WARP_M, kBlockN>(p_reg, s_reg);
             } else
 #endif
             {
