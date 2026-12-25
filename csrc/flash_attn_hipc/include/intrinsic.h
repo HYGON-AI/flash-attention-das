@@ -566,7 +566,7 @@ inline __HOST_DEVICE__ bhalf_t inlineasm_float2bfloat16_nonan(const float f) {
 #else
     // for inf, 0x7f80-0000 + 0x0000-7fff + (0x7f80 & 1) = 0x7f80-7ffff, and >> 16 -> 0x7f80, still inf
     // for nan, no process, for input is from softmax, > 0 and no nan
-    // for others, actually, not totally rounding to nearest even, no case of mantissa 1000
+    // Finite values round to nearest even: an exact tie increments only an odd retained LSB.
     union {
 		float fp32;
 		unsigned int u32;
@@ -855,7 +855,8 @@ inline __host__ __device__ auto DownCastPair<float, half_t>(const vec2_Element<f
     auto result = __builtin_hcu_cvt_pk_f16_f32(source[0], source[1], false/*clamp*/, 0/*o_modifier*/);
     return *(vec2_Element<half_t>*)(&result);
 #else
-    return __builtin_amdgcn_cvt_pkrtz(source[0], source[1]);
+    // Scalar conversions round to nearest even.
+    return vec2_Element<half_t>{static_cast<_Float16>(source[0]), static_cast<_Float16>(source[1])};
 #endif
 }
 
@@ -885,7 +886,8 @@ inline __host__ __device__ auto DownCastPairNoPack<float, half_t>(const float sr
     auto result = __builtin_hcu_cvt_pk_f16_f32(src0, src1, false/*clamp*/, 0/*o_modifier*/);
     return *(vec2_Element<half_t>*)(&result);
 #else
-    return __builtin_amdgcn_cvt_pkrtz(src0, src1);
+    // Scalar conversions round to nearest even.
+    return vec2_Element<half_t>{static_cast<_Float16>(src0), static_cast<_Float16>(src1)};
 #endif
 }
 
