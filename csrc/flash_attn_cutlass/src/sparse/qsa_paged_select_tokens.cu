@@ -46,7 +46,7 @@ template<int FixedRatio, int FixedBlockTopK, bool Deterministic>
 __global__ void expand_blocks(
         const int32_t* blocks, const int32_t* requests, const int64_t* positions,
         const int32_t* lengths, int32_t* output, int num_requests,
-        int runtime_ratio, int runtime_block_topk, int columns) {
+        int runtime_ratio, int runtime_block_topk, int columns, bool reader_layout) {
     const int64_t row = blockIdx.x;
     const int ratio = FixedRatio ? FixedRatio : runtime_ratio;
     const int block_topk = FixedBlockTopK ? FixedBlockTopK : runtime_block_topk;
@@ -60,7 +60,8 @@ __global__ void expand_blocks(
     const int64_t prefix = min(visible, int64_t(block_topk)) * ratio;
     const int tail = Deterministic ? int(causal_length % ratio)
         : position < 0 || remainder == ratio - 1 ? 0 : remainder + 1;
-    const int64_t tail_start = position < 0 ? 0 : position - remainder;
+    const int64_t tail_start = Deterministic ? causal_length - tail : position < 0 ? 0 : position - remainder;
+    const bool descending = Deterministic && !reader_layout;
 
     for (int64_t tile = int64_t(blockIdx.y) * kExpandTile; tile < width;
          tile += int64_t(gridDim.y) * kExpandTile) {
@@ -69,8 +70,8 @@ __global__ void expand_blocks(
             const int64_t column = tile + i + threadIdx.x;
             if (column >= width) continue;
             int64_t token = -1;
-            const int64_t group_column = Deterministic ? column - tail : column;
-            if (Deterministic && group_column < 0) {
+            const int64_t group_column = descending ? column - tail : column;
+            if (descending && group_column < 0) {
                 token = causal_length - 1 - column;
             } else if (group_column < prefix) {
                 const int rank = int(group_column / ratio);
@@ -79,9 +80,9 @@ __global__ void expand_blocks(
                     ? (Deterministic ? int(visible) - 1 - rank : rank) : blocks[row * block_topk + rank];
                 const int lane = int(group_column % ratio);
                 if (block >= 0 && block < visible) {
-                    token = int64_t(block) * ratio + (Deterministic ? ratio - 1 - lane : lane);
+                    token = int64_t(block) * ratio + (descending ? ratio - 1 - lane : lane);
                 }
-            } else if (!Deterministic && column - prefix < tail && tail_start < length) {
+            } else if (!descending && column - prefix < tail && tail_start < length) {
                 token = tail_start + column - prefix;
             }
             output[row * width + column] = token >= 0 && token < length ? int32_t(token) : -1;
@@ -97,7 +98,7 @@ at::Tensor select_tokens(
         const at::Tensor& token_to_req, const at::Tensor& query_positions,
         const at::Tensor& sequence_lengths, int64_t token_topk, int64_t compress_ratio,
         c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
-        c10::optional<double> score_scale, int64_t workspace_mib) {
+        c10::optional<double> score_scale, int64_t workspace_mib, bool reader_layout = false) {
     using namespace sparse_attention_detail;
     constexpr int64_t kIntMax = std::numeric_limits<int32_t>::max();
     constexpr int64_t kMiB = 1024 * 1024;
@@ -183,7 +184,7 @@ at::Tensor select_tokens(
                         logits.data_ptr<float>(), int(columns),
                         token_to_req.data_ptr<int32_t>() + start, query_positions.data_ptr<int64_t>() + start,
                         sequence_lengths.data_ptr<int32_t>(), int(page_table.size(0)),
-                        result.data_ptr<int32_t>() + start * width);
+                        result.data_ptr<int32_t>() + start * width, Deterministic && reader_layout);
                 };
                 constexpr std::true_type yes{};
                 constexpr std::false_type no{};
@@ -224,7 +225,7 @@ at::Tensor select_tokens(
         expand_blocks<ratio, top, Deterministic><<<grid, kExpandThreads, 0, stream>>>(
             selected, token_to_req.data_ptr<int32_t>(), query_positions.data_ptr<int64_t>(),
             sequence_lengths.data_ptr<int32_t>(), result.data_ptr<int32_t>(), int(page_table.size(0)),
-            int(compress_ratio), int(block_topk), int(columns));
+            int(compress_ratio), int(block_topk), int(columns), Deterministic && reader_layout);
     };
     if (ratio4 && top512) expand(std::true_type{});
     else expand(std::false_type{});
@@ -237,10 +238,10 @@ at::Tensor qsa_paged_select_tokens(
         const at::Tensor& token_to_req, const at::Tensor& query_positions,
         const at::Tensor& sequence_lengths, int64_t token_topk, int64_t compress_ratio,
         c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
-        c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic) {
+        c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic, bool reader_layout) {
     if (deterministic) {
         return select_tokens<true>(q, k_cache, page_table, token_to_req, query_positions,
-            sequence_lengths, token_topk, compress_ratio, max_seq_len, out, score_scale, workspace_mib);
+            sequence_lengths, token_topk, compress_ratio, max_seq_len, out, score_scale, workspace_mib, reader_layout);
     }
     return select_tokens<false>(q, k_cache, page_table, token_to_req, query_positions,
         sequence_lengths, token_topk, compress_ratio, max_seq_len, out, score_scale, workspace_mib);

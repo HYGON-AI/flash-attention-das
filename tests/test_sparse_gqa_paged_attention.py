@@ -120,8 +120,10 @@ def test_sparse_gqa_paged_prefill_page_lookup(page, group):
                                atol=0.01, rtol=0.01)
 
 
-@pytest.mark.parametrize("page,kv_heads", [(2176, 2), (2144, 1)])
-def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
+@pytest.mark.parametrize("page,kv_heads,pages_per_request", [
+    (2176, 2, 2), (2144, 1, 2), pytest.param(2144, 2, 28, id="long-two-requests"),
+])
+def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads, pages_per_request):
     """Overlapping rows, partial quads, an odd tail and device-side rerouting."""
     if not torch.version.hip or not torch.cuda.is_available():
         pytest.skip(
@@ -135,35 +137,47 @@ def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
     opts = dict(device="cuda", dtype=torch.bfloat16)
     q = torch.randn(rows, heads, 256, **opts)
     gate = torch.randn(rows, heads, 512, **opts)[..., :256]
-    kv = torch.randn(2, kv_heads, page, 512, **opts).to(torch.float8_e5m2)
+    kv = torch.randn(2 * pages_per_request, kv_heads, page, 512, **opts).to(torch.float8_e5m2)
     k, v = kv.transpose(1, 2).chunk(2, dim=-1)
-    # Logical page 1 maps to physical page 0. Use padded metadata and out.
+    # In the long case, read near the end of the 60K logical cache.
     ids = torch.full((rows, 2056), -1, device="cuda", dtype=torch.int32)[:, :2051]
-    ids[:, :2048] = torch.arange(2048, device="cuda")
+    ids[:, :2048] = (pages_per_request - 2) * page + torch.arange(2048, device="cuda")
     ids[1::2, :2048] += 128
-    ids[:, 2048:] = ids.new_tensor([2800, 2801, 2802])
+    last_quad = pages_per_request * page - 4
+    ids[:, 2048:] = ids.new_tensor([last_quad, last_quad + 1, last_quad + 2])
     ids[0, 2049] = -1
     ids[2].fill_(-1)
-    table = ids.new_tensor([[1, 0, -1], [0, 1, -1]])[:, :2]
+    table = ids.new_full((2, pages_per_request + 4), -1)
+    table[:, :pages_per_request] = torch.arange(2 * pages_per_request, device="cuda").view(2, -1).flip(1)
     owner = ids.new_zeros(rows)
+    boundary = rows // 2 + 1
+    owner[boundary:] = 1
+    context_lengths = None
+    if pages_per_request > 2:
+        # The second request uses only two pages of a wide, padded table.
+        ids[boundary:, :2048] -= (pages_per_request - 2) * page
+        ids[boundary:, 2048:] -= (pages_per_request - 2) * page
+        context_lengths = (pages_per_request * page, 2 * page)
     ks, vs = torch.tensor(0.5, device="cuda"), torch.tensor(1.25, device="cuda")
     buf = torch.full((rows + 2, heads, 264), float("nan"), **opts)
     out = buf[1:-1, :, :256]
-    sample = [0, 1, 2, 3, rows - 1]
+    sample = [0, 1, 2, 3, boundary - 1, boundary, rows - 1]
 
-    def run():
-        return sparse_gqa_paged_attn_fp8_func(q, k, v, ids, table, owner,
-                                               out=out, k_scale=ks, v_scale=vs, gate=gate)
+    def run(lengths=context_lengths):
+        return sparse_gqa_paged_attn_fp8_func(q, k, v, ids, table, owner, out=out,
+                                             k_scale=ks, v_scale=vs, gate=gate,
+                                             context_lengths=lengths)
 
     def check():
         assert buf[0].isnan().all() and buf[-1].isnan().all() and buf[..., 256:].isnan().all()
         assert out.isfinite().all()
         for row in sample:
+            request = int(owner[row])
             logical = ids[row][ids[row] >= 0].long()
-            if not logical.numel():
+            if not 0 <= request < table.size(0) or not logical.numel():
                 assert not out[row].count_nonzero()
                 continue
-            physical = table[owner[row].long(), logical // page].long()
+            physical = table[request, logical // page].long()
             tokens = kv.view(torch.uint8)[physical, :, logical % page].view(kv.dtype).float().transpose(0, 1)
             keys, values = tokens.chunk(2, dim=-1)
             query = q[row].float().reshape(kv_heads, 8, 256)
@@ -175,6 +189,21 @@ def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
     assert run() is out
     check()
     original = out.clone()
+    if context_lengths is not None:
+        with pytest.raises(TypeError, match="host integers"):
+            run(torch.tensor(context_lengths, device="cuda"))
+        with pytest.raises(RuntimeError, match="one host length"):
+            run([context_lengths[0]])
+        with pytest.raises(RuntimeError, match="nonnegative"):
+            run((-1, context_lengths[1]))
+        # A stale bound is an allocation hint. Later logical tokens still
+        # participate in the attention output via the regular reader.
+        fallback = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(fallback):
+            run((32, 0))
+        out.fill_(float("nan"))
+        fallback.replay()
+        check()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
@@ -187,12 +216,63 @@ def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
     graph.replay()
     check()
     ids[0].copy_(saved)
-    owner[1] = 1
-    out.fill_(float("nan"))
-    graph.replay()
-    check()
-    owner[1] = 0
+    for first, second in ((0, 1), (0, table.size(0)), (-1, 0)):
+        owner[0], owner[1] = first, second
+        out.fill_(float("nan"))
+        graph.replay()
+        check()
+    owner[:2].zero_()
     vs.fill_(1.25)
     out.fill_(float("nan"))
     graph.replay()
     assert torch.equal(out, original)
+
+
+def test_qsa_paged_prefill_fp8_composes_selector_and_reader():
+    if not torch.version.hip or not torch.cuda.is_available():
+        pytest.skip("requires a HIP device")
+    from flash_attn import (
+        qsa_paged_prefill_fp8_func,
+        qsa_paged_select_tokens_func,
+        sparse_gqa_paged_attn_fp8_func,
+    )
+
+    torch.manual_seed(1730)
+    rows, query_heads, kv_heads, dim = 4096, 16, 2, 256
+    context, page, index_page = 8192, 2144, 512
+    query_lengths = (rows // 2, rows // 2)
+    context_lengths = (context, context)
+    opts = dict(device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, query_heads, dim, **opts)
+    index_q = torch.randn(rows, 4, 128, **opts)
+    index_k = torch.randn(8, index_page, 1, 128, **opts)
+    kv = torch.randn(8, kv_heads, page, 512, **opts).to(torch.float8_e5m2)
+    k, v = kv.transpose(1, 2).chunk(2, dim=-1)
+    table = torch.arange(8, device="cuda", dtype=torch.int32).view(2, 4)
+    index_table = torch.tensor(
+        [[4, 5, 6, 7], [0, 1, 2, 3]], device="cuda", dtype=torch.int32
+    )
+    owners = torch.cat([
+        torch.zeros(query_lengths[0], device="cuda", dtype=torch.int32),
+        torch.ones(query_lengths[1], device="cuda", dtype=torch.int32),
+    ])
+    positions = torch.full((rows,), context - 1, device="cuda", dtype=torch.int64)
+    lengths = torch.full((2,), context, device="cuda", dtype=torch.int32)
+    scale = torch.ones((), device="cuda")
+
+    fused = qsa_paged_prefill_fp8_func(
+        q, k, v, index_q, index_k, table, owners, positions, lengths,
+        scale, scale, query_lengths=query_lengths, context_lengths=context_lengths,
+        index_page_table=index_table,
+        max_seq_len=context, deterministic=True, kv_cache_dtype="fp8_e5m2",
+    )
+    indices = qsa_paged_select_tokens_func(
+        index_q, index_k, index_table, owners, positions, lengths,
+        max_seq_len=context, deterministic=True,
+    )
+    separate = sparse_gqa_paged_attn_fp8_func(
+        q, k, v, indices, table, owners, k_scale=scale, v_scale=scale,
+        kv_cache_dtype="fp8_e5m2", context_lengths=context_lengths,
+        query_lengths=query_lengths,
+    )
+    torch.testing.assert_close(fused, separate, atol=0.01, rtol=0.01)

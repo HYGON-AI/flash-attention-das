@@ -3366,6 +3366,13 @@ def sparse_gqa_paged_attn_func(
     return result if out is None else out
 
 
+def _validate_host_lengths(name: str, values: Optional[Union[List[int], Tuple[int, ...]]]) -> None:
+    if values is not None and (
+        not isinstance(values, (tuple, list)) or any(type(n) is not int for n in values)
+    ):
+        raise TypeError(f"{name} must be a list or tuple of host integers")
+
+
 def sparse_gqa_paged_attn_fp8_func(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3379,6 +3386,8 @@ def sparse_gqa_paged_attn_fp8_func(
     *,
     kv_cache_dtype: Optional[str] = None,
     gate: Optional[torch.Tensor] = None,
+    context_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
+    query_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
 ) -> torch.Tensor:
     """Paged QSA with BF16 Q/output, E4M3FN or E5M2 KV, and device scales.
 
@@ -3391,12 +3400,84 @@ def sparse_gqa_paged_attn_fp8_func(
     FNUZ and per-head scales are not supported. Uses the current stream and
     reads scales on every graph replay. BF16 Q/P MMAC, not FP8 Q/P compute.
     Optional BF16 gate [M,Hq,D] applies sigmoid gating at the final store.
+    Optional context_lengths is a list or tuple of host KV lengths in tokens,
+    in block_table row order. It sizes the gfx936 G8 paired reader workspace
+    independently of page-table padding. An omitted hint uses the short
+    workspace budget. Indices beyond the allocated workspace use the regular
+    reader, including when the KV length grows during graph replay.
+    query_lengths optionally describes the consecutive query rows per request,
+    in the same order. The sum must equal the row count. Both host hints are
+    for scheduling only. The device token_to_req always selects the KV pages.
     """
+    kwargs = {}
+    for name, values in (("context_lengths", context_lengths), ("query_lengths", query_lengths)):
+        _validate_host_lengths(name, values)
+        if values is not None:
+            kwargs[name] = values
     result = flash_attn_cuda.sparse_gqa_paged_attention_fp8(
         q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-        out, k_scale, v_scale, kv_cache_dtype, gate,
+        out, k_scale, v_scale, kv_cache_dtype, gate, **kwargs,
     )
     return result if out is None else out
+
+
+def qsa_paged_prefill_fp8_func(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    index_q: torch.Tensor,
+    index_k_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    *,
+    query_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
+    context_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
+    index_page_table: Optional[torch.Tensor] = None,
+    token_topk: int = 2048,
+    compress_ratio: int = 4,
+    max_seq_len: Optional[int] = None,
+    score_scale: Optional[float] = None,
+    workspace_mib: int = 128,
+    deterministic: bool = False,
+    out: Optional[torch.Tensor] = None,
+    kv_cache_dtype: Optional[str] = None,
+    gate: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Select once over the batch and run paged FP8 sparse attention.
+
+    Uses the selector and reader tensor contracts. By default the compressed
+    index and KV caches share a page table. Pass index_page_table for an
+    independent mapping with the same request order. Optional host query and
+    context lengths are scheduling hints, never replacements for device metadata.
+    max_seq_len is a selector upper bound and must cover all graph replays.
+
+    Deterministic selection preserves the standalone selector's cutoff tie
+    break and selected tokens. The private buffer may use ascending lanes
+    within each group, so BF16 rounding can differ from two standalone calls.
+    """
+    _validate_host_lengths("context_lengths", context_lengths)
+    _validate_host_lengths("query_lengths", query_lengths)
+    index_table = block_table if index_page_table is None else index_page_table
+    if index_table.ndim != 2 or block_table.ndim != 2 or index_table.size(0) != block_table.size(0):
+        raise ValueError("index and KV page tables must have the same number of requests")
+    if q.ndim != 3 or index_q.ndim != 3 or q.size(0) != index_q.size(0) or q.device != index_q.device:
+        raise ValueError("q and index_q must have the same row count and device")
+    reader_layout = (context_lengths is not None and deterministic and compress_ratio == 4
+                     and token_topk == 2048 and q.size(0) >= 4096
+                     and k_cache.ndim == 4 and q.size(1) == 8 * k_cache.size(2) and q.size(2) == 256)
+    indices = flash_attn_cuda.qsa_paged_select_tokens(
+        index_q, index_k_cache, index_table, token_to_req, query_positions, sequence_lengths,
+        token_topk, compress_ratio, max_seq_len, None, score_scale, workspace_mib,
+        deterministic, reader_layout,
+    )
+    return sparse_gqa_paged_attn_fp8_func(
+        q, k_cache, v_cache, indices, block_table, token_to_req, out, k_scale, v_scale,
+        kv_cache_dtype=kv_cache_dtype, gate=gate, context_lengths=context_lengths, query_lengths=query_lengths,
+    )
 
 
 def sparse_gqa_attention_backward(

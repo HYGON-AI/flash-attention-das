@@ -747,7 +747,7 @@ constexpr int kOrderWaves = 8;
 static_assert(kMinHalfSlots >= 4 * 64, "G8 order probe reads four slots per lane");
 template <int Unused = 0>
 __global__ __launch_bounds__(64 * kOrderWaves) void g8_order_probe(const int *ids, const int *requests, int64_t rows,
-                               int64_t stride, int *policy, bool try_packed) {
+                               int64_t stride, int *policy, bool try_packed, bool long_context) {
 #if defined(__gfx936__)
     const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int64_t row = 2 * ((2 * wave + 1) * (rows / 2) / (2 * kOrderWaves));
@@ -780,6 +780,8 @@ __global__ __launch_bounds__(64 * kOrderWaves) void g8_order_probe(const int *id
         }
         // A sample is only a hint. The paired reader rechecks every slot.
         if (matched >= kOrderWaves - 1) *policy = 2;
+        else if (long_context && try_packed && grouped_pairs + spread >= kOrderWaves / 2)
+            *policy = g8_pair::kPolicy;
         else if (spread >= kOrderWaves - 1) *policy = 1;
         else *policy = try_packed && grouped_pairs >= kOrderWaves / 2 ? g8_pair::kPolicy : 0;
     }
@@ -1381,6 +1383,26 @@ void Fp8Launch::launch_direct(SmallGroupPagedSchedule schedule, bool use_half, b
                               bool probe_g8) const {
     using namespace sparse_attention_detail;
     const int splits = schedule.splits;
+    // Partition only a large unsplit G8 prefill grid. The regular reader sees
+    // the original owner IDs and table even when a captured span goes stale.
+    if (probe_g8 && use_half && Cache::e5 && group == 8 && splits == 1 &&
+        (!query_lengths.empty() || q.size(0) > g8_pair::kRowsPerPlan) && g8_pair::eligible(*this)) {
+        const auto launch_span = [&](int64_t start, int64_t rows, int64_t first, int64_t count) {
+            const auto sub_q = q.narrow(0, start, rows);
+            const auto sub_ids = logical_indices.narrow(0, start, rows);
+            const auto sub_owners = token_to_req.narrow(0, start, rows);
+            const auto sub_out = out.narrow(0, start, rows);
+            PagedOutput dst = output;
+            dst.data = sub_out.data_ptr<at::BFloat16>();
+            if (dst.gate) dst.gate += start * dst.gs0;
+            const Fp8Launch span{sub_q, k_cache, v_cache, sub_ids, block_table, sub_owners,
+                sub_out, dst, k_scale_ptr, v_scale_ptr, stream, rows * k_cache.size(2), group,
+                device_cus, grid_limits, false, context_lengths, {}, first, count};
+            span.launch_direct<Cache>(schedule, use_half, arch936, true);
+        };
+        g8_pair::for_each_span(*this, launch_span);
+        return;
+    }
     const PagedSplitWorkspace split_state(q, splits);
     auto launch_small_group = [&](auto group_tag, auto wave_tag, auto split_tag,
                                   auto density_tag) {
@@ -1459,20 +1481,22 @@ void Fp8Launch::launch_direct(SmallGroupPagedSchedule schedule, bool use_half, b
                 if constexpr (Cache::e5 && Cache::shared_offsets && Cache::packed_nan &&
                               Rows == 1 && decltype(group_tag)::value == 8 && !decltype(split_tag)::value) {
                     if (probe_g8) {
-                        const bool compact = k_cache.size(1) < kGroupedAddressSpan;
+                        const auto layout = g8_pair::make_layout(*this);
+                        const bool try_packed = layout.count != 0;
+                        const bool compact = !try_packed && k_cache.size(1) < kGroupedAddressSpan;
                         // Compact reads only the policy. Pair flags are per two rows and KV head.
                         const int64_t flags = compact ? 0 : ((q.size(0) + 1) / 2) * k_cache.size(2);
                         auto order = at::empty({1 + flags}, logical_indices.options());
-                        const bool try_packed = g8_pair::eligible(*this);
                         g8_order_probe<><<<1, kOrderWaves * 64, 0, stream>>>(
                             logical_indices.data_ptr<int32_t>(), token_to_req.data_ptr<int32_t>(),
-                            q.size(0), logical_indices.stride(0), order.data_ptr<int32_t>(), try_packed);
+                            q.size(0), logical_indices.stride(0), order.data_ptr<int32_t>(), try_packed,
+                            layout.words * 32 > g8_pair::kDefaultQuads);
                         C10_CUDA_KERNEL_LAUNCH_CHECK();
                         if (compact) {
                             emit(std::true_type{}, std::true_type{}, std::false_type{}, order.data_ptr<int32_t>());
                         } else {
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
-                            if (try_packed) g8_pair::launch(*this, order.data_ptr<int32_t>());
+                            if (try_packed) g8_pair::launch(*this, order.data_ptr<int32_t>(), layout);
 #endif
                             emit(std::true_type{}, std::false_type{}, std::true_type{}, order.data_ptr<int32_t>());
                             C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1849,7 +1873,9 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     const at::Tensor &logical_indices, const at::Tensor &block_table,
     const at::Tensor &token_to_req, c10::optional<at::Tensor> out,
     c10::optional<at::Tensor> k_scale, c10::optional<at::Tensor> v_scale,
-    c10::optional<std::string> kv_cache_dtype, c10::optional<at::Tensor> gate) {
+    c10::optional<std::string> kv_cache_dtype, c10::optional<at::Tensor> gate,
+    const c10::optional<std::vector<int64_t>>& context_lengths,
+    const c10::optional<std::vector<int64_t>>& query_lengths) {
     using namespace sparse_gqa_paged_detail;
     TORCH_CHECK(q.is_cuda(), "Q must be on the accelerator");
     TORCH_CHECK(k_cache.scalar_type() == v_cache.scalar_type(), "K/V must have the same dtype");
@@ -1868,13 +1894,32 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     TORCH_CHECK(format != 0, "uint8 K/V require explicit kv_cache_dtype; FP8 format cannot be inferred from bytes");
     const float *ks = checked_scale(k_scale, q, "k_scale");
     const float *vs = checked_scale(v_scale, q, "v_scale");
+    const at::IntArrayRef lengths = context_lengths ? at::IntArrayRef(*context_lengths) : at::IntArrayRef{};
+    if (context_lengths) {
+        TORCH_CHECK(block_table.dim() == 2 && int64_t(lengths.size()) == block_table.size(0),
+                    "context_lengths must have one host length per block_table row");
+        for (const int64_t length : lengths)
+            TORCH_CHECK(length >= 0, "context_lengths must be nonnegative");
+    }
+    const at::IntArrayRef spans = query_lengths ? at::IntArrayRef(*query_lengths) : at::IntArrayRef{};
+    if (query_lengths) {
+        TORCH_CHECK(q.dim() == 3 && block_table.dim() == 2 && int64_t(spans.size()) == block_table.size(0),
+                    "query_lengths must have one host length per block_table row");
+        int64_t remaining = q.size(0);
+        for (const int64_t rows : spans) {
+            TORCH_CHECK(rows >= 0 && rows <= remaining, "query_lengths must be nonnegative and sum to the row count");
+            remaining -= rows;
+        }
+        TORCH_CHECK(!remaining, "query_lengths must sum to the row count");
+    }
     // Query architecture once. run_paged_attention<> validates the common tensor contract;
     // cache policy, workload and validated strides select the reader.
     hipDeviceProp_t props{};
     C10_HIP_CHECK(hipGetDeviceProperties(&props, q.get_device()));
     const auto run = [&](auto cache) {
         return run_paged_attention<decltype(cache)>(q, k_cache, v_cache, logical_indices,
-                                                    block_table, token_to_req, out, gate, ks, vs, &props);
+                                                    block_table, token_to_req, out, gate, ks, vs, &props,
+                                                    nullptr, nullptr, false, nullptr, lengths, spans);
     };
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
     if (std::string(props.gcnArchName).compare(0, 6, "gfx936") == 0) {

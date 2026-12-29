@@ -14,16 +14,32 @@ namespace sparse_gqa_paged_detail::g8_pair {
 using namespace sparse_attention_detail::mmac;
 using sparse_attention_detail::CacheStrides;
 
-// Bound the scratch independently of the physical page pool. Each request
-// has up to 16 pages of 2176 tokens. A quad holds four consecutive tokens.
+// Four consecutive tokens form a quad. The packed KV and plan budgets
+// bound scratch per launch, independently of the padded page-table width.
 constexpr int kSlots = 2051;
 constexpr int kGroups = (kSlots + 3) / 4;
-constexpr int kQuads = 16 * 2176 / 4;
-constexpr int kWords = kQuads / 32;
+constexpr int kQuadsPerPackBlock = 4;
 constexpr int kRecordBytes = 2 * 4 * 256;
 constexpr int kPlanStride = (1 + 2 * kGroups + 7 + 3) & ~3;  // count, records, tile padding
+constexpr int kPackedQuadBudget = (136 << 20) / kRecordBytes;
+constexpr int kDefaultQuads = kPackedQuadBudget / 8;  // legacy no-hint capacity
+constexpr int kMaxQuads = 1 << 16;  // low 16 bits of a plan record
+constexpr int kRowsPerPlan = 2 * ((32 << 20) / (kPlanStride * int(sizeof(int32_t))));
 constexpr int kPolicy = 3;
 using Words4 = __attribute__((vector_size(16))) uint32_t;
+
+// A window of requests owns scratch. Table and owner IDs always stay global.
+// Small ragged windows carry offsets by value. Larger windows can use a
+// uniform stride without uploading a device-side array during graph capture.
+struct QuadLayout {
+    static constexpr int kInline = 4;
+    int first = 0, count = 0, words = 0, uniform = 0;
+    int offsets[kInline + 1] = {};
+
+    __host__ __device__ int offset(int local) const {
+        return uniform ? local * uniform : offsets[local];
+    }
+};
 
 struct Workspace {
     int32_t *plan;
@@ -31,7 +47,7 @@ struct Workspace {
     uint32_t *failed;
     uint8_t *packed;
     int32_t *order;
-    int quads;
+    QuadLayout layout;
 };
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
@@ -44,15 +60,28 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
     if (*ws.order != kPolicy) return;
     const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
     const int64_t row = 2LL * blockIdx.x;
-    const int req = owners[row];
-    if (req < 0 || req >= requests || (row + 1 < rows && req != owners[row + 1])) {
-        if (!tid) atomicOr(ws.failed, 1u);
+    const int owner = owners[row];
+    const int partner = row + 1 < rows ? owners[row + 1] : owner;
+    const bool invalid_owner = owner < 0 || owner >= requests || partner < 0 || partner >= requests;
+    int32_t *plan = ws.plan + int64_t(blockIdx.x) * kPlanStride;
+    if (invalid_owner || owner != partner || owner < ws.layout.first ||
+        owner - ws.layout.first >= ws.layout.count) {
+        if (!tid) {
+            // Stale host spans or cross-request pairs use the global single-row reader.
+            plan[0] = 0;
+            if (invalid_owner) atomicOr(ws.failed, 1u);
+        }
         return;
     }
-    __shared__ uint32_t bits[2][kWords];
-    __shared__ int partial[2], counts[4];
-    for (int w = tid; w < kWords; w += 256) bits[0][w] = bits[1][w] = 0;
+    const int req = owner - ws.layout.first;
+    const int quads = ws.layout.offset(req + 1) - ws.layout.offset(req);
+    const int words = (quads + 31) / 32;
+    extern __shared__ uint32_t bitmap[];
+    uint32_t *bits[2] = {bitmap, bitmap + words};
+    __shared__ int partial[2], counts[4], rejected;
+    for (int w = tid; w < words; w += 256) bits[0][w] = bits[1][w] = 0;
     if (tid < 2) partial[tid] = -1;
+    if (!tid) rejected = 0;
     __syncthreads();
 
     // Issue the independent index loads before the LDS updates. Never read
@@ -72,7 +101,7 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
         const int y = (tid + 256 * j) / kGroups;
         const uint32_t first = ids[j][0];
         uint32_t mask = 0;
-        bool invalid = first >= uint32_t(4 * ws.quads) || (first & 3);
+        bool invalid = first >= uint32_t(4 * quads) || (first & 3);
 #pragma unroll
         for (int t = 0; t < 4; ++t) {
             if (ids[j][t] >= 0) {
@@ -82,23 +111,27 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
         }
         if (!mask) continue;
         if (invalid) {
-            atomicOr(ws.failed, 1u);
+            atomicOr(&rejected, 1);
             continue;
         }
         const int quad = first / 4;
         const uint32_t bit = 1u << (quad % 32);
         const bool duplicate = atomicOr(&bits[y][quad / 32], bit) & bit;
         const bool extra = mask != 15 && atomicCAS(&partial[y], -1, int(quad | (mask << 16))) != -1;
-        if (duplicate || extra) atomicOr(ws.failed, 1u);
+        if (duplicate || extra) atomicOr(&rejected, 1);
     }
     __syncthreads();
+    if (rejected) {
+        if (!tid) plan[0] = 0;
+        return;
+    }
 
-    // 272 bitmap words, 256 threads. Each thread owns a contiguous range.
-    const int begin = tid * kWords / 256, end = (tid + 1) * kWords / 256;
+    // Each thread owns a contiguous range of bitmap words.
+    const int begin = tid * words / 256, end = (tid + 1) * words / 256;
     int n = 0;
     for (int w = begin; w < end; ++w) {
         const uint32_t live = bits[0][w] | bits[1][w];
-        if (live) atomicOr(ws.used + req * kWords + w, live);
+        if (live) atomicOr(ws.used + req * ws.layout.words + w, live);
         n += __popc(live);
     }
     int prefix = n;
@@ -115,13 +148,12 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
         if (wave > w) at += counts[w];
         total += counts[w];
     }
-    int32_t *plan = ws.plan + int64_t(blockIdx.x) * kPlanStride;
     for (int w = begin; w < end; ++w) {
         const uint32_t a = bits[0][w], b = bits[1][w];
         for (uint32_t live = a | b; live; live &= live - 1) {
             const int bit = __ffs(live) - 1, id = 32 * w + bit;
-            const int lo = (partial[0] & 0xffff) == id ? partial[0] >> 16 : ((a >> bit) & 1) * 15;
-            const int hi = (partial[1] & 0xffff) == id ? partial[1] >> 16 : ((b >> bit) & 1) * 15;
+            const int lo = partial[0] != -1 && (partial[0] & 0xffff) == id ? partial[0] >> 16 : ((a >> bit) & 1) * 15;
+            const int hi = partial[1] != -1 && (partial[1] & 0xffff) == id ? partial[1] >> 16 : ((b >> bit) & 1) * 15;
             plan[++at] = id | (lo << 16) | (hi << 20);
         }
     }
@@ -134,13 +166,21 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
 // page zero is valid. Reject nonfinite K/V even in masked positions: a
 // masked zero probability multiplied by NaN would contaminate the other row.
 __global__ void pack_kv(Workspace ws, const uint8_t *k, const uint8_t *v, CacheStrides stride,
-                        const int32_t *table, int64_t ts, int64_t pages, int page_size) {
+                        const int32_t *table, int64_t ts, int64_t width, int64_t pages, int page_size) {
 #if defined(__gfx936__)
     if (*ws.order != kPolicy) return;
-    const int item = 4 * blockIdx.x + threadIdx.x / 64, lane = threadIdx.x % 64;
-    const int req = item / ws.quads, quad = item % ws.quads;
-    if (!(ws.used[req * kWords + quad / 32] & (1u << (quad % 32)))) return;
-    const int page = table[req * ts + 4 * quad / page_size];
+    const int item = kQuadsPerPackBlock * blockIdx.x + threadIdx.x / 64, lane = threadIdx.x % 64;
+    int req = 0;
+    if (ws.layout.uniform) {
+        req = item / ws.layout.uniform;
+    } else {
+#pragma unroll
+        for (int r = 1; r < QuadLayout::kInline; ++r) req += item >= ws.layout.offsets[r];
+    }
+    const int quad = item - ws.layout.offset(req);
+    if (!(ws.used[req * ws.layout.words + quad / 32] & (1u << (quad % 32)))) return;
+    const int logical_page = 4 * quad / page_size;
+    const int page = logical_page < width ? table[(req + ws.layout.first) * ts + logical_page] : -1;
     if (page < 0 || page >= pages) {
         if (!lane) atomicOr(ws.failed, 1u);
         return;
@@ -216,7 +256,8 @@ __global__ __launch_bounds__(64) void attend(
     for (int i = 0; i < 8; ++i)
         query[i] = load8(q + (row < rows ? row : 2 * pair) * qs0 + head * qs1 + g * 64 + i * 8);
     if (!sparse_try_half_query(query)) return;
-    const auto *base = ws.packed + (owners[2 * pair] * ws.quads * gridDim.y + h) * kRecordBytes;
+    const int req = owners[2 * pair] - ws.layout.first;
+    const auto *base = ws.packed + (ws.layout.offset(req) * gridDim.y + h) * kRecordBytes;
     const float scale = (0.0625f * kLog2E) * *ks;
     Float4 acc[16] = {};
     float maximum = -1.0e20f, sum = 0;
@@ -299,36 +340,107 @@ __global__ __launch_bounds__(64) void attend(
 }
 #endif
 
-// Only reached for gfx936 E5, G8, D256, large unsplit prefill with shared
-// K/V strides. Use independent base pointers (including separate allocations).
+// Only reached for gfx936 E5, G8, D256 with shared K/V strides. A quad
+// must fit within one physical page. Keep misaligned views on the raw reader.
 inline bool eligible(const Fp8Launch &a) {
     const auto &k = a.k_cache;
     const auto aligned = reinterpret_cast<uintptr_t>(k.data_ptr()) |
                          reinterpret_cast<uintptr_t>(a.v_cache.data_ptr()) |
                          k.stride(0) | k.stride(1) | k.stride(2);
-    return a.logical_indices.size(1) == kSlots && (k.size(1) == 2176 || k.size(1) == 2144) &&
-           (aligned & 15) == 0 && k.size(2) <= 2 && a.block_table.size(0) <= 4 &&
-           a.q.size(0) <= 16384;
+    return a.logical_indices.size(1) == kSlots && k.size(1) % 4 == 0 &&
+           (aligned & 15) == 0 && a.block_table.size(0) <= INT_MAX;
+}
+
+// Separate sufficiently large request ranges for locality. Coalesce small
+// requests to keep enough independent waves in flight, and tile oversized
+// spans by the plan budget. Every row is visited once, including odd tails.
+template<class Launch>
+inline void for_each_span(const Fp8Launch &a, Launch launch) {
+    // A separate launch must cover at least two native half-reader tiles.
+    // This threshold follows the existing 2048-slot hardware route and
+    // prevents two ~2K requests from paying split-launch overhead.
+    const int64_t min_rows = 2 * kMinHalfSlots;
+    auto emit = [&](int64_t start, int64_t rows, int64_t first, int64_t count) {
+        while (rows > kRowsPerPlan) {
+            const int64_t chunks = (rows + kRowsPerPlan - 1) / kRowsPerPlan;
+            const int64_t tile = 2 * ((rows + 2 * chunks - 1) / (2 * chunks));
+            launch(start, tile, first, count);
+            start += tile;
+            rows -= tile;
+        }
+        if (rows) launch(start, rows, first, count);
+    };
+    if (a.query_lengths.empty()) {
+        emit(0, a.q.size(0), 0, a.request_count);
+        return;
+    }
+    int64_t first = 0, start = 0, rows = 0;
+    for (int64_t r = 0; r < a.request_count; ++r) {
+        rows += a.query_lengths[r];
+        const int64_t remaining = a.q.size(0) - start - rows;
+        if ((rows >= min_rows && remaining >= min_rows) || !remaining) {
+            emit(start, rows, first, r + 1 - first);
+            if (!remaining) break;
+            first = r + 1;
+            start += rows;
+            rows = 0;
+        }
+    }
+}
+
+// Round only the packed extent, never the set of selected tokens. A stale
+// underestimate declines the affected plans on device, not the whole batch.
+inline QuadLayout make_layout(const Fp8Launch &a) {
+    if (!eligible(a) || a.q.size(0) > kRowsPerPlan) return {};
+    const int heads = a.k_cache.size(2);
+    const int budget = kPackedQuadBudget / heads;
+    const int requests = a.request_count;
+    if (requests > budget / kQuadsPerPackBlock) return {};
+    const int64_t page_quads = a.k_cache.size(1) / 4;
+    const int64_t table_quads = std::min<int64_t>(kMaxQuads, a.block_table.size(1)) * page_quads;
+    QuadLayout layout;
+    layout.first = a.first_request;
+    layout.count = requests;
+    int largest = 0, total = 0;
+    for (int i = 0; i < requests; ++i) {
+        const int64_t tokens = a.context_lengths.empty() ? 4 * kDefaultQuads
+                                                        : a.context_lengths[layout.first + i];
+        const int quads = std::min<int64_t>(table_quads, (std::min<int64_t>(tokens, 4 * kMaxQuads) + 3) / 4);
+        const int count = std::max(1, (quads + kQuadsPerPackBlock - 1) / kQuadsPerPackBlock) * kQuadsPerPackBlock;
+        if (count > budget - total) return {};
+        total += count;
+        largest = std::max(largest, count);
+        if (i < QuadLayout::kInline) layout.offsets[i + 1] = total;
+    }
+    if (requests > QuadLayout::kInline || largest * int64_t(requests) == total) {
+        if (largest > budget / requests) return {};
+        layout.uniform = largest;
+    } else {
+        for (int i = requests + 1; i <= QuadLayout::kInline; ++i) layout.offsets[i] = total;
+    }
+    layout.words = (largest + 31) / 32;
+    return layout;
 }
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
-inline void launch(const Fp8Launch &a, int32_t *order) {
+inline void launch(const Fp8Launch &a, int32_t *order, QuadLayout layout) {
     const auto &k = a.k_cache;
-    const int pairs = (a.q.size(0) + 1) / 2, heads = k.size(2), requests = a.block_table.size(0);
-    const int quads = std::min<int64_t>(kQuads, a.block_table.size(1) * (k.size(1) / 4));
+    const int pairs = (a.q.size(0) + 1) / 2, heads = k.size(2);
     auto plan = at::empty({pairs, kPlanStride}, a.logical_indices.options());
-    auto flags = at::zeros({1 + requests * kWords}, a.logical_indices.options());
-    auto packed = at::empty({requests, quads, heads, kRecordBytes}, k.options().dtype(at::kByte));
+    auto flags = at::zeros({1 + layout.count * layout.words}, a.logical_indices.options());
+    const int total_quads = layout.offset(layout.count);
+    auto packed = at::empty({total_quads, heads, kRecordBytes}, k.options().dtype(at::kByte));
     auto *failed = reinterpret_cast<uint32_t *>(flags.data_ptr<int32_t>());
-    Workspace ws{plan.data_ptr<int32_t>(), failed + 1, failed, packed.data_ptr<uint8_t>(), order, quads};
+    Workspace ws{plan.data_ptr<int32_t>(), failed + 1, failed, packed.data_ptr<uint8_t>(), order, layout};
     const auto *owners = a.token_to_req.data_ptr<int32_t>();
-    make_plan<<<pairs, 256, 0, a.stream>>>(ws, a.logical_indices.data_ptr<int32_t>(),
-        a.logical_indices.stride(0), owners, a.q.size(0), requests);
+    make_plan<<<pairs, 256, 2 * layout.words * sizeof(uint32_t), a.stream>>>(
+        ws, a.logical_indices.data_ptr<int32_t>(), a.logical_indices.stride(0), owners,
+        a.q.size(0), a.block_table.size(0));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    pack_kv<<<dim3(requests * quads / 4, heads), 256, 0, a.stream>>>(
+    pack_kv<<<dim3(total_quads / kQuadsPerPackBlock, heads), 256, 0, a.stream>>>(
         ws, static_cast<const uint8_t *>(k.data_ptr()), static_cast<const uint8_t *>(a.v_cache.data_ptr()),
         sparse_attention_detail::cache_strides(k), a.block_table.data_ptr<int32_t>(),
-        a.block_table.stride(0), k.size(0), k.size(1));
+        a.block_table.stride(0), a.block_table.size(1), k.size(0), k.size(1));
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     attend<<<dim3(pairs, heads), 64, 0, a.stream>>>(
         ws, a.q.data_ptr<at::BFloat16>(), a.q.stride(0), a.q.stride(1), owners, a.q.size(0),

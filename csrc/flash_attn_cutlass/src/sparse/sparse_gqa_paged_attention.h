@@ -1394,6 +1394,8 @@ struct Fp8Launch {
     int device_cus;
     const int (&grid_limits)[3];
     bool wide_e5_rows;
+    at::IntArrayRef context_lengths, query_lengths;
+    int64_t first_request, request_count;
 
     template<class Cache>
     void launch_direct(SmallGroupPagedSchedule schedule, bool use_half, bool arch936,
@@ -1418,7 +1420,8 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                const hipDeviceProp_t *known_props = nullptr,
                const int32_t *row_tile_counts = nullptr,
                const int32_t *mixed_route = nullptr, bool skip_prepare = false,
-               const int32_t *ordered_indices = nullptr) {
+               const int32_t *ordered_indices = nullptr, at::IntArrayRef context_lengths = {},
+               at::IntArrayRef query_lengths = {}) {
     using namespace sparse_attention_detail;
     validate_paged_attention_inputs(q, k_cache, v_cache, logical_indices, block_table, token_to_req);
     const int64_t dim = q.size(2);
@@ -1492,7 +1495,8 @@ at::Tensor run_paged_attention(const at::Tensor &q, const at::Tensor &k_cache, c
                     "private mixed K/V workspace requires the validated gfx936 MMAC path");
     [[maybe_unused]] const Fp8Launch fp8{
         q, k_cache, v_cache, logical_indices, block_table, token_to_req, out, output,
-        k_scale_ptr, v_scale_ptr, stream, programs, group, device_cus, grid_limits, wide_e5_rows};
+        k_scale_ptr, v_scale_ptr, stream, programs, group, device_cus, grid_limits, wide_e5_rows,
+        context_lengths, query_lengths, 0, block_table.size(0)};
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
     if constexpr (Cache::fp8 && !Cache::mixed_predecoded) {

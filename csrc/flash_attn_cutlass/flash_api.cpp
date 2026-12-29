@@ -2951,7 +2951,7 @@ at::Tensor qsa_paged_select_tokens(
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
     const at::Tensor &sequence_lengths, int64_t token_topk, int64_t compress_ratio,
     c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
-    c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic);
+    c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic, bool reader_layout);
 
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
@@ -2962,7 +2962,8 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, c10::optional<at::Tensor>,
     c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<std::string>,
-    c10::optional<at::Tensor>);
+    c10::optional<at::Tensor>, const c10::optional<std::vector<int64_t>>&,
+    const c10::optional<std::vector<int64_t>>&);
 
 std::vector<at::Tensor> fa_sparse_attention_prefill(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -3039,7 +3040,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("token_to_req"), pybind11::arg("query_positions"),
           pybind11::arg("sequence_lengths"), pybind11::arg("token_topk"), pybind11::arg("compress_ratio"),
           pybind11::arg("max_seq_len"), pybind11::arg("out"), pybind11::arg("score_scale"),
-          pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false);
+          pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false,
+          pybind11::arg("_reader_layout") = false);
     m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,
@@ -3054,7 +3056,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("logical_indices"), pybind11::arg("block_table"),
           pybind11::arg("token_to_req"), pybind11::arg("out"),
           pybind11::arg("k_scale"), pybind11::arg("v_scale"), pybind11::arg("kv_cache_dtype"),
-          pybind11::arg("gate") = pybind11::none());
+          pybind11::arg("gate") = pybind11::none(),
+          pybind11::arg("context_lengths") = pybind11::none(),
+          pybind11::arg("query_lengths") = pybind11::none());
     m.def("fa_sparse_attention_prefill", &fa_sparse_attention_prefill,
           "BF16 sparse prefill with natural-log LSE");
     m.def("fa_sparse_attention_decode", &fa_sparse_attention_decode,

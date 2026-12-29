@@ -310,7 +310,7 @@ __device__ __forceinline__ int select_block(const float* scores, int count) {
     int group = selected[threadIdx.x];
     if constexpr (Deterministic) {
         int item[1] = {group};
-        // Only sort the K group IDs. Expand each group in reverse order.
+        // Sort just the K group IDs. The consumer determines the lane order.
         GroupSort(scratch.group_sort).SortDescending(item);
         group = item[0];
     }
@@ -332,7 +332,7 @@ static __global__ __launch_bounds__(kThreads) void select512(
 template<bool MayRefine = false, bool Prefill = false, bool Deterministic = false, bool GroupScan = false>
 static __global__ __launch_bounds__(kThreads) void select_expand_ratio4(
         const float* logits, int columns, const int32_t* requests, const int64_t* positions,
-        const int32_t* lengths, int num_requests, int32_t* output) {
+        const int32_t* lengths, int num_requests, int32_t* output, bool reader_layout) {
     const int row = blockIdx.x;
     const int req = requests[row];
     const int length = req >= 0 && req < num_requests ? max(0, lengths[req]) : 0;
@@ -344,7 +344,10 @@ static __global__ __launch_bounds__(kThreads) void select_expand_ratio4(
     const int group = select_block<true, MayRefine, Prefill, Deterministic, GroupScan>(
         logits + int64_t(row) * columns, count);
     int32_t* tokens = output + int64_t(row) * kWidth;
-    if constexpr (Deterministic) {
+    // The public deterministic selector is descending, including its tail.
+    // A private reader buffer can keep the same selected groups and tie break
+    // while placing aligned, ascending quads before the partial group.
+    if (Deterministic && !reader_layout) {
         const int tail_count = int(causal % kRatio);
         const int lane = threadIdx.x;
 #pragma unroll
@@ -358,8 +361,9 @@ static __global__ __launch_bounds__(kThreads) void select_expand_ratio4(
         return;
     }
     const int remainder = pos < 0 ? 0 : int(pos % kRatio);
-    const int tail = pos < 0 || remainder == kRatio - 1 ? 0 : remainder + 1;
-    const int64_t tail_start = pos < 0 ? 0 : pos - remainder;
+    const int tail = Deterministic ? int(causal % kRatio)
+        : pos < 0 || remainder == kRatio - 1 ? 0 : remainder + 1;
+    const int64_t tail_start = Deterministic ? causal - tail : pos < 0 ? 0 : pos - remainder;
     const int prefix = min(count, kTop) * kRatio;
 
     // The tail follows the last selected group, including short graph rows.
