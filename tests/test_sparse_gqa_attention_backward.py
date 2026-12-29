@@ -40,7 +40,10 @@ def test_sparse_gqa_backward_masks(s, h):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
     ).startswith(("gfx936", "gfx938")):
-        pytest.skip("QSA backward requires gfx936 or gfx938")
+        pytest.skip(
+            "QSA backward is implemented and validated only on gfx936/gfx938; "
+            "the current architecture is outside that support boundary"
+        )
     torch.manual_seed(71)
     opts = dict(device="cuda", dtype=torch.bfloat16)
     q = torch.randn((1, h, s, 256), **opts)
@@ -95,7 +98,10 @@ def test_sparse_gqa_backward_workspace_replay(s):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
     ).startswith(("gfx936", "gfx938")):
-        pytest.skip("QSA backward requires gfx936 or gfx938")
+        pytest.skip(
+            "QSA backward is implemented and validated only on gfx936/gfx938; "
+            "the current architecture is outside that support boundary"
+        )
     c = s // 64
     opts = dict(device="cuda", dtype=torch.bfloat16)
     q = torch.zeros((1, 8, s, 256), **opts)
@@ -149,7 +155,10 @@ def test_sparse_gqa_backward_batch(batch, kv_heads, scale, token_major, shared):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
     ).startswith(("gfx936", "gfx938")):
-        pytest.skip("QSA backward requires gfx936 or gfx938")
+        pytest.skip(
+            "QSA backward is implemented and validated only on gfx936/gfx938; "
+            "the current architecture is outside that support boundary"
+        )
     torch.manual_seed(43)
     s, c = 256, 4
     n = 1 if shared else batch
@@ -235,7 +244,10 @@ def test_sparse_gqa_backward_rectangular(batch, sq, sk, scale):
     if not torch.cuda.is_available() or not getattr(
         torch.cuda.get_device_properties(0), "gcnArchName", ""
     ).startswith(("gfx936", "gfx938")):
-        pytest.skip("QSA backward requires gfx936 or gfx938")
+        pytest.skip(
+            "QSA backward is implemented and validated only on gfx936/gfx938; "
+            "the current architecture is outside that support boundary"
+        )
     torch.manual_seed(21)
     opts = dict(device="cuda", dtype=torch.bfloat16)
     q = torch.randn((batch, 8, sq, 256), **opts)

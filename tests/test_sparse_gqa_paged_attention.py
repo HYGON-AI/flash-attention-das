@@ -39,7 +39,10 @@ import torch
 ])
 def test_sparse_gqa_paged_gate(dtype, rows, heads, kv_heads, dim, width):
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "sparse GQA paged attention requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import sparse_gqa_paged_attn_fp8_func, sparse_gqa_paged_attn_func
 
     torch.manual_seed(71)
@@ -88,7 +91,10 @@ def test_sparse_gqa_paged_gate(dtype, rows, heads, kv_heads, dim, width):
                                         (2048, 12), (2144, 12), (2176, 12), (3200, 12), (4096, 12)])
 def test_sparse_gqa_paged_prefill_page_lookup(page, group):
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "sparse GQA page lookup requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import sparse_gqa_paged_attn_fp8_func
 
     torch.manual_seed(4203)
@@ -118,7 +124,10 @@ def test_sparse_gqa_paged_prefill_page_lookup(page, group):
 def test_sparse_gqa_paged_g8_grouped_prefill(page, kv_heads):
     """Overlapping rows, partial quads, an odd tail and device-side rerouting."""
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "G8 grouped sparse prefill requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import sparse_gqa_paged_attn_fp8_func
 
     torch.manual_seed(1729)

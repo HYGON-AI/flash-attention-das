@@ -35,7 +35,10 @@ def _norm_rope(x, weight, positions, table):
 ])
 def test_qsa_prepare_fp8(heads, kv_heads, dtype, mrope, page_size):
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "QSA FP8 preparation requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import qsa_prepare_fp8_func
 
     torch.manual_seed(817)
@@ -164,7 +167,10 @@ def test_qsa_prepare_fp8(heads, kv_heads, dtype, mrope, page_size):
 def test_qsa_prepare_size_ext_axes(lengths, page_size, pages, dtype):
     """Fresh requests cross compression and page boundaries independently."""
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "QSA FP8 size-axis preparation requires a visible HYGON HIP "
+            "accelerator; CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import qsa_prepare_fp8_func
 
     n, batch = sum(lengths), len(lengths)
@@ -244,7 +250,10 @@ def test_qsa_prepare_size_ext_axes(lengths, page_size, pages, dtype):
 def test_qsa_prepare_rope_history(heads, kv_heads, warm):
     """A 1-D decode can finish a group whose first token used three RoPE axes."""
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "QSA rotary-history preparation requires a visible HYGON HIP "
+            "accelerator; CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import qsa_prepare_fp8_func
 
     torch.manual_seed(1019)
