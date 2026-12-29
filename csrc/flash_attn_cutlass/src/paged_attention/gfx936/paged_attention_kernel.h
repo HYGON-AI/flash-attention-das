@@ -7,6 +7,7 @@
 #include "paged_attention_pipeline.h"
 #include "paged_attention_combine.h"
 #include "../paged_attention_features.h"
+#include "../paged_attention_common.h"
 #include <type_traits>
 
 // gfx936 BHSD main kernels (single Q tile and Q-tiled) and the host entry
@@ -305,7 +306,9 @@ __launch_bounds__(NUM_THREADS) __global__ void paged_attention_kernel_qtile_bhsd
                 }
             }
         }
-            qfix::softmax_rescale_o<Mloop, HEAD_SIZE_V, BLOCK_SIZE>(s_reg, scores_max, scores_sum, acc_o, scale_softmax_log2, block_idx != start_block_idx + warp_id * valid_num_partition);
+
+        softmax_rescale_o<Mloop, HEAD_SIZE_V, BLOCK_SIZE>(s_reg, scores_max, scores_sum, acc_o, scale_softmax_log2);
+        
         scalarx4_t p_reg[Mloop][BLOCK_SIZE / 16];
         for(int m = 0;m < Mloop;m++){
             for(int i = 0;i < (BLOCK_SIZE / 16);i++){

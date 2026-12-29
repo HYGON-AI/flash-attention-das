@@ -89,6 +89,16 @@ static __device__ __forceinline__ void inline_wait_vmcnt(const int wait_count = 
     return;
 }
 
+// Preserve the subtraction before multiplication. Under fast-math the compiler
+// may turn (a-b)*scale into a fused multiply-add; equal -FLT_MAX sentinels
+// then leave a large rounding residual and exp2 can overflow.
+__device__ __forceinline__ float direct_exp_difference(float a, float b, float scale)
+{
+    float difference;
+    asm("v_sub_f32 %0, %1, %2" : "=v"(difference) : "v"(a), "v"(b));
+    return __builtin_amdgcn_exp2f(difference * scale);
+}
+
 template <typename T> static __forceinline__ __device__ T __shfl_xor_tmp(T x, const int lane_mask)
 {
     int lane_id = threadIdx.x & 63;
@@ -265,7 +275,7 @@ __forceinline__ __device__ void softmax_rescale_o(float4_t scores[Mloop][BLOCK_S
     {
         float scores_max_cur_reg = (scores_max_cur[m] == -INFINITY) ? 0.0f : scores_max_cur[m];
         // scores_scale = 2^((max_old - max_new) * softmax_scale_log2) = e^((max_old - max_new) * softmax_scale)
-        float scores_scale = __builtin_amdgcn_exp2f((scores_max[m] - scores_max_cur_reg) * softmax_scale_log2);
+        float scores_scale = direct_exp_difference(scores_max[m], scores_max_cur_reg, softmax_scale_log2);;
         // scores_sum = scores_sum * scores_scale, 对应公式d(i-1) = d(i-1) * e^((m(i-1) - m(i)) * softmax_scale)
         scores_sum[m] *= scores_scale;
 
@@ -971,16 +981,6 @@ template <typename scalarx4_t, bool is_query_fp16> __device__ __forceinline__ sc
 }
 
 constexpr float DIRECT_SOFTMAX_RESCALE_LOG2 = 8.0f;
-
-// Preserve the subtraction before multiplication. Under fast-math the compiler
-// may turn (a-b)*scale into a fused multiply-add; equal -FLT_MAX sentinels
-// then leave a large rounding residual and exp2 can overflow.
-__device__ __forceinline__ float direct_exp_difference(float a, float b, float scale)
-{
-    float difference;
-    asm("v_sub_f32 %0, %1, %2" : "=v"(difference) : "v"(a), "v"(b));
-    return __builtin_amdgcn_exp2f(difference * scale);
-}
 
 // FAST (row-split main loop): row maximum via v_max_f32, exp2 argument via fma
 template <int Mloop, int HEAD_SIZE_V, int NT, bool FAST = false>

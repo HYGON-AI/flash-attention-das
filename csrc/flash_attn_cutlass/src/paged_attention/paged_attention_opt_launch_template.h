@@ -11,6 +11,7 @@
 #include "paged_attention_features.h"
 #include "paged_attention_arch_dispatch.h"
 #include "paged_attention_funcs_declare.h"
+#include "paged_attention_common.h"
 
 template <typename scalar_t,
           typename query_t,
