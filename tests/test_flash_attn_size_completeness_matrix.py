@@ -15,8 +15,9 @@ Coverage in this file
   4095/4096/4097 and 16383/16384/16385.
 
 FP16 and BF16 are both exercised.  The public training API is used with its
-default ``softcap=0``.  Small cases compare output and all three gradients to a
-float32 reference.  Long cases use a sparse ``dOut`` and assert shape,
+default ``softcap=0``.  Small cases compare output and all three gradients against a
+float32 reference relative to a low-precision PyTorch baseline (as in
+``test_flash_attn.py``).  Long cases use a sparse ``dOut`` and assert shape,
 finiteness and input immutability so the test does not allocate an O(N^2)
 reference tensor.
 
@@ -118,19 +119,27 @@ LONG_CASES = [
 ]
 
 
-def _reference(q, k, v, grad_out, *, causal):
-    """Float32 reference for one dense BSHD attention call."""
-    q32 = q.detach().float().requires_grad_()
-    k32 = k.detach().float().requires_grad_()
-    v32 = v.detach().float().requires_grad_()
-    if q32.shape[2] != k32.shape[2]:
-        assert q32.shape[2] % k32.shape[2] == 0
-        group = q32.shape[2] // k32.shape[2]
-        k_for_scores = k32.repeat_interleave(group, dim=2)
-        v_for_scores = v32.repeat_interleave(group, dim=2)
+def _reference(q, k, v, grad_out, *, causal, upcast=True):
+    """Reference for one dense BSHD attention call (FP32 when upcast=True, native dtype otherwise)."""
+    dtype_og = q.dtype
+    if upcast:
+        q_in = q.detach().float().requires_grad_()
+        k_in = k.detach().float().requires_grad_()
+        v_in = v.detach().float().requires_grad_()
+        go_in = grad_out.float()
     else:
-        k_for_scores, v_for_scores = k32, v32
-    scores = torch.einsum("bqhd,bkhd->bhqk", q32, k_for_scores) * (q.shape[-1] ** -0.5)
+        q_in = q.detach().clone().requires_grad_()
+        k_in = k.detach().clone().requires_grad_()
+        v_in = v.detach().clone().requires_grad_()
+        go_in = grad_out
+    if q_in.shape[2] != k_in.shape[2]:
+        assert q_in.shape[2] % k_in.shape[2] == 0
+        group = q_in.shape[2] // k_in.shape[2]
+        k_for_scores = k_in.repeat_interleave(group, dim=2)
+        v_for_scores = v_in.repeat_interleave(group, dim=2)
+    else:
+        k_for_scores, v_for_scores = k_in, v_in
+    scores = torch.einsum("bqhd,bkhd->bhqk", q_in / (q.shape[-1] ** 0.5), k_for_scores)
     no_visible = None
     if causal:
         row = torch.arange(q.shape[1], device=q.device)[:, None] + (k.shape[1] - q.shape[1])
@@ -142,28 +151,34 @@ def _reference(q, k, v, grad_out, *, causal):
             scores = torch.where(
                 no_visible[None, None, :, None], torch.zeros_like(scores), scores
             )
-    probs = torch.softmax(scores, dim=-1)
+    probs = torch.softmax(scores, dim=-1).to(v_in.dtype)
     if no_visible is not None and bool(no_visible.any()):
         probs = torch.where(no_visible[None, None, :, None], torch.zeros_like(probs), probs)
-    out = torch.einsum("bhqk,bkhd->bqhd", probs, v_for_scores)
-    dq, dk, dv = torch.autograd.grad(out, (q32, k32, v32), grad_out.float())
+    if not upcast and dtype_og in (torch.float16, torch.bfloat16):
+        out = torch.einsum("bhqk,bkhd->bqhd", probs.float(), v_for_scores.float()).to(dtype_og)
+    else:
+        out = torch.einsum("bhqk,bkhd->bqhd", probs, v_for_scores)
+    dq, dk, dv = torch.autograd.grad(out, (q_in, k_in, v_in), go_in)
     return out.detach(), dq.detach(), dk.detach(), dv.detach()
 
 
-def _assert_close(name, got, expected):
-    assert got.shape == expected.shape, f"{name} shape {got.shape} != {expected.shape}"
+def _assert_close(name, got, expected_ref, expected_pt, *, mult, eps=5e-3):
+    assert got.shape == expected_ref.shape, f"{name} shape {got.shape} != {expected_ref.shape}"
     assert torch.isfinite(got).all(), f"{name} contains NaN/Inf"
-    # Low-precision kernels can differ slightly from the float32 reference on
-    # long reduction chains.  This bound is tighter than a finiteness check and
-    # matches the tolerances used by the existing regression matrix.
-    torch.testing.assert_close(got.float(), expected.float(), rtol=0.12, atol=0.04)
+    got_diff = (got.float() - expected_ref.float()).abs().max().item()
+    pt_diff = (expected_pt.float() - expected_ref.float()).abs().max().item()
+    # eps=5e-3 (matching test_flash_attn.py L1552) covers 1-2 FP16 ULPs when
+    # pt_diff == 0 (e.g., single-key sk=1 cases) while staying much tighter than 0.04.
+    limit = mult * pt_diff + eps
+    assert got_diff <= limit, (
+        f"{name} max diff {got_diff:.6g} > {mult} * pt_diff ({pt_diff:.6g}) + {eps:.6g} = {limit:.6g}"
+    )
 
 
-def _dense_inputs(batch, sq, sk, hq, hkv, d, dtype, seed):
-    generator = torch.Generator(device="cuda").manual_seed(seed)
-    q = torch.randn(batch, sq, hq, d, device="cuda", dtype=dtype, generator=generator)
-    k = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype, generator=generator)
-    v = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype, generator=generator)
+def _dense_inputs(batch, sq, sk, hq, hkv, d, dtype):
+    q = torch.randn(batch, sq, hq, d, device="cuda", dtype=dtype)
+    k = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype)
+    v = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype)
     return q, k, v
 
 
@@ -174,7 +189,8 @@ def test_size_completeness_dense_boundaries(dtype, causal, sq, sk, hq, hkv, d):
     """Numerically check dense cross-attention at paired tile boundaries."""
     from flash_attn import flash_attn_func
 
-    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype, 61000 + sq + sk + d)
+    torch.random.manual_seed(0)
+    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     out = flash_attn_func(q, k, v, causal=causal)
     assert out.shape == (1, sq, hq, d) and out.dtype == dtype
@@ -197,9 +213,12 @@ def test_size_completeness_dense_boundaries(dtype, causal, sq, sk, hq, hkv, d):
         return
     grad_out = torch.randn_like(out)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
-    ref = _reference(q0, k0, v0, grad_out, causal=causal)
-    for name, got, expected in zip(("out", "dQ", "dK", "dV"), (out, *grads), ref):
-        _assert_close(name, got, expected)
+    ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
+    pt = _reference(q0, k0, v0, grad_out, causal=causal, upcast=False)
+    for name, got, expected_ref, expected_pt, mult in zip(
+        ("out", "dQ", "dK", "dV"), (out, *grads), ref, pt, (2, 3, 3, 3)
+    ):
+        _assert_close(name, got, expected_ref, expected_pt, mult=mult)
     for name, current, original in zip(("Q", "K", "V"), (q, k, v), (q0, k0, v0)):
         assert torch.equal(current, original), f"{name} input mutated"
 
@@ -211,16 +230,17 @@ def test_size_completeness_qkvpacked_boundaries(dtype, causal, seq, d):
     """Numerically check QKV-packed training at short tile boundaries."""
     from flash_attn import flash_attn_qkvpacked_func
 
-    generator = torch.Generator(device="cuda").manual_seed(62000 + seq + d)
-    qkv0 = torch.randn(1, seq, 3, 4, d, device="cuda", dtype=dtype, generator=generator)
+    torch.random.manual_seed(0)
+    qkv0 = torch.randn(1, seq, 3, 4, d, device="cuda", dtype=dtype)
     qkv = qkv0.clone().requires_grad_()
     out = flash_attn_qkvpacked_func(qkv, causal=causal)
     grad_out = torch.randn_like(out)
     (grad_qkv,) = torch.autograd.grad(out, (qkv,), grad_out)
     q0, k0, v0 = qkv0[:, :, 0], qkv0[:, :, 1], qkv0[:, :, 2]
-    ref = _reference(q0, k0, v0, grad_out, causal=causal)
-    _assert_close("out", out, ref[0])
-    _assert_close("dQKV", grad_qkv, torch.stack(ref[1:], dim=2))
+    ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
+    pt = _reference(q0, k0, v0, grad_out, causal=causal, upcast=False)
+    _assert_close("out", out, ref[0], pt[0], mult=2)
+    _assert_close("dQKV", grad_qkv, torch.stack(ref[1:], dim=2), torch.stack(pt[1:], dim=2), mult=3)
     assert torch.equal(qkv, qkv0), "QKV input mutated"
 
 
@@ -231,20 +251,22 @@ def test_size_completeness_kvpacked_boundaries(dtype, causal, sq, sk, hq, hkv, d
     """Numerically check KV-packed GQA/MQA boundaries."""
     from flash_attn import flash_attn_kvpacked_func
 
-    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype, 63000 + sq + sk + d)
+    torch.random.manual_seed(0)
+    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     kv = torch.stack((k, v), dim=2)
     out = flash_attn_kvpacked_func(q, kv, causal=causal)
     grad_out = torch.randn_like(out)
     dq, dkv = torch.autograd.grad(out, (q, kv), grad_out)
-    ref = _reference(q0, k0, v0, grad_out, causal=causal)
-    _assert_close("out", out, ref[0])
-    _assert_close("dQ", dq, ref[1])
-    _assert_close("dKV", dkv, torch.stack(ref[2:], dim=2))
+    ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
+    pt = _reference(q0, k0, v0, grad_out, causal=causal, upcast=False)
+    _assert_close("out", out, ref[0], pt[0], mult=2)
+    _assert_close("dQ", dq, ref[1], pt[1], mult=3)
+    _assert_close("dKV", dkv, torch.stack(ref[2:], dim=2), torch.stack(pt[2:], dim=2), mult=3)
     assert torch.equal(q, q0) and torch.equal(kv, torch.stack((k0, v0), dim=2))
 
 
-def _varlen_reference(q, k, v, q_lengths, k_lengths, grad_out, *, causal):
+def _varlen_reference(q, k, v, q_lengths, k_lengths, grad_out, *, causal, upcast=True):
     out_parts, dq_parts, dk_parts, dv_parts = [], [], [], []
     oq = ok = 0
     for lq, lk in zip(q_lengths, k_lengths):
@@ -252,7 +274,7 @@ def _varlen_reference(q, k, v, q_lengths, k_lengths, grad_out, *, causal):
         k_i = k[ok:ok + lk].unsqueeze(0)
         v_i = v[ok:ok + lk].unsqueeze(0)
         go_i = grad_out[oq:oq + lq].unsqueeze(0)
-        ref = _reference(q_i, k_i, v_i, go_i, causal=causal)
+        ref = _reference(q_i, k_i, v_i, go_i, causal=causal, upcast=upcast)
         out_parts.append(ref[0].squeeze(0))
         dq_parts.append(ref[1].squeeze(0))
         dk_parts.append(ref[2].squeeze(0))
@@ -269,11 +291,11 @@ def test_size_completeness_varlen_boundaries(dtype, causal, q_lengths, k_lengths
     """Numerically check ragged varlen segments across tile boundaries."""
     from flash_attn import flash_attn_varlen_func
 
+    torch.random.manual_seed(0)
     total_q, total_k = sum(q_lengths), sum(k_lengths)
-    generator = torch.Generator(device="cuda").manual_seed(64000 + total_q + total_k + d)
-    q0 = torch.randn(total_q, hq, d, device="cuda", dtype=dtype, generator=generator)
-    k0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype, generator=generator)
-    v0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype, generator=generator)
+    q0 = torch.randn(total_q, hq, d, device="cuda", dtype=dtype)
+    k0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype)
+    v0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     cu_q = torch.tensor([0, *accumulate(q_lengths)], device="cuda", dtype=torch.int32)
     cu_k = torch.tensor([0, *accumulate(k_lengths)], device="cuda", dtype=torch.int32)
@@ -282,9 +304,12 @@ def test_size_completeness_varlen_boundaries(dtype, causal, q_lengths, k_lengths
     )
     grad_out = torch.randn_like(out)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
-    ref = _varlen_reference(q0, k0, v0, q_lengths, k_lengths, grad_out, causal=causal)
-    for name, got, expected in zip(("out", "dQ", "dK", "dV"), (out, *grads), ref):
-        _assert_close(name, got, expected)
+    ref = _varlen_reference(q0, k0, v0, q_lengths, k_lengths, grad_out, causal=causal, upcast=True)
+    pt = _varlen_reference(q0, k0, v0, q_lengths, k_lengths, grad_out, causal=causal, upcast=False)
+    for name, got, expected_ref, expected_pt, mult in zip(
+        ("out", "dQ", "dK", "dV"), (out, *grads), ref, pt, (2, 3, 3, 3)
+    ):
+        _assert_close(name, got, expected_ref, expected_pt, mult=mult)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -294,10 +319,10 @@ def test_size_completeness_long_tile_boundaries(dtype, causal, length, d):
     """Check long tile transitions without constructing an O(N^2) reference."""
     from flash_attn import flash_attn_func
 
-    generator = torch.Generator(device="cuda").manual_seed(65000 + length + d)
-    q0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype, generator=generator)
-    k0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype, generator=generator)
-    v0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype, generator=generator)
+    torch.random.manual_seed(0)
+    q0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
+    k0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
+    v0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     out = flash_attn_func(q, k, v, causal=causal)
     assert out.shape == q.shape and out.dtype == dtype
