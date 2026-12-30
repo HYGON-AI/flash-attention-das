@@ -673,7 +673,10 @@ def get_dropout_fraction(
 # @pytest.mark.parametrize("dropout_p", [0.0])
 def test_flash_attn_qkvpacked(seqlen, d, dropout_p, causal, local, alibi, deterministic, dtype):
     if seqlen >= 2048 and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30:
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"seqlen={seqlen}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     device = "cuda"
     # set seed
     torch.random.manual_seed(0)
@@ -822,7 +825,10 @@ def test_flash_attn_varlen_qkvpacked(
     seqlen, d, dropout_p, causal, local, alibi, deterministic, dtype
 ):
     if seqlen >= 2048 and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30:
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"seqlen={seqlen}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     device = "cuda"
     # set seed
     torch.random.manual_seed(0)
@@ -996,7 +1002,10 @@ def test_flash_attn_output(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
     device = "cuda"
@@ -1344,7 +1353,10 @@ def test_flash_attn_output_with_lse(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
     device = "cuda"
@@ -1601,7 +1613,10 @@ def test_flash_attn_output_mla(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
     device = "cuda"
@@ -1844,7 +1859,10 @@ def test_flash_attn_varlen_output(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
     device = "cuda"
@@ -2160,7 +2178,10 @@ def test_flash_attn_varlen_output_mla(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if softcap > 0.0 and dropout_p > 0.0:
         pytest.skip("Softcap and dropout not supported together")
     if local and dropout_p > 0.0:
@@ -2396,7 +2417,10 @@ def test_flash_attn_causal(seqlen_q, seqlen_k, swap_sq_sk, d, local, dtype):
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
     device = "cuda"
@@ -2507,7 +2531,10 @@ def test_flash_attn_varlen_causal(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
     device = "cuda"
@@ -2676,7 +2703,10 @@ def test_flash_attn_varlen_causal_mla(
         max(seqlen_q, seqlen_k) >= 2048
         and torch.cuda.get_device_properties("cuda").total_memory <= 16 * 2**30
     ):
-        pytest.skip()  # Reference implementation OOM
+        pytest.skip(
+            f"Torch reference attention would allocate an O(N^2) score tensor for "
+            f"max_seqlen={max(seqlen_q, seqlen_k)}; skipped on GPUs with <=16 GiB to avoid reference OOM"
+        )
     if swap_sq_sk:
         seqlen_q, seqlen_k = seqlen_k, seqlen_q
     device = "cuda"
@@ -2996,13 +3026,25 @@ def test_flash_attn_kvcache(
     dtype,
 ):
     if seqlen_q > seqlen_k and new_kv:
-        pytest.skip()
+        pytest.skip(
+            "flash_attn_with_kvcache cannot append new_kv when seqlen_q exceeds "
+            "the existing cache length"
+        )
     if not new_kv and rotary_fraction > 0.0:
-        pytest.skip()
+        pytest.skip(
+            "rotary_fraction requires new_kv=True because rotary embeddings are "
+            "applied to newly appended keys and values"
+        )
     if has_batch_idx and paged_kv_block_size is not None:
-        pytest.skip()
+        pytest.skip(
+            "has_batch_idx and paged_kv_block_size are mutually exclusive in the "
+            "current flash_attn_with_kvcache API"
+        )
     if has_leftpad and paged_kv_block_size is not None:
-        pytest.skip()
+        pytest.skip(
+            "has_leftpad and paged_kv_block_size are mutually exclusive in the "
+            "current flash_attn_with_kvcache API"
+        )
     device = "cuda"
     # set seed
     torch.random.manual_seed(0)

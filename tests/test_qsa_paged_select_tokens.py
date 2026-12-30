@@ -7,7 +7,10 @@ import torch
 @pytest.fixture(scope="module")
 def select():
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "QSA paged selector requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     from flash_attn import qsa_paged_select_tokens_func
 
     return qsa_paged_select_tokens_func

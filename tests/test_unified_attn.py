@@ -1528,8 +1528,12 @@ def test_unified_attn_2d(
         pytest.skip("HG 512/512 unified attention is supported for b16 only")
     if use_fp8 and not _supports_hg_fp8():
         pytest.skip("HG fp8 unified attention is validated only on gfx936/gfx938/gfx92a")
-    if window_size == (511, 0) and not (d ==192 and d_v ==128):
-        pytest.skip("only 192 128 need sw")
+    if window_size == (511, 0) and not (d == 192 and d_v == 128):
+        pytest.skip(
+            "MIMO-model sliding-window support is limited to D/Dv=192/128; "
+            "D/Dv=128/128 and 256/256 are unsupported, "
+            f"current case is D/Dv={d}/{d_v}"
+        )
     ref_scores_per_seq = nheads * seqlen_q * seqlen_k
     ref_scores_total = batch_size * ref_scores_per_seq
     ref_score_limit_per_seq = int(os.getenv("UNIFIED_ATTN_REF_SCORE_LIMIT_PER_SEQ", "100000000"))
@@ -1896,7 +1900,10 @@ def _check_unified_bhsd(
     device = torch.device("cuda")
     torch.manual_seed(42)
     if block_size == 128:
-        pytest.skip()
+        pytest.skip(
+            "Unified BSHD validation currently supports only block_size=64; "
+            "block_size=128 is outside the current page-cache interface contract"
+        )
     d = 128
     d_v = 128
     softmax_scale = d ** (-0.5)

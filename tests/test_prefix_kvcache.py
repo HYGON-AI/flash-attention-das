@@ -190,11 +190,20 @@ def test_flash_kvcache(b, s_q, mean_sk, mha_type, d, causal, varlen, dtype):
 def test_flash_kvcache_fp8(s_q, mean_sk, b, d, mha_type, causal, varlen, torch_dtype, output_dtype):
     arch = torch.cuda.get_device_properties("cuda").gcnArchName
     if "gfx928" in arch or "gfx936" in arch:
-        pytest.skip("prefix kvcache fp8 tests are not validated on gfx928/gfx936")
+        pytest.skip(
+            "FP8 Prefix KV-cache is not validated on gfx928/gfx936 because the "
+            "required native FP8 kernel is unavailable on those architectures"
+        )
     if d == 64:
-        pytest.skip("prefix kvcache fp8 dim 64 tests are not validated on gfx938")
+        pytest.skip(
+            "FP8 Prefix KV-cache D=64 has no supported CUTLASS kernel; current "
+            "implementation supports only the D=128/256 kernel widths"
+        )
     if arch.split(":", 1)[0] == "gfx92a" and d == 256 and torch_dtype == torch.float8_e4m3fn:
-        pytest.skip("prefix kvcache FP8 E4M3 head_dim=256 is not supported on gfx92a")
+        pytest.skip(
+            "FP8 E4M3 Prefix KV-cache D=256 is not supported by the gfx92a "
+            "kernel capability boundary"
+        )
     if mha_type == "mha":
         h_q, h_kv = 16, 16
     elif mha_type == "mqa":
@@ -471,7 +480,10 @@ def _exp_prefix_gfx_arch():
 def _exp_prefix_skip_fp8_on_old_arch():
     arch = _exp_prefix_gfx_arch()
     if "gfx928" in arch or "gfx936" in arch:
-        pytest.skip("prefix kvcache fp8 tests are not validated on gfx928/gfx936")
+        pytest.skip(
+            "FP8 Prefix KV-cache is not validated on gfx928/gfx936 because the "
+            "required native FP8 kernel is unavailable on those architectures"
+        )
 
 
 @pytest.mark.parametrize("causal", [False, True])

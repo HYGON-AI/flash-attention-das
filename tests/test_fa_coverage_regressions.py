@@ -739,7 +739,14 @@ def test_sparse_region_native_fp8_regression(fa, phase, monkeypatch):
 
 @pytest.mark.parametrize("dtype", [
     pytest.param(torch.float8_e4m3fn, id="e4m3"),
-    pytest.param(torch.float8_e5m2, marks=pytest.mark.skip(reason="E5M2 skipped"), id="e5m2"),
+    pytest.param(
+        torch.float8_e5m2,
+        marks=pytest.mark.skip(
+            reason="FP8 E5M2 is outside the current supported validation scope "
+            "and is retained as an explicit architecture/interface skip"
+        ),
+        id="e5m2",
+    ),
 ])
 def test_sparse_gqa_paged_fp8_regression(fa, dtype):
     import math
@@ -856,7 +863,10 @@ def test_dmtp_paged_fp8_layouts_regression(fa, layout):
 def test_sparse_gqa_backward_mask_dtypes_regression(fa):
     arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
     if not arch.startswith(("gfx936", "gfx938")):
-        pytest.skip("QSA backward requires gfx936 or gfx938")
+        pytest.skip(
+            "QSA backward is implemented and validated only on gfx936/gfx938; "
+            "the current architecture is outside that support boundary"
+        )
 
     def _blocks(live):
         n = live.size(1)
@@ -904,12 +914,22 @@ def test_sparse_gqa_backward_mask_dtypes_regression(fa):
 
 @pytest.mark.parametrize("dtype", [
     pytest.param(torch.float8_e4m3fn, id="e4m3"),
-    pytest.param(torch.float8_e5m2, marks=pytest.mark.skip(reason="E5M2 skipped"), id="e5m2"),
+    pytest.param(
+        torch.float8_e5m2,
+        marks=pytest.mark.skip(
+            reason="FP8 E5M2 is outside the current supported validation scope "
+            "and is retained as an explicit architecture/interface skip"
+        ),
+        id="e5m2",
+    ),
 ])
 def test_fp8_varlen_arch_support_regression(fa, dtype):
     arch = getattr(torch.cuda.get_device_properties(0), "gcnArchName", "")
     if "gfx936" in arch or "gfx928" in arch:
-        pytest.skip("varlen FP8 accuracy path requires gfx938 or newer")
+        pytest.skip(
+            "varlen FP8 accuracy requires the native gfx938-or-newer path; "
+            "the current architecture does not provide that kernel"
+        )
     q = torch.randn(64, 4, 128, device="cuda", dtype=torch.bfloat16).to(dtype)
     k = torch.randn(64, 4, 128, device="cuda", dtype=torch.bfloat16).to(dtype)
     v = torch.randn(64, 4, 128, device="cuda", dtype=torch.bfloat16).to(dtype)
@@ -925,7 +945,10 @@ def test_batch_invariance_paged_decode_regression():
     import sys
 
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "paged FP8 regression requires a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     code = r"""
 import os, torch
 assert os.environ.get("FA_BATCH_INVARIANCE_ENABLE") == "1"

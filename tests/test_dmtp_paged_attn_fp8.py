@@ -9,7 +9,10 @@ import torch
 @pytest.fixture(scope="module")
 def fa():
     if not torch.version.hip or not torch.cuda.is_available():
-        pytest.skip("requires a HIP device")
+        pytest.skip(
+            "DMTP paged FP8 tests require a visible HYGON HIP accelerator; "
+            "CPU-only and CUDA-only hosts cannot execute this path"
+        )
     import flash_attn
 
     return flash_attn

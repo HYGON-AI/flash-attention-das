@@ -4,7 +4,10 @@ import pytest
 import torch
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="native FP8 sparse prefill requires a visible HYGON GPU accelerator",
+)
 @pytest.mark.parametrize("groups,heads,region_size,slots", [
     (1, 1, 1, 1), (1, 8, 4, 7), (1, 16, 8, 8),
     (2, 6, 7, 15), (2, 8, 8, 16), (2, 16, 9, 17),
@@ -52,7 +55,10 @@ def test_prefill_fp8_size_ext_axes(groups, heads, region_size, slots):
         torch.testing.assert_close(lse[row], expected_lse, atol=0.001, rtol=0.001)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="native FP8 sparse prefill requires a visible HYGON GPU accelerator",
+)
 @pytest.mark.parametrize("rows", [
     4096,
     pytest.param(4095, id="size_ext-r4095"),
@@ -64,7 +70,10 @@ def test_prefill_fp8_running_max_between_tiles(monkeypatch, rows):
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
-        pytest.skip("requires the gfx938 native FP8 prefill path")
+        pytest.skip(
+            "this sparse prefill case requires the gfx938 native FP8 path; "
+            "the current architecture does not provide that kernel"
+        )
 
     groups, heads, dim = 4, 64, 192
     regions, region_size = 64, 8
@@ -105,7 +114,10 @@ def test_prefill_fp8_running_max_between_tiles(monkeypatch, rows):
         torch.testing.assert_close(z, torch.full_like(z, math.log(mass)), atol=0.001, rtol=0.001)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="native FP8 sparse prefill requires a visible HYGON GPU accelerator",
+)
 @pytest.mark.parametrize("rows", [
     4096,
     pytest.param(4095, id="size_ext-r4095"),
@@ -124,7 +136,10 @@ def test_prefill_fp8_scaled_cancellation_matches_narrow_reduction(monkeypatch, r
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
-        pytest.skip("requires the gfx938 native FP8 prefill path")
+        pytest.skip(
+            "this sparse prefill case requires the gfx938 native FP8 path; "
+            "the current architecture does not provide that kernel"
+        )
 
     groups, heads, dim, slots = 4, 64, 192, 256
     q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device="cuda")
@@ -152,7 +167,10 @@ def test_prefill_fp8_scaled_cancellation_matches_narrow_reduction(monkeypatch, r
     torch.testing.assert_close(lse[0, :16], torch.full_like(lse[0, :16], math.log(active * 8)), atol=0.001, rtol=0.001)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.skipif(
+    not torch.cuda.is_available(),
+    reason="native FP8 sparse prefill requires a visible HYGON GPU accelerator",
+)
 @pytest.mark.parametrize("rows", [
     4100,
     pytest.param(4097, id="size_ext-r4097"),
@@ -164,7 +182,10 @@ def test_prefill_fp8_unordered_window_replay(monkeypatch, rows):
     from flash_attn.flash_attn_interface import fa_sparse_attention_prefill_fp8
 
     if not getattr(torch.cuda.get_device_properties(torch.cuda.current_device()), "gcnArchName", "").startswith("gfx938"):
-        pytest.skip("requires the gfx938 native FP8 prefill path")
+        pytest.skip(
+            "this sparse prefill case requires the gfx938 native FP8 path; "
+            "the current architecture does not provide that kernel"
+        )
 
     groups, heads, dim, slots = 4, 64, 192, 256
     q = torch.zeros((rows, heads, dim), dtype=torch.bfloat16, device="cuda")
