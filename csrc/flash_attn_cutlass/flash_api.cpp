@@ -935,7 +935,9 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
     TORCH_CHECK(head_size_og <= 512, "FlashAttention forward only supports head dimension at most 512");
     TORCH_CHECK(head_size_og_value <= 512, "FlashAttention forward only supports head dimension at most 512");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK(head_size_og >= head_size_og_value, "Head dimension of query/key must greater or equal to head dimension in query");
+    TORCH_CHECK(head_size_og == head_size_og_value ||
+                (head_size_og == 192 && head_size_og_value == 128),
+                "FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128");
 
     bool is_mla = head_size_og != head_size_og_value;
 
@@ -1194,6 +1196,10 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     const int head_size_og = sizes[2];
     const int head_size_value = paged_KV ? v.size(3) : v.size(2);
     const int num_heads_k = paged_KV ? k.size(2) : k.size(1);
+
+    TORCH_CHECK(head_size_og == head_size_value ||
+                (head_size_og == 192 && head_size_value == 128),
+                "FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128");
 
     bool is_mla = head_size_og != head_size_value;
 
@@ -1736,7 +1742,12 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     const int seqlen_k = !is_bhsd ? k.size(1) : k.size(2);
     const int num_heads_k = !is_bhsd ? k.size(2) : k.size(1);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
+    TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
+                "Q/K and V head dimensions must be multiples of 8");
+    TORCH_CHECK(!(head_size == 192 && head_size_value == 128),
+                "FlashAttention backward does not support QK_dim=192 and V_dim=128");
+    TORCH_CHECK(head_size == head_size_value,
+                "FlashAttention backward only supports equal Q/K and V head dimensions");
     TORCH_CHECK(head_size <= 512, "FlashAttention backward only supports head dimension at most 512");
     TORCH_CHECK(head_size_value <= 512, "FlashAttention backward only supports head dimension at most 512");
     // if (head_size > 192 && is_dropout) {
@@ -2061,7 +2072,12 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(head_size_value % 8 == 0, "head_size_value should be a multiple of 8");
+    TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
+                "Q/K and V head dimensions must be multiples of 8");
+    TORCH_CHECK(!(head_size == 192 && head_size_value == 128),
+                "FlashAttention backward does not support QK_dim=192 and V_dim=128");
+    TORCH_CHECK(head_size == head_size_value,
+                "FlashAttention backward only supports equal Q/K and V head dimensions");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(head_size_value <= 256, "FlashAttention backward only supports head dimension at most 256");
     // if (head_size > 192 && is_dropout) {

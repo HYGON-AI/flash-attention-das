@@ -1132,6 +1132,8 @@ class FlashAttnFunc(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         head_size_og = q.size(3)
+        if not (head_size_og == v.size(3) or (head_size_og == 192 and v.size(3) == 128)):
+            raise ValueError("FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128")
         if head_size_og % 8 != 0:
             q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
             k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
