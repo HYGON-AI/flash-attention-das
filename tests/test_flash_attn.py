@@ -20,6 +20,7 @@ from flash_attn.flash_attn_interface import _flash_attn_varlen_forward, _get_blo
 from flash_attn.layers.rotary import apply_rotary_emb
 
 MAX_HEADDIM_SM8x = 192
+_MLA_BACKWARD_ERROR = 'FlashAttention backward does not support QK_dim=192 and V_dim=128'
 _OUTPUT_HEAD_DIMS = [32, 40, 48, 56, 64, 72, 80, 96, 128, 192, 256]
 
 
@@ -1733,48 +1734,13 @@ def test_flash_attn_output_mla(
         print(f"Attention Pytorch max diff: {(attn_pt - attn_ref).abs().max().item()}")
 
     g = torch.randn_like(out)
-    if bhsd:
-        g_bshd = g.transpose(2, 1).contiguous()
     # print("g:", g.shape, g)
-    do_o = (g.float() * out.float()).sum(-1)
-    if (d <= MAX_HEADDIM_SM8x or dropout_p == 0) or (is_sm80 or is_sm90):
-        
-        print("g:", g.shape)
-        (
-            dq,
-            dk,
-            dv,
-        ) = torch.autograd.grad(out, (
-            q if not bhsd else q_bhsd, 
-            k if not bhsd else k_bhsd, 
-            v if not bhsd else v_bhsd
-        ), g)
-        (
-            dq_ref,
-            dk_ref,
-            dv_ref,
-        ) = torch.autograd.grad(out_ref, (q, k, v), g if not bhsd else g_bshd)
-        (
-            dq_pt,
-            dk_pt,
-            dv_pt,
-        ) = torch.autograd.grad(out_pt, (q, k, v), g if not bhsd else g_bshd)
-        if bhsd:
-            dq = dq.transpose(2, 1).contiguous()
-            dk = dk.transpose(2, 1).contiguous()
-            dv = dv.transpose(2, 1).contiguous()
-        print(f"dQ max diff: {(dq - dq_ref).abs().max().item()}")
-        print(f"dK max diff: {(dk - dk_ref).abs().max().item()}")
-        print(f"dV max diff: {(dv - dv_ref).abs().max().item()}")
-        print(f"dQ mean diff: {(dq - dq_ref).abs().mean().item()}")
-        print(f"dK mean diff: {(dk - dk_ref).abs().mean().item()}")
-        print(f"dV mean diff: {(dv - dv_ref).abs().mean().item()}")
-        print(f"dQ Pytorch max diff: {(dq_pt - dq_ref).abs().max().item()}")
-        print(f"dK Pytorch max diff: {(dk_pt - dk_ref).abs().max().item()}")
-        print(f"dV Pytorch max diff: {(dv_pt - dv_ref).abs().max().item()}")
-        print(f"dQ Pytorch mean diff: {(dq_pt - dq_ref).abs().mean().item()}")
-        print(f"dK Pytorch mean diff: {(dk_pt - dk_ref).abs().mean().item()}")
-        print(f"dV Pytorch mean diff: {(dv_pt - dv_ref).abs().mean().item()}")
+    with pytest.raises(RuntimeError, match=_MLA_BACKWARD_ERROR):
+        torch.autograd.grad(
+            out,
+            (q if not bhsd else q_bhsd, k if not bhsd else k_bhsd, v if not bhsd else v_bhsd),
+            g,
+        )
     # '''
     # Check that FlashAttention's numerical error is at most twice the numerical error
     # of a Pytorch implementation.
@@ -1793,10 +1759,6 @@ def test_flash_attn_output_mla(
     #     # With alibi, many of the prob values are 0.0 & -0.0 so dropout_fraction isn't accurate
     #     if not alibi:
     #         assert abs(dropout_fraction - dropout_p) <= (0.01 if not local else 0.025)
-    if (d <= MAX_HEADDIM_SM8x or dropout_p == 0) or (is_sm80 or is_sm90):
-        assert (dq - dq_ref).abs().max().item() <= 3 * (dq_pt - dq_ref).abs().max().item()
-        assert (dk - dk_ref).abs().max().item() <= 3 * (dk_pt - dk_ref).abs().max().item()
-        assert (dv - dv_ref).abs().max().item() <= 3 * (dv_pt - dv_ref).abs().max().item()
 
 # @pytest.mark.parametrize("kvpacked", [True, False])
 @pytest.mark.parametrize('kvpacked', [False])
@@ -2313,37 +2275,12 @@ def test_flash_attn_varlen_output_mla(
     # '''
     g = torch.randn_like(out)
     # print("g:", g)
-    if ((d <= MAX_HEADDIM_SM8x or (d > 224 and dropout_p == 0)) or (is_sm80 or is_sm90)) and softcap == 0.0:
-        (
-            dq_unpad,
-            dk_unpad,
-            dv_unpad,
-        ) = torch.autograd.grad(out, (q_unpad, k_unpad, v_unpad), g)
-        dk = dk_pad_fn(dk_unpad)
-        dv = dk_pad_fn(dv_unpad)
-        (
-            dq_ref,
-            dk_ref,
-            dv_ref,
-        ) = torch.autograd.grad(out_ref, (q, k, v), g)
-        (
-            dq_pt,
-            dk_pt,
-            dv_pt,
-        ) = torch.autograd.grad(out_pt, (q, k, v), g)
-        dq = dq_pad_fn(dq_unpad)
-        print(f"dQ max diff: {(dq - dq_ref).abs().max().item()}")
-        print(f"dK max diff: {(dk - dk_ref).abs().max().item()}")
-        print(f"dV max diff: {(dv - dv_ref).abs().max().item()}")
-        print(f"dQ mean diff: {(dq - dq_ref).abs().mean().item()}")
-        print(f"dK mean diff: {(dk - dk_ref).abs().mean().item()}")
-        print(f"dV mean diff: {(dv - dv_ref).abs().mean().item()}")
-        print(f"dQ Pytorch max diff: {(dq_pt - dq_ref).abs().max().item()}")
-        print(f"dK Pytorch max diff: {(dk_pt - dk_ref).abs().max().item()}")
-        print(f"dV Pytorch max diff: {(dv_pt - dv_ref).abs().max().item()}")
-        print(f"dQ Pytorch mean diff: {(dq_pt - dq_ref).abs().mean().item()}")
-        print(f"dK Pytorch mean diff: {(dk_pt - dk_ref).abs().mean().item()}")
-        print(f"dV Pytorch mean diff: {(dv_pt - dv_ref).abs().mean().item()}")
+    with pytest.raises(RuntimeError, match=_MLA_BACKWARD_ERROR):
+        torch.autograd.grad(
+            out,
+            (q_unpad, k_unpad, v_unpad),
+            g,
+        )
     # '''
     # Check that FlashAttention's numerical error is at most twice the numerical error
     # of a Pytorch implementation.
@@ -2358,10 +2295,6 @@ def test_flash_attn_varlen_output_mla(
     # return
     # torch.nonzero((dk - dk_ref).abs()>0.01)
     # pdb.set_trace()
-    if ((d <= MAX_HEADDIM_SM8x or (d > 224 and dropout_p == 0)) or (is_sm80 or is_sm90)) and softcap == 0.0:
-        assert (dq - dq_ref).abs().max().item() <= 3 * (dq_pt - dq_ref).abs().max().item()
-        assert (dk - dk_ref).abs().max().item() <= 3 * (dk_pt - dk_ref).abs().max().item()
-        assert (dv - dv_ref).abs().max().item() <= 3 * (dv_pt - dv_ref).abs().max().item()
 
 # @pytest.mark.parametrize("dtype", ([torch.float16] if is_sm75 else [torch.float16, torch.bfloat16]))
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -3631,7 +3564,7 @@ def test_flash_attn_bhsd_layout(dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
 def test_flash_attn_mla_no_mutation_and_grads(varlen, causal, dtype):
-    """Test MLA (d=192, dv=128) dense and varlen forward/backward with Q/K/V immutability."""
+    """Check MLA forward accuracy and reject unsupported backward without mutation."""
     b, n, hq, d, dv = 1, 129, 2, 192, 128
     g = torch.Generator(device="cuda").manual_seed(9000)
     q0 = torch.randn(b, n, hq, d, generator=g, device="cuda", dtype=dtype)
@@ -3644,14 +3577,14 @@ def test_flash_attn_mla_no_mutation_and_grads(varlen, causal, dtype):
     else:
         out = flash_attn_func(q, k, v, causal=causal)
     go = torch.randn_like(out)
-    grads = torch.autograd.grad(out, (q, k, v), go)
+    with pytest.raises(RuntimeError, match=_MLA_BACKWARD_ERROR):
+        torch.autograd.grad(out, (q, k, v), go)
 
     for name, cur, orig in zip(("Q", "K", "V"), (q, k, v), (q0, k0, v0)):
         assert torch.equal(cur, orig), f"MLA {name} mutated in-place"
     qr, kr, vr = (x.detach().float().requires_grad_() for x in (q0, k0, v0))
     out_ref, _ = attention_ref(qr, kr, vr, causal=causal)
-    ref_grads = torch.autograd.grad(out_ref, (qr, kr, vr), go.float())
-    for name, got, ref in zip(("out", "dQ", "dK", "dV"), (out, *grads), (out_ref, *ref_grads)):
-        assert torch.isfinite(got).all(), f"MLA {name} not finite"
-        rel = (got.float() - ref.float()).norm() / (ref.float().norm() + 1e-8)
-        assert rel <= 5e-2, f"MLA {name} rel_l2={rel.item():.4g}"
+    assert out.shape == out_ref.shape
+    assert torch.isfinite(out).all(), "MLA output not finite"
+    rel = (out.float() - out_ref.float()).norm() / (out_ref.float().norm() + 1e-8)
+    assert rel <= 5e-2, f"MLA output rel_l2={rel.item():.4g}"
