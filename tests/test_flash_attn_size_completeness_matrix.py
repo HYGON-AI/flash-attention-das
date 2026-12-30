@@ -27,6 +27,7 @@ continues to provide the complete NVIDIA parameter grid, while this module
 adds the cross-axis combinations that catalog-style products do not cover.
 """
 
+import math
 from itertools import accumulate
 
 import pytest
@@ -43,6 +44,8 @@ DTYPES = [
     pytest.param(torch.bfloat16, id="bf16"),
 ]
 CAUSAL = [pytest.param(False, id="noncausal"), pytest.param(True, id="causal")]
+DEVICE = torch.device("cuda")
+CASE_SEED = 0
 
 
 # Adjacent values exercise the usual 1, 2, 4, 8, 16, 32, 64, 128, 256 and
@@ -119,47 +122,68 @@ LONG_CASES = [
 ]
 
 
+def _new_generator():
+    """Create a per-case generator without mutating PyTorch's global RNG."""
+    return torch.Generator(device=DEVICE).manual_seed(CASE_SEED)
+
+
+def _randn(shape, *, dtype, generator):
+    return torch.randn(shape, device=DEVICE, dtype=dtype, generator=generator)
+
+
+def _randn_like(tensor, *, generator):
+    return _randn(tensor.shape, dtype=tensor.dtype, generator=generator)
+
+
 def _reference(q, k, v, grad_out, *, causal, upcast=True):
-    """Reference for one dense BSHD attention call (FP32 when upcast=True, native dtype otherwise)."""
+    """Official-style reference, with FP32 and native-dtype baselines.
+
+    The reference follows ``test_flash_attn.py::attention_ref``.  Inputs remain
+    low precision leaves so autograd produces gradients with the same dtype as
+    the public FlashAttention call.  ``upcast=False`` keeps the official
+    low-precision PyTorch baseline, including FP32 accumulation for the final
+    value contraction.
+    """
     dtype_og = q.dtype
-    if upcast:
-        q_in = q.detach().float().requires_grad_()
-        k_in = k.detach().float().requires_grad_()
-        v_in = v.detach().float().requires_grad_()
-        go_in = grad_out.float()
+    q_leaf = q.detach().clone().requires_grad_()
+    k_leaf = k.detach().clone().requires_grad_()
+    v_leaf = v.detach().clone().requires_grad_()
+    q_calc = q_leaf.float() if upcast else q_leaf
+    k_calc = k_leaf.float() if upcast else k_leaf
+    v_calc = v_leaf.float() if upcast else v_leaf
+    if q_calc.shape[2] != k_calc.shape[2]:
+        assert q_calc.shape[2] % k_calc.shape[2] == 0
+        group = q_calc.shape[2] // k_calc.shape[2]
+        k_for_scores = k_calc.repeat_interleave(group, dim=2)
+        v_for_scores = v_calc.repeat_interleave(group, dim=2)
     else:
-        q_in = q.detach().clone().requires_grad_()
-        k_in = k.detach().clone().requires_grad_()
-        v_in = v.detach().clone().requires_grad_()
-        go_in = grad_out
-    if q_in.shape[2] != k_in.shape[2]:
-        assert q_in.shape[2] % k_in.shape[2] == 0
-        group = q_in.shape[2] // k_in.shape[2]
-        k_for_scores = k_in.repeat_interleave(group, dim=2)
-        v_for_scores = v_in.repeat_interleave(group, dim=2)
-    else:
-        k_for_scores, v_for_scores = k_in, v_in
-    scores = torch.einsum("bqhd,bkhd->bhqk", q_in / (q.shape[-1] ** 0.5), k_for_scores)
+        k_for_scores, v_for_scores = k_calc, v_calc
+    scores = torch.einsum(
+        "bqhd,bkhd->bhqk", q_calc / math.sqrt(q.shape[-1]), k_for_scores
+    )
     no_visible = None
     if causal:
-        row = torch.arange(q.shape[1], device=q.device)[:, None] + (k.shape[1] - q.shape[1])
-        col = torch.arange(k.shape[1], device=q.device)[None, :]
-        visible = col <= row
-        scores = scores.masked_fill(~visible[None, None], float("-inf"))
-        no_visible = ~visible.any(dim=-1)
+        causal_mask = torch.triu(
+            torch.ones(q.shape[1], k.shape[1], dtype=torch.bool, device=DEVICE),
+            diagonal=k.shape[1] - q.shape[1] + 1,
+        )
+        scores = scores.masked_fill(causal_mask[None, None], float("-inf"))
+        no_visible = causal_mask.all(dim=-1)
         if bool(no_visible.any()):
             scores = torch.where(
                 no_visible[None, None, :, None], torch.zeros_like(scores), scores
             )
-    probs = torch.softmax(scores, dim=-1).to(v_in.dtype)
+    probs = torch.softmax(scores, dim=-1).to(v_calc.dtype)
     if no_visible is not None and bool(no_visible.any()):
         probs = torch.where(no_visible[None, None, :, None], torch.zeros_like(probs), probs)
     if not upcast and dtype_og in (torch.float16, torch.bfloat16):
-        out = torch.einsum("bhqk,bkhd->bqhd", probs.float(), v_for_scores.float()).to(dtype_og)
+        out = torch.einsum(
+            "bhqk,bkhd->bqhd", probs.float(), v_for_scores.float()
+        ).to(dtype_og)
     else:
         out = torch.einsum("bhqk,bkhd->bqhd", probs, v_for_scores)
-    dq, dk, dv = torch.autograd.grad(out, (q_in, k_in, v_in), go_in)
-    return out.detach(), dq.detach(), dk.detach(), dv.detach()
+    dq, dk, dv = torch.autograd.grad(out, (q_leaf, k_leaf, v_leaf), grad_out)
+    return out.detach().to(dtype_og), dq.detach(), dk.detach(), dv.detach()
 
 
 def _assert_close(name, got, expected_ref, expected_pt, *, mult, eps=5e-3):
@@ -175,10 +199,10 @@ def _assert_close(name, got, expected_ref, expected_pt, *, mult, eps=5e-3):
     )
 
 
-def _dense_inputs(batch, sq, sk, hq, hkv, d, dtype):
-    q = torch.randn(batch, sq, hq, d, device="cuda", dtype=dtype)
-    k = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype)
-    v = torch.randn(batch, sk, hkv, d, device="cuda", dtype=dtype)
+def _dense_inputs(batch, sq, sk, hq, hkv, d, dtype, *, generator):
+    q = _randn((batch, sq, hq, d), dtype=dtype, generator=generator)
+    k = _randn((batch, sk, hkv, d), dtype=dtype, generator=generator)
+    v = _randn((batch, sk, hkv, d), dtype=dtype, generator=generator)
     return q, k, v
 
 
@@ -189,8 +213,8 @@ def test_size_completeness_dense_boundaries(dtype, causal, sq, sk, hq, hkv, d):
     """Numerically check dense cross-attention at paired tile boundaries."""
     from flash_attn import flash_attn_func
 
-    torch.random.manual_seed(0)
-    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype)
+    generator = _new_generator()
+    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype, generator=generator)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     out = flash_attn_func(q, k, v, causal=causal)
     assert out.shape == (1, sq, hq, d) and out.dtype == dtype
@@ -202,7 +226,7 @@ def test_size_completeness_dense_boundaries(dtype, causal, sq, sk, hq, hkv, d):
         rows = sorted({0, 1, min(63, sq - 1), min(127, sq - 1), sq // 2, sq - 1})
         grad_out = torch.zeros_like(out)
         grad_out[:, rows] = torch.randn(
-            1, len(rows), hq, d, device="cuda", dtype=dtype
+            (1, len(rows), hq, d), device=DEVICE, dtype=dtype, generator=generator
         )
         grads = torch.autograd.grad(out, (q, k, v), grad_out)
         for name, grad in zip(("dQ", "dK", "dV"), grads):
@@ -211,7 +235,7 @@ def test_size_completeness_dense_boundaries(dtype, causal, sq, sk, hq, hkv, d):
         for name, current, original in zip(("Q", "K", "V"), (q, k, v), (q0, k0, v0)):
             assert torch.equal(current, original), f"{name} input mutated"
         return
-    grad_out = torch.randn_like(out)
+    grad_out = _randn_like(out, generator=generator)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
     ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
     pt = _reference(q0, k0, v0, grad_out, causal=causal, upcast=False)
@@ -230,11 +254,11 @@ def test_size_completeness_qkvpacked_boundaries(dtype, causal, seq, d):
     """Numerically check QKV-packed training at short tile boundaries."""
     from flash_attn import flash_attn_qkvpacked_func
 
-    torch.random.manual_seed(0)
-    qkv0 = torch.randn(1, seq, 3, 4, d, device="cuda", dtype=dtype)
+    generator = _new_generator()
+    qkv0 = _randn((1, seq, 3, 4, d), dtype=dtype, generator=generator)
     qkv = qkv0.clone().requires_grad_()
     out = flash_attn_qkvpacked_func(qkv, causal=causal)
-    grad_out = torch.randn_like(out)
+    grad_out = _randn_like(out, generator=generator)
     (grad_qkv,) = torch.autograd.grad(out, (qkv,), grad_out)
     q0, k0, v0 = qkv0[:, :, 0], qkv0[:, :, 1], qkv0[:, :, 2]
     ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
@@ -251,12 +275,12 @@ def test_size_completeness_kvpacked_boundaries(dtype, causal, sq, sk, hq, hkv, d
     """Numerically check KV-packed GQA/MQA boundaries."""
     from flash_attn import flash_attn_kvpacked_func
 
-    torch.random.manual_seed(0)
-    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype)
+    generator = _new_generator()
+    q0, k0, v0 = _dense_inputs(1, sq, sk, hq, hkv, d, dtype, generator=generator)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     kv = torch.stack((k, v), dim=2)
     out = flash_attn_kvpacked_func(q, kv, causal=causal)
-    grad_out = torch.randn_like(out)
+    grad_out = _randn_like(out, generator=generator)
     dq, dkv = torch.autograd.grad(out, (q, kv), grad_out)
     ref = _reference(q0, k0, v0, grad_out, causal=causal, upcast=True)
     pt = _reference(q0, k0, v0, grad_out, causal=causal, upcast=False)
@@ -291,18 +315,18 @@ def test_size_completeness_varlen_boundaries(dtype, causal, q_lengths, k_lengths
     """Numerically check ragged varlen segments across tile boundaries."""
     from flash_attn import flash_attn_varlen_func
 
-    torch.random.manual_seed(0)
+    generator = _new_generator()
     total_q, total_k = sum(q_lengths), sum(k_lengths)
-    q0 = torch.randn(total_q, hq, d, device="cuda", dtype=dtype)
-    k0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype)
-    v0 = torch.randn(total_k, hkv, d, device="cuda", dtype=dtype)
+    q0 = _randn((total_q, hq, d), dtype=dtype, generator=generator)
+    k0 = _randn((total_k, hkv, d), dtype=dtype, generator=generator)
+    v0 = _randn((total_k, hkv, d), dtype=dtype, generator=generator)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
-    cu_q = torch.tensor([0, *accumulate(q_lengths)], device="cuda", dtype=torch.int32)
-    cu_k = torch.tensor([0, *accumulate(k_lengths)], device="cuda", dtype=torch.int32)
+    cu_q = torch.tensor([0, *accumulate(q_lengths)], device=DEVICE, dtype=torch.int32)
+    cu_k = torch.tensor([0, *accumulate(k_lengths)], device=DEVICE, dtype=torch.int32)
     out = flash_attn_varlen_func(
         q, k, v, cu_q, cu_k, max(q_lengths), max(k_lengths), causal=causal
     )
-    grad_out = torch.randn_like(out)
+    grad_out = _randn_like(out, generator=generator)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
     ref = _varlen_reference(q0, k0, v0, q_lengths, k_lengths, grad_out, causal=causal, upcast=True)
     pt = _varlen_reference(q0, k0, v0, q_lengths, k_lengths, grad_out, causal=causal, upcast=False)
@@ -319,17 +343,19 @@ def test_size_completeness_long_tile_boundaries(dtype, causal, length, d):
     """Check long tile transitions without constructing an O(N^2) reference."""
     from flash_attn import flash_attn_func
 
-    torch.random.manual_seed(0)
-    q0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
-    k0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
-    v0 = torch.randn(1, length, 1, d, device="cuda", dtype=dtype)
+    generator = _new_generator()
+    q0 = _randn((1, length, 1, d), dtype=dtype, generator=generator)
+    k0 = _randn((1, length, 1, d), dtype=dtype, generator=generator)
+    v0 = _randn((1, length, 1, d), dtype=dtype, generator=generator)
     q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     out = flash_attn_func(q, k, v, causal=causal)
     assert out.shape == q.shape and out.dtype == dtype
     assert torch.isfinite(out).all(), f"non-finite output at length={length} d={d}"
     rows = sorted({0, 1, 63, 64, 127, 128, length // 2, length - 2, length - 1})
     grad_out = torch.zeros_like(out)
-    grad_out[:, rows] = torch.randn(len(rows), device="cuda", dtype=dtype).reshape(1, len(rows), 1, 1)
+    grad_out[:, rows] = _randn(
+        (len(rows),), dtype=dtype, generator=generator
+    ).reshape(1, len(rows), 1, 1)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
     for name, grad in zip(("dQ", "dK", "dV"), grads):
         assert grad.shape == (1, length, 1, d)
