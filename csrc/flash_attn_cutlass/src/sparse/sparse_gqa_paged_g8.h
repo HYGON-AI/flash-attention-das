@@ -17,6 +17,7 @@ using sparse_attention_detail::CacheStrides;
 // Four consecutive tokens form a quad. The packed KV and plan budgets
 // bound scratch per launch, independently of the padded page-table width.
 constexpr int kSlots = 2051;
+constexpr int kFullSlots = kSlots / 4 * 4;
 constexpr int kGroups = (kSlots + 3) / 4;
 constexpr int kQuadsPerPackBlock = 4;
 constexpr int kRecordBytes = 2 * 4 * 256;
@@ -26,6 +27,7 @@ constexpr int kDefaultQuads = kPackedQuadBudget / 8;  // legacy no-hint capacity
 constexpr int kMaxQuads = 1 << 16;  // low 16 bits of a plan record
 constexpr int kRowsPerPlan = 2 * ((32 << 20) / (kPlanStride * int(sizeof(int32_t))));
 constexpr int kPolicy = 3;
+constexpr int kMinSpanRows = 2 * kMinHalfSlots;
 using Words4 = __attribute__((vector_size(16))) uint32_t;
 
 // A window of requests owns scratch. Table and owner IDs always stay global.
@@ -41,6 +43,11 @@ struct QuadLayout {
     }
 };
 
+struct RequestSpan {
+    int start, rows;
+    bool use_order_probe;
+};
+
 struct Workspace {
     int32_t *plan;
     uint32_t *used;
@@ -48,9 +55,66 @@ struct Workspace {
     uint8_t *packed;
     int32_t *order;
     QuadLayout layout;
+    const RequestSpan *span;
 };
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
+// Capture-friendly span discovery. The first span covers the full raw grid
+// when ownership is interleaved, invalid, or too small to split.
+__global__ void find_request_spans(const int32_t *owners, int rows, int requests,
+                                   RequestSpan *spans) {
+#if defined(__gfx936__)
+    __shared__ int starts[QuadLayout::kInline], ends[QuadLayout::kInline];
+    const int tid = threadIdx.x;
+    if (tid < requests) {
+        starts[tid] = rows;
+        ends[tid] = 0;
+    }
+    __syncthreads();
+    bool invalid_owner = false;
+    for (int row = tid; row < rows; row += blockDim.x) {
+        const int owner = owners[row];
+        if (owner < 0 || owner >= requests || (row && owners[row - 1] > owner)) {
+            invalid_owner = true;
+            continue;
+        }
+        if (!row || owners[row - 1] != owner) atomicMin(starts + owner, row);
+        if (row + 1 == rows || owners[row + 1] != owner) atomicMax(ends + owner, row + 1);
+    }
+    __syncthreads();
+    const bool short_span = tid < requests && ends[tid] - starts[tid] < kMinSpanRows;
+    const bool valid = !__syncthreads_or(invalid_owner || short_span);
+    if (tid < requests) {
+        spans[tid] = valid ? RequestSpan{starts[tid], ends[tid] - starts[tid], true}
+                           : RequestSpan{0, tid == 0 ? rows : 0, false};
+    }
+#endif
+}
+
+__device__ __forceinline__ void offset_output(PagedOutput &out, int64_t start, int64_t stride) {
+    out.data += start * stride;
+    if (out.gate) out.gate += start * out.gs0;
+}
+
+// The public deterministic selector puts a partial quad first and writes
+// each complete quad in descending order. Return -1 for ordinary slot order.
+// This probe proposes a permutation. make_plan still validates every token.
+__device__ __forceinline__ int descending_prefix(const int32_t *row) {
+    const int first = row[0];
+    if (first < 0) return -1;
+    const int prefix = (uint32_t(first) + 1) & 3;
+    const int high = row[prefix];
+    return high >= 0 && (high & 3) == 3 && row[prefix + 3] == high - 3 ? prefix : -1;
+}
+
+__device__ __forceinline__ int quad_slot(int base, int lane, int prefix) {
+    if (prefix < 0) return base + lane;
+    if (base < kFullSlots) return base + prefix + (3 - lane);
+    // The last quad walks the prefix in reverse, then the unused suffix.
+    // Visit every input slot so an unexpected suffix token is validated too.
+    return lane < prefix ? prefix - 1 - lane : kFullSlots + lane;
+}
+
 // One CTA produces an ordered union. Each record contains a logical quad ID
 // and two independent 4-bit masks. A bitmap alone cannot retain duplicates
 // or multiple partial quads, so decline those inputs before consuming it.
@@ -60,6 +124,13 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
     if (*ws.order != kPolicy) return;
     const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
     const int64_t row = 2LL * blockIdx.x;
+    if (ws.span) {
+        const int64_t start = ws.span->start;
+        rows = ws.span->rows;
+        if (row >= rows) return;
+        indices += start * stride;
+        owners += start;
+    }
     const int owner = owners[row];
     const int partner = row + 1 < rows ? owners[row + 1] : owner;
     const bool invalid_owner = owner < 0 || owner >= requests || partner < 0 || partner >= requests;
@@ -78,9 +149,12 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
     const int words = (quads + 31) / 32;
     extern __shared__ uint32_t bitmap[];
     uint32_t *bits[2] = {bitmap, bitmap + words};
-    __shared__ int partial[2], counts[4], rejected;
+    __shared__ int partial[2], leading[2], counts[4], rejected;
     for (int w = tid; w < words; w += 256) bits[0][w] = bits[1][w] = 0;
-    if (tid < 2) partial[tid] = -1;
+    if (tid < 2) {
+        partial[tid] = -1;
+        leading[tid] = row + tid < rows ? descending_prefix(indices + (row + tid) * stride) : -1;
+    }
     if (!tid) rejected = 0;
     __syncthreads();
 
@@ -91,10 +165,13 @@ __global__ void make_plan(Workspace ws, const int32_t *indices, int64_t stride,
 #pragma unroll
     for (int j = 0; j < batches; ++j) {
         const int pos = tid + 256 * j, y = pos / kGroups, slot = 4 * (pos % kGroups);
+        const int prefix = y < 2 ? leading[y] : -1;
 #pragma unroll
-        for (int t = 0; t < 4; ++t)
-            ids[j][t] = y < 2 && row + y < rows && slot + t < kSlots
-                ? indices[(row + y) * stride + slot + t] : -1;
+        for (int t = 0; t < 4; ++t) {
+            const int input = quad_slot(slot, t, prefix);
+            ids[j][t] = y < 2 && row + y < rows && input < kSlots
+                ? indices[(row + y) * stride + input] : -1;
+        }
     }
 #pragma unroll
     for (int j = 0; j < batches; ++j) {
@@ -238,6 +315,14 @@ __global__ __launch_bounds__(64) void attend(
     if (*ws.order != kPolicy) return;
     const int lane = threadIdx.x, r = lane % 16, g = lane / 16;
     const int64_t pair = blockIdx.x, row = 2 * pair + r / 8;
+    if (ws.span) {
+        const int64_t start = ws.span->start;
+        rows = ws.span->rows;
+        if (2 * pair >= rows) return;
+        q += start * qs0;
+        owners += start;
+        offset_output(out, start, os0);
+    }
     const int h = blockIdx.y, head = 8 * h + r % 8;
     int32_t *done = ws.order + 1 + pair * gridDim.y + h;
     if (!lane) *done = 0;
@@ -359,7 +444,6 @@ inline void for_each_span(const Fp8Launch &a, Launch launch) {
     // A separate launch must cover at least two native half-reader tiles.
     // This threshold follows the existing 2048-slot hardware route and
     // prevents two ~2K requests from paying split-launch overhead.
-    const int64_t min_rows = 2 * kMinHalfSlots;
     auto emit = [&](int64_t start, int64_t rows, int64_t first, int64_t count) {
         while (rows > kRowsPerPlan) {
             const int64_t chunks = (rows + kRowsPerPlan - 1) / kRowsPerPlan;
@@ -378,7 +462,7 @@ inline void for_each_span(const Fp8Launch &a, Launch launch) {
     for (int64_t r = 0; r < a.request_count; ++r) {
         rows += a.query_lengths[r];
         const int64_t remaining = a.q.size(0) - start - rows;
-        if ((rows >= min_rows && remaining >= min_rows) || !remaining) {
+        if ((rows >= kMinSpanRows && remaining >= kMinSpanRows) || !remaining) {
             emit(start, rows, first, r + 1 - first);
             if (!remaining) break;
             first = r + 1;
@@ -422,16 +506,38 @@ inline QuadLayout make_layout(const Fp8Launch &a) {
     return layout;
 }
 
+// No context lengths are available here. Give each request an equal share
+// of the existing pack budget, clipped by the logical table capacity.
+inline QuadLayout auto_layout(const Fp8Launch &a) {
+    const int64_t requests = a.request_count;
+    if (!a.context_lengths.empty() || !a.query_lengths.empty() || requests < 2 ||
+        requests > QuadLayout::kInline || a.q.size(0) < requests * kMinSpanRows ||
+        a.q.size(0) > kRowsPerPlan || !eligible(a)) return {};
+    const int64_t page_quads = a.k_cache.size(1) / 4;
+    const int64_t table_quads = std::min<int64_t>(kMaxQuads, a.block_table.size(1)) * page_quads;
+    const int64_t budget = kPackedQuadBudget / (requests * a.k_cache.size(2));
+    const int quads = std::min({table_quads, budget, int64_t(kMaxQuads)}) /
+                      kQuadsPerPackBlock * kQuadsPerPackBlock;
+    if (quads <= kDefaultQuads) return {};
+    QuadLayout layout;
+    layout.count = 1;
+    layout.uniform = quads;
+    layout.words = (quads + 31) / 32;
+    return layout;
+}
+
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
-inline void launch(const Fp8Launch &a, int32_t *order, QuadLayout layout) {
+inline void launch(const Fp8Launch &a, int32_t *order, QuadLayout layout,
+                   const RequestSpan *span, int64_t max_rows) {
     const auto &k = a.k_cache;
-    const int pairs = (a.q.size(0) + 1) / 2, heads = k.size(2);
+    const int pairs = (max_rows + 1) / 2, heads = k.size(2);
     auto plan = at::empty({pairs, kPlanStride}, a.logical_indices.options());
     auto flags = at::zeros({1 + layout.count * layout.words}, a.logical_indices.options());
     const int total_quads = layout.offset(layout.count);
     auto packed = at::empty({total_quads, heads, kRecordBytes}, k.options().dtype(at::kByte));
     auto *failed = reinterpret_cast<uint32_t *>(flags.data_ptr<int32_t>());
-    Workspace ws{plan.data_ptr<int32_t>(), failed + 1, failed, packed.data_ptr<uint8_t>(), order, layout};
+    Workspace ws{plan.data_ptr<int32_t>(), failed + 1, failed, packed.data_ptr<uint8_t>(),
+                 order, layout, span};
     const auto *owners = a.token_to_req.data_ptr<int32_t>();
     make_plan<<<pairs, 256, 2 * layout.words * sizeof(uint32_t), a.stream>>>(
         ws, a.logical_indices.data_ptr<int32_t>(), a.logical_indices.stride(0), owners,

@@ -935,7 +935,9 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
     TORCH_CHECK(head_size_og <= 512, "FlashAttention forward only supports head dimension at most 512");
     TORCH_CHECK(head_size_og_value <= 512, "FlashAttention forward only supports head dimension at most 512");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK(head_size_og >= head_size_og_value, "Head dimension of query/key must greater or equal to head dimension in query");
+    TORCH_CHECK(head_size_og == head_size_og_value ||
+                (head_size_og == 192 && head_size_og_value == 128),
+                "FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128");
 
     bool is_mla = head_size_og != head_size_og_value;
 
@@ -1210,6 +1212,10 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     {
         TORCH_CHECK(!paged_KV || page_block_size % 16 == 0, "Paged KV cache block size must be divisible by 16 at gfx928 platform");
     }
+
+    TORCH_CHECK(head_size_og == head_size_value ||
+                (head_size_og == 192 && head_size_value == 128),
+                "FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128");
 
     if (max_seqlen_q == 1 && !alibi_slopes_.has_value()) { is_causal = false; }  // causal=true is the same as causal=false in this case
     if (is_causal) { window_size_right = 0; }
@@ -1736,7 +1742,12 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     const int seqlen_k = !is_bhsd ? k.size(1) : k.size(2);
     const int num_heads_k = !is_bhsd ? k.size(2) : k.size(1);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(head_size % 8 == 0, "head_size should be a multiple of 8");
+    TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
+                "Q/K and V head dimensions must be multiples of 8");
+    TORCH_CHECK(!(head_size == 192 && head_size_value == 128),
+                "FlashAttention backward does not support QK_dim=192 and V_dim=128");
+    TORCH_CHECK(head_size == head_size_value,
+                "FlashAttention backward only supports equal Q/K and V head dimensions");
     TORCH_CHECK(head_size <= 512, "FlashAttention backward only supports head dimension at most 512");
     TORCH_CHECK(head_size_value <= 512, "FlashAttention backward only supports head dimension at most 512");
     // if (head_size > 192 && is_dropout) {
@@ -2061,7 +2072,12 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
-    TORCH_CHECK(head_size_value % 8 == 0, "head_size_value should be a multiple of 8");
+    TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
+                "Q/K and V head dimensions must be multiples of 8");
+    TORCH_CHECK(!(head_size == 192 && head_size_value == 128),
+                "FlashAttention backward does not support QK_dim=192 and V_dim=128");
+    TORCH_CHECK(head_size == head_size_value,
+                "FlashAttention backward only supports equal Q/K and V head dimensions");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(head_size_value <= 256, "FlashAttention backward only supports head dimension at most 256");
     // if (head_size > 192 && is_dropout) {
@@ -2951,7 +2967,7 @@ at::Tensor qsa_paged_select_tokens(
     const at::Tensor &token_to_req, const at::Tensor &query_positions,
     const at::Tensor &sequence_lengths, int64_t token_topk, int64_t compress_ratio,
     c10::optional<int64_t> max_seq_len, c10::optional<at::Tensor> out,
-    c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic, bool reader_layout);
+    c10::optional<double> score_scale, int64_t workspace_mib, bool deterministic);
 
 at::Tensor sparse_gqa_paged_attention(
     const at::Tensor &q, const at::Tensor &k_cache, const at::Tensor &v_cache,
@@ -3040,8 +3056,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("token_to_req"), pybind11::arg("query_positions"),
           pybind11::arg("sequence_lengths"), pybind11::arg("token_topk"), pybind11::arg("compress_ratio"),
           pybind11::arg("max_seq_len"), pybind11::arg("out"), pybind11::arg("score_scale"),
-          pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false,
-          pybind11::arg("_reader_layout") = false);
+          pybind11::arg("workspace_mib"), pybind11::arg("deterministic") = false);
     m.def("_mqa_paged_score", &mqa_paged_score,
           "Paged MQA scores and visible compressed-block counts");
     m.def("sparse_gqa_paged_attention", &sparse_gqa_paged_attention,

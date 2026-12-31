@@ -1399,7 +1399,7 @@ struct Fp8Launch {
 
     template<class Cache>
     void launch_direct(SmallGroupPagedSchedule schedule, bool use_half, bool arch936,
-                       bool probe_g8) const;
+                       bool probe_g8, bool allow_auto_spans = true) const;
 
     template<class Cache>
     at::Tensor try_predecode(const c10::optional<at::Tensor> &gate, const hipDeviceProp_t *known_props,
