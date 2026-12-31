@@ -984,6 +984,18 @@ void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi
 #endif
 }
 
+// HG D16 also uses a different softmax matrix layout. Share its selection
+// with FakeTensor after the Q/K and V dimension check.
+static bool use_hg_hdim16_fwd(const at::Tensor &q, c10::SymInt seqlen_q,
+                              c10::SymInt seqlen_k, bool is_causal) {
+#ifdef HAS_HG_DISPATCH
+    return q.sym_size(-1) == 16 && is_hg_hdim16_arch()
+        && (q.dim() == 3 || ((!is_causal || seqlen_q == seqlen_k) && q.is_contiguous()));
+#else
+    return false;
+#endif
+}
+
 static std::vector<at::Tensor>
 mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x head_size
@@ -1045,8 +1057,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
     if (hg_window_size_right >= seqlen_k) { hg_window_size_right = -1; }
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { hg_is_causal = false; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    const bool hg_hdim16_fwd_compatible = (!hg_is_causal || seqlen_q == seqlen_k) && q.is_contiguous();
-    if (head_size_og == 16 && head_size_og_value == 16 && is_hg_hdim16_arch() && hg_hdim16_fwd_compatible) {
+    if (use_hg_hdim16_fwd(q, seqlen_q, seqlen_k, hg_is_causal)) {
         TORCH_CHECK(
             can_use_hg_hdim16_fwd(
                 q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
@@ -1107,22 +1118,13 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
         TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
-        if(!is_bhsd) {
-            CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size_og_value);
-        } else {
-            CHECK_SHAPE(out, batch_size, sizes[2], sizes[1], head_size_og_value);
-        }
-
-        // if (head_size_og_value % 8 != 0) { out = torch::empty_like(q_padded); }
-    } else {
-        if (!is_mla)
-            out = torch::empty_like(q_padded);
-        else
-            out = torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts);
-        //out = torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts);
+        CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size_og_value);
     }
-    if (head_size_og_value % 8 != 0) {
-        out = torch::nn::functional::pad(out, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og_value % 8}));
+    // q_padded already has the aligned width. Copy back to an unaligned
+    // caller-provided output after narrowing, as below.
+    if (!out_.has_value() || head_size_og_value % 8 != 0) {
+        out = is_mla ? torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts)
+                     : torch::empty_like(q_padded);
     }
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size = round_multiple(head_size_og, 8);
@@ -1331,7 +1333,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     if (hg_window_size_left >= max_seqlen_k) { hg_window_size_left = -1; }
     if (hg_window_size_right >= max_seqlen_k) { hg_window_size_right = -1; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    if (head_size_og == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+    if (use_hg_hdim16_fwd(q, max_seqlen_q, max_seqlen_k, hg_is_causal)) {
         TORCH_CHECK(
             can_use_hg_hdim16_varlen_fwd(
                 q.scalar_type(), head_size_og, head_size_value, p_dropout,
@@ -3088,6 +3090,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
     m.def("bwd", &mha_bwd, "Backward pass");
     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+    m.def("use_hg_hdim16_fwd", &use_hg_hdim16_fwd);
     m.def("varlen_bwd_output_shape", &varlen_bwd_output_shape, "Variable-length backward output shape");
     m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
 #ifdef HAS_HG_DISPATCH

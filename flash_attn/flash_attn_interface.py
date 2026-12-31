@@ -91,6 +91,17 @@ def _flash_attn_forward(
     return out, softmax_lse, S_dmask, rng_state
 
 
+def _fake_softmax(q, batch, heads, sq, sk, dropout_p, return_softmax, causal=False):
+    if not return_softmax or dropout_p <= 0:
+        return q.new_empty((0,))
+    if flash_attn_cuda.use_hg_hdim16_fwd(q, sq, sk, causal):
+        block_q = block_k = 16
+    else:
+        block_q = 256 if round_multiple(q.size(-1), 32) == 64 else 128
+        block_k = 128
+    return q.new_empty((batch, heads, round_multiple(sq, block_q), round_multiple(sk, block_k)))
+
+
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_forward")
 def _flash_attn_forward_fake(
     q: torch.Tensor,
@@ -109,14 +120,17 @@ def _flash_attn_forward_fake(
     needs_backward: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _check_softcap(softcap)
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    batch_size, seqlen_q, num_heads, head_size = q.shape
-    seqlen_k = k.shape[1]
-    out = torch.empty_like(q)
-    softmax_lse = torch.empty((batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device, layout=q.layout)
-    p = torch.empty((0,), dtype=q.dtype, device=q.device, layout=q.layout)
-    if return_softmax:
-        p = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128), round_multiple(seqlen_k, 128)), dtype=q.dtype, device=q.device, layout=q.layout)
+    q = maybe_contiguous(q)
+    batch_size, num_heads, seqlen_q, head_size = (q if bhsd else q.transpose(1, 2)).shape
+    seqlen_k = k.size(2 if bhsd else 1)
+    value_dim = v.size(-1)
+    if head_size == value_dim and value_dim % 8 == 0:
+        out = torch.empty_like(q)
+    else:
+        out = q.new_empty((*q.shape[:-1], round_multiple(value_dim, 8)))[..., :value_dim]
+    softmax_lse = q.new_empty((batch_size, num_heads, seqlen_q), dtype=torch.float32)
+    p = _fake_softmax(q, batch_size, num_heads, seqlen_q, seqlen_k, dropout_p, return_softmax,
+                      causal and not (seqlen_q == 1 and alibi_slopes is None))
     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
     return out, softmax_lse, p, rng_state
 
@@ -214,28 +228,17 @@ def varlen_fwd_fake(
     num_heads = q.size(1)
     total_q = q.size(0)
     batch_size = cu_seqlens_q.size(0) - 1
-    if q.dtype in (torch.float16, torch.bfloat16):
-        value_dim = v.size(-1)
-        padded_dim = round_multiple(value_dim, 8)
-        # The native forward returns a V-width slice of its padded output.
-        # An aligned caller-provided output keeps its original strides.
-        if out is None or value_dim % 8:
-            out = torch.empty(
-                (total_q, num_heads, padded_dim),
-                dtype=q.dtype,
-                device=q.device,
-            )
+    value_dim = v.size(-1)
+    # Native varlen returns a V-width view, preserving aligned external outputs.
+    if out is None or value_dim % 8:
+        dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+        if out is not None:
+            dtype = out.dtype
+        out = q.new_empty((total_q, num_heads, round_multiple(value_dim, 8)), dtype=dtype)
         if value_dim % 8:
             out = out[..., :value_dim]
-    else:
-        out = torch.empty_like(q)
-    softmax_lse = torch.empty((num_heads, total_q), dtype=torch.float32, device=q.device)
-    seqlen_q_rounded = round_multiple(max_seqlen_q, 128)
-    seqlen_k_rounded = round_multiple(max_seqlen_k, 128)
-    if return_softmax:
-        p = torch.empty([batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded], dtype=q.dtype, device=q.device)
-    else:
-        p = torch.empty([0], dtype=q.dtype, device=q.device)
+    softmax_lse = q.new_empty((num_heads, total_q), dtype=torch.float32)
+    p = _fake_softmax(q, batch_size, num_heads, max_seqlen_q, max_seqlen_k, p_dropout, return_softmax)
     rng_state = torch.empty([2], dtype=torch.int64, device=q.device)
     return out, softmax_lse, p, rng_state
 
@@ -352,16 +355,8 @@ def _flash_attn_backward_fake(
     bhsd:bool = False,
 ) -> torch.Tensor:
     _check_softcap(softcap)
-    dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    if dq is None:
-        dq = torch.empty_like(q)
-    if dk is None:
-        dk = torch.empty_like(k)
-    if dv is None:
-        dv = torch.empty_like(v)
-    batch_size, seqlen_q, num_heads, _ = q.shape
-    softmax_d = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128)), device=q.device, dtype=torch.float32)
-    return softmax_d
+    batch_size, num_heads, seqlen_q, _ = (q if bhsd else q.transpose(1, 2)).shape
+    return q.new_empty((batch_size, num_heads, round_multiple(seqlen_q, 128)), dtype=torch.float32)
 
 
 if torch.__version__ >= "2.4.0":
