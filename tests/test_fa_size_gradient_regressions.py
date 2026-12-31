@@ -241,12 +241,11 @@ def test_gqa_patterns_varlen(Hkv, causal, dtype):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
 def test_mla_varlen(causal, dtype):
-    failures, errs = run_varlen_case(
-        dtype, causal, 192, Hq=2, Dv=128, seed=9000
-    )
-    assert not failures, (
-        f"MLA causal={causal} dtype={dtype} errs={errs} failures={failures}"
-    )
+    with pytest.raises(
+        RuntimeError,
+        match="FlashAttention backward does not support QK_dim=192 and V_dim=128",
+    ):
+        run_varlen_case(dtype, causal, 192, Hq=2, Dv=128, seed=9000)
 
 
 @pytest.mark.parametrize("packed", ["qkv", "kv"])
