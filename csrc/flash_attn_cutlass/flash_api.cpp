@@ -2978,7 +2978,8 @@ at::Tensor sparse_gqa_paged_attention_fp8(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
     const at::Tensor&, const at::Tensor&, c10::optional<at::Tensor>,
     c10::optional<at::Tensor>, c10::optional<at::Tensor>, c10::optional<std::string>,
-    c10::optional<at::Tensor>);
+    c10::optional<at::Tensor>, const c10::optional<std::vector<int64_t>>&,
+    const c10::optional<std::vector<int64_t>>&);
 
 std::vector<at::Tensor> fa_sparse_attention_prefill(
     const at::Tensor&, const at::Tensor&, const at::Tensor&, const at::Tensor&,
@@ -3070,7 +3071,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("logical_indices"), pybind11::arg("block_table"),
           pybind11::arg("token_to_req"), pybind11::arg("out"),
           pybind11::arg("k_scale"), pybind11::arg("v_scale"), pybind11::arg("kv_cache_dtype"),
-          pybind11::arg("gate") = pybind11::none());
+          pybind11::arg("gate") = pybind11::none(),
+          pybind11::arg("context_lengths") = pybind11::none(),
+          pybind11::arg("query_lengths") = pybind11::none());
     m.def("fa_sparse_attention_prefill", &fa_sparse_attention_prefill,
           "BF16 sparse prefill with natural-log LSE");
     m.def("fa_sparse_attention_decode", &fa_sparse_attention_decode,

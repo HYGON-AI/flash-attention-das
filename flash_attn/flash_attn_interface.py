@@ -3381,6 +3381,8 @@ def sparse_gqa_paged_attn_fp8_func(
     *,
     kv_cache_dtype: Optional[str] = None,
     gate: Optional[torch.Tensor] = None,
+    context_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
+    query_lengths: Optional[Union[List[int], Tuple[int, ...]]] = None,
 ) -> torch.Tensor:
     """Paged QSA with BF16 Q/output, E4M3FN or E5M2 KV, and device scales.
 
@@ -3393,10 +3395,26 @@ def sparse_gqa_paged_attn_fp8_func(
     FNUZ and per-head scales are not supported. Uses the current stream and
     reads scales on every graph replay. BF16 Q/P MMAC, not FP8 Q/P compute.
     Optional BF16 gate [M,Hq,D] applies sigmoid gating at the final store.
+    Optional context_lengths is a list or tuple of host KV lengths in tokens,
+    in block_table row order. It sizes the gfx936 G8 paired reader workspace
+    independently of page-table padding. When both hints are omitted, eligible
+    gfx936 G8 long prefill batches infer consecutive request ranges from
+    token_to_req on device and pack selected KV within a bounded workspace.
+    Other batches keep the default workspace policy. Indices outside the
+    workspace use the regular reader, including when KV grows on graph replay.
+    query_lengths optionally describes the consecutive query rows per request,
+    in the same order. The sum must equal the row count. Both host hints are
+    for scheduling only. The device token_to_req always selects the KV pages.
     """
+    kwargs = {}
+    for name, values in (("context_lengths", context_lengths), ("query_lengths", query_lengths)):
+        if values is not None:
+            if not isinstance(values, (tuple, list)) or any(type(n) is not int for n in values):
+                raise TypeError(f"{name} must be a list or tuple of host integers")
+            kwargs[name] = values
     result = flash_attn_cuda.sparse_gqa_paged_attention_fp8(
         q, k_cache, v_cache, logical_indices, block_table, token_to_req,
-        out, k_scale, v_scale, kv_cache_dtype, gate,
+        out, k_scale, v_scale, kv_cache_dtype, gate, **kwargs,
     )
     return result if out is None else out
 
