@@ -61,6 +61,9 @@ void set_params_fprop(Flash_fwd_params &params,
 
 void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi_slopes_, int batch_size, int num_heads);
 
+void set_bwd_rng_state(Flash_bwd_params &params, const c10::optional<at::Tensor> &rng_state,
+                       const at::Tensor &q, bool is_dropout);
+
 void set_params_dgrad(Flash_bwd_params &params,
                       const size_t b,
                       const size_t seqlen_q,
@@ -1000,24 +1003,10 @@ mha_bwd_attnmask(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads x
                               head_size_value_rounded);
     params.dq_accum_split_stride = 0;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if (rng_state.has_value()) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if (is_dropout) {
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
     if (seqlen_q > 0 && seqlen_k > 0) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         run_mha_bwd_attnmask(params, stream);
     } else {
         dq.zero_();
@@ -1260,24 +1249,10 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
     params.dq_accum_split_stride = 0;
     params.total_q = total_q;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if (rng_state.has_value()) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if (is_dropout) {
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
     if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         run_mha_bwd_attnmask(params, stream);
     } else {
         dq.zero_();
