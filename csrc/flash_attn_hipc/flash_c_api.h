@@ -283,6 +283,11 @@ inline void attnmask_require(bool cond, const char* msg) {
 // Check dispatch constraints; callers validate tensor shapes and strides.
 inline void attnmask_check_common(Flash_fwd_params_attnmask &params) {
     attnmask_require(!params.is_e4m3 && !params.is_e5m2, "attnmask only supports fp16/bf16");
+    // All HIPC attn-mask kernels are instantiated without dropout and do not
+    // produce a P buffer. Keep the C interface from silently changing either
+    // request into a different operation.
+    attnmask_require(params.p_dropout == 1.f, "attnmask does not support dropout");
+    attnmask_require(params.p_ptr == nullptr, "attnmask does not support return_softmax");
     if (params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr) {
         params.is_seqlens_k_cumulative = true;
     }
