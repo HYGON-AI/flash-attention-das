@@ -447,7 +447,7 @@ def test_exp_pa_fp8_requires_bf16_output(d):
 
 def test_exp_pa_softcap_unsupported():
     q, kf, vf, bt, cs, max_sk = _exp_pa_raw_inputs(seed=4990)
-    with pytest.raises(ValueError, match="softcap is not supported by paged attention"):
+    with pytest.raises(ValueError, match="softcap is not supported"):
         flash_attn_with_kvcache(
             q, kf, vf, block_table=bt, cache_seqlens=cs, causal=True,
             num_splits=0, max_seqlen_k=max_sk, return_softmax_lse=False,

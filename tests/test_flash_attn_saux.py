@@ -48,11 +48,11 @@ Test Coverage
      * s_aux shape: [nheads] (query heads, not KV heads)
 
 6. Feature Combination Tests:
-   - test_flash_attn_saux_with_features: s_aux with alibi/local/softcap (8 tests)
+   - test_flash_attn_saux_with_features: s_aux with alibi/local and softcap rejection (8 tests)
      * Validates s_aux compatibility with:
        - ALiBi positional biases
        - Local (sliding window) attention
-       - Softcap (attention logit capping)
+       - Positive softcap rejection
      * Ensures no crashes or numerical issues
 
 7. Expanded s_aux regression tests
@@ -930,7 +930,7 @@ def test_vllm_flash_attn_with_kvcache_saux(dtype, d, batch_size, mean_seqlen_k, 
 
 
 # ============================================================================
-# Parameter Combination Tests (alibi, local attention, softcap)
+# Parameter Combination Tests (alibi, local attention, softcap rejection)
 # ============================================================================
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
@@ -944,7 +944,7 @@ def test_vllm_flash_attn_with_kvcache_saux(dtype, d, batch_size, mean_seqlen_k, 
 @pytest.mark.parametrize("softcap", [0.0, 50.0])
 # @pytest.mark.parametrize("softcap", [0.0])
 def test_flash_attn_saux_with_features(d, dtype, has_alibi, has_local, softcap):
-    """Test s_aux with alibi, local attention, and softcap combinations."""
+    """Reject positive softcap; check ALiBi/local attention and sinks at zero."""
     torch.random.manual_seed(42)
 
     batch_size = 2
@@ -962,10 +962,17 @@ def test_flash_attn_saux_with_features(d, dtype, has_alibi, has_local, softcap):
     alibi_slopes = torch.rand(batch_size, nheads, device=device, dtype=torch.float32) * 0.3 if has_alibi else None
     window_size = (64, 64) if has_local else (-1, -1)
 
-    # Scale q for softcap to ensure values are in reasonable range
     if softcap > 0:
-        q = q * softcap
-        k = k * softcap
+        with pytest.raises(ValueError, match="softcap is not supported"):
+            flash_attn_func(
+                q, k, v,
+                causal=True,
+                window_size=window_size,
+                softcap=softcap,
+                alibi_slopes=alibi_slopes,
+                s_aux=s_aux,
+            )
+        return
 
     # Forward pass - test that it doesn't crash
     try:
@@ -2054,15 +2061,7 @@ def test_packgqa_block_position_mapping(nheads_q, nheads_k, s_aux_scale, seqlen,
 @pytest.mark.parametrize("s_aux_scale", [0.0, 0.5])
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_saux_softcap_window_combination(softcap, window_size, s_aux_scale, dtype):
-    """
-    Test combination of Softcap + Window + Sinks.
-
-    Softcap: Apply tanh scaling before softmax
-    Window: Local attention mask
-    Sinks: Additional sink tokens
-
-    All three features should work together correctly.
-    """
+    """Reject positive softcap; check local attention and sinks at zero."""
     batch_size = 2
     seqlen = 128
     nheads = 4
@@ -2072,15 +2071,20 @@ def test_saux_softcap_window_combination(softcap, window_size, s_aux_scale, dtyp
     k = torch.randn(batch_size, seqlen, nheads, d, device=device, dtype=dtype)
     v = torch.randn(batch_size, seqlen, nheads, d, device=device, dtype=dtype)
 
-    # Scale inputs for softcap
-    if softcap > 0:
-        q = q * softcap
-        k = k * softcap
-
     s_aux = torch.randn(nheads, device=device, dtype=dtype) * s_aux_scale \
         if s_aux_scale > 0 else None
 
-    # Flash Attention with all features
+    if softcap > 0:
+        with pytest.raises(ValueError, match="softcap is not supported"):
+            flash_attn_func(
+                q, k, v,
+                causal=True,
+                window_size=window_size,
+                softcap=softcap,
+                s_aux=s_aux,
+            )
+        return
+
     out = flash_attn_func(
         q, k, v,
         causal=True,
@@ -2089,8 +2093,7 @@ def test_saux_softcap_window_combination(softcap, window_size, s_aux_scale, dtyp
         s_aux=s_aux
     )
 
-    # Reference implementation
-    # Note: Reference may not support softcap, so we only validate stability
+    # Preserve the stability checks for disabled softcap.
     assert out.shape == q.shape
     assert not torch.isnan(out).any(), \
         f"NaN with softcap={softcap}, window={window_size}, s_aux_scale={s_aux_scale}"
@@ -2161,21 +2164,7 @@ def test_saux_alibi_local_combination(has_alibi, has_local, s_aux_scale, dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16])
 def test_saux_all_features_enabled(dtype):
-    """
-    Stress test: Enable ALL features simultaneously.
-
-    Features:
-    - Causal masking
-    - Window/Local attention
-    - Softcap
-    - ALiBi position bias
-    - Attention sinks
-
-    This is the most complex configuration. Validates:
-    1. No crashes or CUDA errors
-    2. No NaN/Inf in output
-    3. Output magnitudes are reasonable
-    """
+    """Reject softcap combined with causal, local attention, ALiBi, and sinks."""
     batch_size = 2
     seqlen = 128
     nheads = 8
@@ -2185,41 +2174,20 @@ def test_saux_all_features_enabled(dtype):
     k = torch.randn(batch_size, seqlen, nheads, d, device=device, dtype=dtype)
     v = torch.randn(batch_size, seqlen, nheads, d, device=device, dtype=dtype)
 
-    # Enable ALL features
     alibi_slopes = torch.rand(batch_size, nheads, device=device, dtype=torch.float32) * 0.3
     window_size = (64, 64)
     softcap = 50.0
     s_aux = torch.randn(nheads, device=device, dtype=dtype) * 0.5
 
-    # Scale for softcap
-    q = q * softcap
-    k = k * softcap
-
-    # Run with all features
-    try:
-        out = flash_attn_func(
+    with pytest.raises(ValueError, match="softcap is not supported"):
+        flash_attn_func(
             q, k, v,
             causal=True,
             window_size=window_size,
             softcap=softcap,
             alibi_slopes=alibi_slopes,
-            s_aux=s_aux
+            s_aux=s_aux,
         )
-
-        # Validate stability
-        assert out.shape == q.shape
-        assert not torch.isnan(out).any(), "NaN with all features enabled"
-        assert not torch.isinf(out).any(), "Inf with all features enabled"
-
-        # Check output magnitude
-        out_magnitude = out.abs().max().item()
-        assert out_magnitude < 100, f"Output magnitude too large: {out_magnitude}"
-
-        print("✅ All features enabled test PASSED")
-
-    except RuntimeError as e:
-        # Some feature combinations might not be supported
-        pytest.skip(f"All-features combination not supported: {e}")
 
 
 # ============================================================================

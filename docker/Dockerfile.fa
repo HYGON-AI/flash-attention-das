@@ -1,0 +1,11 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+ARG BASE_IMAGE
+FROM ${BASE_IMAGE}
+
+COPY *.whl /tmp/flash-attn-pr/
+
+RUN set -eux; \
+    python3 -m pip uninstall -y flash_attn; \
+    python3 -m pip install --no-index --no-deps --force-reinstall --no-cache-dir /tmp/flash-attn-pr/*.whl; \
+    rm -rf /tmp/flash-attn-pr

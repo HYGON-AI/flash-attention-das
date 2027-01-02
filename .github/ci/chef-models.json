@@ -1,0 +1,17 @@
+[
+  {"hardware": "BW1000", "model": "Qwen3-30B-A3B", "quantization": "BF16", "cookbook_id": 362},
+  {"hardware": "BW1000", "model": "Qwen3-32B", "quantization": "BF16", "cookbook_id": 275},
+  {"hardware": "BW1000", "model": "QwQ-32B", "quantization": "BF16", "cookbook_id": 876},
+  {"hardware": "BW1000", "model": "Qwen3.8-27B", "quantization": "BF16", "cookbook_id": 292},
+  {"hardware": "BW1000", "model": "Qwen3.8-27B", "quantization": "INT8", "cookbook_id": 281},
+  {"hardware": "BW1000", "model": "Qwen3.8-Flash-Next", "quantization": "BF16", "cookbook_id": 298},
+  {"hardware": "BW1000", "model": "Qwen3.8-Flash-Next", "quantization": "INT8", "cookbook_id": 301},
+  {"hardware": "BW1100", "model": "Qwen3.6-35B-A3B", "quantization": "BF16", "cookbook_id": 289},
+  {"hardware": "BW1100", "model": "Qwen3.6-35B-A3B", "quantization": "FP8", "cookbook_id": 340},
+  {"hardware": "BW1100", "model": "Qwen3.8-27B", "quantization": "FP8", "cookbook_id": 325},
+  {"hardware": "BW1100", "model": "Qwen3.8-Flash-Next", "quantization": "FP8", "cookbook_id": 300},
+  {"hardware": "BW1100", "model": "Qwen3.5-122B-A10B", "quantization": "FP8", "cookbook_id": 328},
+  {"hardware": "BW1100", "model": "Qwen3.5-27B", "quantization": "FP8", "cookbook_id": 321},
+  {"hardware": "BW1100", "model": "MiniMax-M2.7", "quantization": "FP8", "cookbook_id": 916},
+  {"hardware": "BW1100", "model": "Hy3", "quantization": "FP8", "cookbook_id": 280}
+]

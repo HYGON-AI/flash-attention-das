@@ -7,7 +7,10 @@
 #include <torch/nn/functional.h>
 #include <torch/library.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/empty.h>
+#include <c10/core/SymInt.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <vector>
 
 #include <hytlass/numeric_types.h>
 
@@ -19,7 +22,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <utility>
-#include <vector>
 // Symbols defined in libflash_attention.so (HG), linked when HAS_HG_DISPATCH is set.
 std::vector<at::Tensor>
 hg_fwd_bshd(at::Tensor &q,
@@ -322,16 +324,16 @@ static inline bool can_use_hg_hdim16_varlen_fwd(
 
 static inline bool can_use_hg_hdim16_varlen_bwd(
         const at::ScalarType dtype,
-        const int head_size_qk,
-        const int head_size_v,
+        const c10::SymInt head_size_qk,
+        const c10::SymInt head_size_v,
         const float p_dropout,
         const c10::optional<at::Tensor> &alibi_slopes_,
         const float softcap,
         const int window_size_left,
         const int window_size_right,
-        const int total_q,
-        const int total_k,
-        const int max_seqlen_k) {
+        const c10::SymInt total_q,
+        const c10::SymInt total_k,
+        const c10::SymInt max_seqlen_k) {
     return is_hg_hdim16_arch()
         && is_hg_f16bf16(dtype)
         && head_size_qk == 16
@@ -448,8 +450,9 @@ static inline bool can_use_hg_dense_bwd(
 // Shared policy for the validated BF16 D32 varlen forward/backward path.
 // Tensor storage may be strided; the public entry validates the last dimension.
 static inline bool can_use_hg_d32_varlen(
-        const at::ScalarType dtype, int head_size_qk, int head_size_v,
-        int total_q, int total_k, int max_seqlen_q, int max_seqlen_k,
+        const at::ScalarType dtype, c10::SymInt head_size_qk, c10::SymInt head_size_v,
+        c10::SymInt total_q, c10::SymInt total_k,
+        c10::SymInt max_seqlen_q, c10::SymInt max_seqlen_k,
         bool is_causal, int window_size_left, int window_size_right,
         float p_dropout, float softcap,
         const c10::optional<at::Tensor>& alibi_slopes) {
@@ -482,8 +485,9 @@ static inline bool can_use_hg_d32_varlen_fwd(
 }
 
 static inline bool can_use_hg_d32_varlen_bwd(
-        const at::ScalarType dtype, int head_size_qk, int head_size_v,
-        int total_q, int total_k, int max_seqlen_q, int max_seqlen_k,
+        const at::ScalarType dtype, c10::SymInt head_size_qk, c10::SymInt head_size_v,
+        c10::SymInt total_q, c10::SymInt total_k,
+        c10::SymInt max_seqlen_q, c10::SymInt max_seqlen_k,
         bool is_causal, int window_size_left, int window_size_right,
         float p_dropout, float softcap,
         const c10::optional<at::Tensor>& alibi_slopes) {
@@ -495,11 +499,11 @@ static inline bool can_use_hg_d32_varlen_bwd(
 static inline bool can_use_hg_varlen_bwd(
         const at::ScalarType q_dtype,
         const c10::optional<at::Tensor> &alibi_slopes_,
-        const int head_size_qk,
-        const int head_size_v,
-        const int total_q,
-        const int total_k,
-        const int max_seqlen_k,
+        const c10::SymInt head_size_qk,
+        const c10::SymInt head_size_v,
+        const c10::SymInt total_q,
+        const c10::SymInt total_k,
+        const c10::SymInt max_seqlen_k,
         const int window_size_left,
         const int window_size_right,
         const float p_dropout) {
@@ -516,6 +520,105 @@ static inline bool can_use_hg_varlen_bwd(
         && enable_hg_bwd;
 }
 #endif
+
+enum class VarlenBwdBackend {
+    Empty,
+    Cutlass,
+    Hg16,
+    Hg,
+};
+
+// Shared by real backward and its FakeTensor output-shape query. Only tensor
+// metadata is read here; symbolic comparisons guard backend-dependent ranks.
+static VarlenBwdBackend select_varlen_bwd_backend(
+        const at::ScalarType dtype,
+        const c10::SymInt head_size,
+        const c10::SymInt head_size_value,
+        const c10::SymInt total_q,
+        const c10::SymInt total_k,
+        const c10::SymInt max_seqlen_q,
+        const c10::SymInt max_seqlen_k,
+        const float p_dropout,
+        const bool is_causal,
+        int &window_size_left,
+        int &window_size_right,
+        const float softcap,
+        const c10::optional<at::Tensor> &alibi_slopes) {
+    if (is_causal) { window_size_right = 0; }
+    if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
+    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+
+    // Empty inputs use the CUTLASS buffer layout without launching a kernel.
+    if (max_seqlen_q <= 0 || max_seqlen_k <= 0 || total_q <= 0 || total_k <= 0) {
+        return VarlenBwdBackend::Empty;
+    }
+
+#ifdef HAS_HG_DISPATCH
+    if (head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+        TORCH_CHECK(
+            can_use_hg_hdim16_varlen_bwd(
+                dtype, head_size, head_size_value, p_dropout,
+                alibi_slopes, softcap, window_size_left, window_size_right,
+                total_q, total_k, max_seqlen_k),
+            "hdim16 Python path phase 1 supports only fp16/bf16 bshd varlen "
+            "backward without alibi or softcap");
+        return VarlenBwdBackend::Hg16;
+    }
+    const bool use_hg_d32 = can_use_hg_d32_varlen_bwd(
+        dtype, head_size, head_size_value, total_q, total_k,
+        max_seqlen_q, max_seqlen_k, is_causal, window_size_left,
+        window_size_right, p_dropout, softcap, alibi_slopes);
+    const bool use_hg_d128 = can_use_hg_varlen_bwd(
+        dtype, alibi_slopes, head_size, head_size_value,
+        total_q, total_k, max_seqlen_k, window_size_left,
+        window_size_right, p_dropout);
+    if (use_hg_d32 || use_hg_d128) {
+        return VarlenBwdBackend::Hg;
+    }
+#endif
+    return VarlenBwdBackend::Cutlass;
+}
+
+static std::vector<c10::SymInt> varlen_bwd_softmax_shape(
+        const VarlenBwdBackend backend,
+        const c10::SymInt batch_size,
+        const c10::SymInt num_heads,
+        const c10::SymInt total_q,
+        const c10::SymInt max_seqlen_q) {
+    switch (backend) {
+        case VarlenBwdBackend::Empty:
+        case VarlenBwdBackend::Cutlass:
+            return {num_heads, total_q + 128 * batch_size};
+        case VarlenBwdBackend::Hg16:
+        case VarlenBwdBackend::Hg:
+            return {batch_size, num_heads, ((max_seqlen_q + 127) / 128) * 128};
+    }
+    TORCH_CHECK(false, "Unsupported varlen backward backend");
+}
+
+// FakeTensor callers supply metadata only; no tensor storage is accessed.
+static std::vector<c10::SymInt> varlen_bwd_output_shape(
+        const at::Tensor &q,
+        const at::Tensor &k,
+        const at::Tensor &v,
+        const at::Tensor &cu_seqlens_q,
+        const c10::SymInt max_seqlen_q,
+        const c10::SymInt max_seqlen_k,
+        const float p_dropout,
+        const bool is_causal,
+        int window_size_left,
+        int window_size_right,
+        const float softcap,
+        const c10::optional<at::Tensor> &alibi_slopes) {
+    const auto backend = select_varlen_bwd_backend(
+        q.scalar_type(), q.sym_size(2), v.sym_size(2),
+        q.sym_size(0), k.sym_size(0), max_seqlen_q, max_seqlen_k,
+        p_dropout, is_causal, window_size_left, window_size_right,
+        softcap, alibi_slopes);
+    return varlen_bwd_softmax_shape(
+        backend, cu_seqlens_q.sym_numel() - 1, q.sym_size(1),
+        q.sym_size(0), max_seqlen_q);
+}
 
 static inline bool is_varlen_bshd_dense_hdim64(const at::Tensor &tensor, const int num_heads) {
     return tensor.stride(-1) == 1
@@ -888,6 +991,18 @@ void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi
 #endif
 }
 
+// HG D16 also uses a different softmax matrix layout. Share its selection
+// with FakeTensor after the Q/K and V dimension check.
+static bool use_hg_hdim16_fwd(const at::Tensor &q, c10::SymInt seqlen_q,
+                              c10::SymInt seqlen_k, bool is_causal) {
+#ifdef HAS_HG_DISPATCH
+    return q.sym_size(-1) == 16 && is_hg_hdim16_arch()
+        && (q.dim() == 3 || ((!is_causal || seqlen_q == seqlen_k) && q.is_contiguous()));
+#else
+    return false;
+#endif
+}
+
 static std::vector<at::Tensor>
 mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_size
         const at::Tensor &k,         // batch_size x seqlen_k x num_heads_k x head_size
@@ -949,8 +1064,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
     if (hg_window_size_right >= seqlen_k) { hg_window_size_right = -1; }
     if (seqlen_q == 1 && !alibi_slopes_.has_value()) { hg_is_causal = false; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    const bool hg_hdim16_fwd_compatible = (!hg_is_causal || seqlen_q == seqlen_k) && q.is_contiguous();
-    if (head_size_og == 16 && head_size_og_value == 16 && is_hg_hdim16_arch() && hg_hdim16_fwd_compatible) {
+    if (use_hg_hdim16_fwd(q, seqlen_q, seqlen_k, hg_is_causal)) {
         TORCH_CHECK(
             can_use_hg_hdim16_fwd(
                 q.scalar_type(), head_size_og, head_size_og_value, p_dropout,
@@ -1011,22 +1125,13 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
         TORCH_CHECK(out.dtype() == q_dtype, "Output must have the same dtype as inputs");
         CHECK_DEVICE(out);
         TORCH_CHECK(out.stride(-1) == 1, "Output tensor must have contiguous last dimension");
-        if(!is_bhsd) {
-            CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size_og_value);
-        } else {
-            CHECK_SHAPE(out, batch_size, sizes[2], sizes[1], head_size_og_value);
-        }
-
-        // if (head_size_og_value % 8 != 0) { out = torch::empty_like(q_padded); }
-    } else {
-        if (!is_mla)
-            out = torch::empty_like(q_padded);
-        else
-            out = torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts);
-        //out = torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts);
+        CHECK_SHAPE(out, batch_size, sizes[1], sizes[2], head_size_og_value);
     }
-    if (head_size_og_value % 8 != 0) {
-        out = torch::nn::functional::pad(out, torch::nn::functional::PadFuncOptions({0, 8 - head_size_og_value % 8}));
+    // q_padded already has the aligned width. Copy back to an unaligned
+    // caller-provided output after narrowing, as below.
+    if (!out_.has_value() || head_size_og_value % 8 != 0) {
+        out = is_mla ? torch::empty({sizes[0], sizes[1], sizes[2], head_size_og_value}, opts)
+                     : torch::empty_like(q_padded);
     }
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size = round_multiple(head_size_og, 8);
@@ -1239,7 +1344,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     if (hg_window_size_left >= max_seqlen_k) { hg_window_size_left = -1; }
     if (hg_window_size_right >= max_seqlen_k) { hg_window_size_right = -1; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    if (!empty_varlen && head_size_og == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+    if (!empty_varlen && use_hg_hdim16_fwd(q, max_seqlen_q, max_seqlen_k, hg_is_causal)) {
         TORCH_CHECK(
             can_use_hg_hdim16_varlen_fwd(
                 q.scalar_type(), head_size_og, head_size_value, p_dropout,
@@ -2026,7 +2131,6 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     if(q.data_ptr()==k.data_ptr()){
         q=q.clone();
     }
-    if (is_causal) { window_size_right = 0; }
     auto dprops = at::cuda::getCurrentDeviceProperties();
     // bool is_sm75 = dprops->major == 7 && dprops->minor == 5;
     // bool is_sm8x = dprops->major == 8 && dprops->minor >= 0;
@@ -2073,8 +2177,6 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const int head_size_value = v.size(2);
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
-    const bool empty_varlen = max_seqlen_q <= 0 || max_seqlen_k <= 0 ||
-            total_q <= 0 || total_k <= 0;
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
                 "Q/K and V head dimensions must be multiples of 8");
@@ -2098,9 +2200,6 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     TORCH_CHECK(head_size_value == round_multiple(head_size_og, 8), "head_size_value must be head_size_og rounded to a multiple of 8");
 
-    if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
-    if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
-
     CHECK_SHAPE(q, total_q, num_heads, head_size);
     CHECK_SHAPE(k, total_k, num_heads_k, head_size);
     CHECK_SHAPE(v, total_k, num_heads_k, head_size_value);
@@ -2109,15 +2208,13 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
+    const auto backend = select_varlen_bwd_backend(
+        q.scalar_type(), head_size, head_size_value, total_q, total_k,
+        max_seqlen_q, max_seqlen_k, p_dropout, is_causal,
+        window_size_left, window_size_right, softcap, alibi_slopes_);
+
 #ifdef HAS_HG_DISPATCH
-    if (!empty_varlen && head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
-        TORCH_CHECK(
-            can_use_hg_hdim16_varlen_bwd(
-                q.scalar_type(), head_size, head_size_value, p_dropout,
-                alibi_slopes_, softcap, window_size_left, window_size_right,
-                total_q, total_k, max_seqlen_k),
-            "hdim16 Python path phase 1 supports only fp16/bf16 bshd varlen "
-            "backward without alibi or softcap");
+    if (backend == VarlenBwdBackend::Hg16) {
         if (print_param || print_hg_path) {
             printf("[flash_attn] HG HDIM16 VARLEN BWD PATH q=(%d,%d,%d) k=(%d,%d,%d) v=(%d,%d,%d) dout=(%d,%d,%d) batch_size=%d max_seqlen_q=%d max_seqlen_k=%d\n",
                 (int)q.size(0), (int)q.size(1), (int)q.size(2),
@@ -2133,14 +2230,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
             zero_tensors, is_causal, window_size_left, window_size_right,
             softcap, deterministic, gen_, rng_state);
     }
-    const bool use_hg_d32 = can_use_hg_d32_varlen_bwd(
-        q.scalar_type(), head_size, head_size_value, total_q, total_k,
-        max_seqlen_q, max_seqlen_k, is_causal, window_size_left,
-        window_size_right, p_dropout, softcap, alibi_slopes_);
-    const bool use_hg_d128 = can_use_hg_varlen_bwd(
-        q.scalar_type(), alibi_slopes_, head_size, head_size_value,
-        total_q, total_k, max_seqlen_k, window_size_left, window_size_right, p_dropout);
-    if (!empty_varlen && (use_hg_d32 || use_hg_d128)) {
+    if (backend == VarlenBwdBackend::Hg) {
         if (print_param || print_hg_path) {
             printf("[flash_attn] HG VARLEN BWD PATH q=(%d,%d,%d) k=(%d,%d,%d) v=(%d,%d,%d) dout=(%d,%d,%d) batch_size=%d max_seqlen_q=%d max_seqlen_k=%d\n",
                 (int)q.size(0), (int)q.size(1), (int)q.size(2),
@@ -2203,7 +2293,9 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     at::cuda::CUDAGuard device_guard{(char)q.get_device()};
 
     auto opts = q.options();
-    auto softmax_d = torch::empty({num_heads, total_q + 128 * batch_size}, opts.dtype(at::kFloat));
+    auto softmax_d = at::empty_symint(
+        varlen_bwd_softmax_shape(backend, batch_size, num_heads, total_q, max_seqlen_q),
+        opts.dtype(at::kFloat));
     at::Tensor dq_accum;
     if (loop) {
         // We don't want to allocate dq_accum of size (batch, seqlen_q_rounded, num_heads, head_size_rounded)
@@ -2289,7 +2381,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (!empty_varlen) {
+    if (backend != VarlenBwdBackend::Empty) {
         launch(params, stream);
     } else {
         // Empty Q/K or zero max lengths: return zero gradients without launching.
@@ -3008,6 +3100,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("varlen_fwd", &mha_varlen_fwd, "Forward pass (variable length)");
     m.def("bwd", &mha_bwd, "Backward pass");
     m.def("varlen_bwd", &mha_varlen_bwd, "Backward pass (variable length)");
+    m.def("use_hg_hdim16_fwd", &use_hg_hdim16_fwd);
+    m.def("varlen_bwd_output_shape", &varlen_bwd_output_shape, "Variable-length backward output shape");
     m.def("fwd_kvcache", &mha_fwd_kvcache, "Forward pass, with KV-cache");
 #ifdef HAS_HG_DISPATCH
     m.def("hg_prefix_prefill_varlen_fwd", &hg_prefix_prefill_varlen_fwd, "HG prefix prefill forward pass (variable length)");

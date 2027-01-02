@@ -1,0 +1,212 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+name: PR SGLang Image
+
+# Build the PR's FlashAttention wheel, overlay it onto the latest mainline HCU
+# SGLang image, and push the resulting PR image to Harbor.
+#
+# Every PR requires a maintainer with write access to add `run-hygon-ci`.
+# The workflow definition comes from the target branch (pull_request_target), and the
+# authorized merge commit is checked out explicitly.
+#
+# Trust boundary: build-wheel runs PR code with a read-only token and no
+# secrets. publish-image holds Harbor credentials and checks out only the
+# trusted Dockerfile from the target branch; it consumes the wheel artifact and never
+# executes PR-controlled files with the registry credentials.
+
+on:
+  pull_request_target:
+    branches: [main, dev]
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  # Unrelated labels use different groups and must not cancel an approved run.
+  group: flashattn-sglang-image-${{ github.event.pull_request.number }}-${{ github.event.label.name }}
+  cancel-in-progress: true
+
+env:
+  # SGLang 1.0.0 latest HCU image (DTK 26.10 / Python 3.12 / Torch 2.13.0).
+  SGLANG_IMAGE: ${{ vars.HARBOR_SITE }}/hcu/base_env/sglang:1.0.0-latest
+  PR_IMAGE_REPOSITORY: ${{ vars.HARBOR_SITE }}/hcu/pr_test_env/flash-attn
+
+jobs:
+  authorize:
+    name: Authorize image build
+    if: >
+      github.event_name == 'pull_request_target' &&
+      github.event.label.name == 'run-hygon-ci'
+    uses: ./.github/workflows/pr-authorize.yml
+    with:
+      pr_number: ${{ github.event.pull_request.number }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      base_sha: ${{ github.event.pull_request.base.sha }}
+      label_actor: ${{ github.event.sender.login }}
+
+  build-wheel:
+    name: Build FA wheel (DTK 26.10 / Python 3.12 / Torch 2.13.0)
+    needs: authorize
+    runs-on: hygon-build
+    timeout-minutes: 360
+    container:
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:26.10-rockylinux8.6-py3.12
+      options: --volume /opt/hyhal:/opt/hyhal:ro
+    env:
+      # Keep these in lockstep with SGLANG_IMAGE above.
+      DTK_VERSION: '26.10'
+      PY_VERSION: '3.12'
+      TORCH_VERSION: '2.13.0'
+      PYPI_URL: ${{ vars.PYPI_URL }}
+      AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Mark workspace safe for git
+        shell: bash
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Install Torch and AICC
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${DTK_VERSION:?}" "${TORCH_VERSION:?}" "${PY_VERSION:?}" "${PYPI_URL:?}" "${AICC_BASE_URL:?}"
+
+          python_version="$(python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+          if [[ "${python_version}" != "${PY_VERSION}" ]]; then
+            echo "::error::Expected Python ${PY_VERSION}, found ${python_version}."
+            exit 1
+          fi
+          PIP_TRUSTED_HOST="$(python -c 'import os; from urllib.parse import urlsplit; print(urlsplit(os.environ["PYPI_URL"]).hostname or "")')"
+          : "${PIP_TRUSTED_HOST:?PYPI_URL must include the package server hostname}"
+          DTK_PIP_INDEX_URL="${PYPI_URL%/}/nightly/dtk${DTK_VERSION//./}/+simple/"
+
+          pip_install() {
+            python -m pip install --no-cache-dir -i "${DTK_PIP_INDEX_URL}" \
+              --trusted-host "${PIP_TRUSTED_HOST}" "$@"
+          }
+
+          pip_install "torch==${TORCH_VERSION}"
+
+          installer="$(mktemp)"
+          trap 'rm -f -- "${installer}"' EXIT
+          curl -fsSL --retry 3 --retry-delay 5 --retry-connrefused \
+            "${AICC_BASE_URL%/}/hcu_llvm_installer.sh" -o "${installer}"
+          bash "${installer}"
+          source /opt/dtk/env.sh
+
+          python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
+
+      - name: Build manylinux wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          source /opt/dtk/env.sh
+          bash ci_script/build_wheel_and_manylinux.sh
+          python ci_script/check_hg_wheel.py --wheel dist/*manylinux*.whl --expected-mode split
+
+      - name: Upload FA wheel
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flashattn-sglang-wheel
+          path: dist/*manylinux*.whl
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  publish-image:
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      image_id: ${{ steps.publish.outputs.image_id }}
+    name: Overlay FA into SGLang image
+    needs: [authorize, build-wheel]
+    runs-on: hygon-image-build
+    timeout-minutes: 360
+    env:
+      REGISTRY: ${{ vars.HARBOR_SITE }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+    steps:
+      - name: Check out trusted image definition
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: docker
+          persist-credentials: false
+
+      - name: Download FA wheel
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: flashattn-sglang-wheel
+          path: context
+
+      - name: Build and push image
+        id: publish
+        shell: bash
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${REGISTRY:?}" "${SGLANG_IMAGE:?}" "${PR_IMAGE_REPOSITORY:?}"
+          : "${PR_NUMBER:?}" "${SOURCE_SHA:?}" "${HARBOR_USERNAME:?}" "${HARBOR_PASSWORD:?}"
+
+          printf '%s' "${HARBOR_PASSWORD}" | docker login "${REGISTRY}" \
+            --username "${HARBOR_USERNAME}" --password-stdin
+
+          docker pull "${SGLANG_IMAGE}"
+          RESULT_IMAGE="${PR_IMAGE_REPOSITORY}:fa-pr-${PR_NUMBER}-${SOURCE_SHA:0:12}"
+          echo "RESULT_IMAGE=${RESULT_IMAGE}" >> "${GITHUB_ENV}"
+
+          cp docker/Dockerfile.fa context/Dockerfile
+          docker build -f context/Dockerfile \
+            --build-arg "BASE_IMAGE=${SGLANG_IMAGE}" \
+            -t "${RESULT_IMAGE}" \
+            context
+          docker push "${RESULT_IMAGE}"
+          image_id=$(docker image inspect --format '{{.Id}}' "$RESULT_IMAGE")
+          echo "image=$RESULT_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "image_id=$image_id" >> "$GITHUB_OUTPUT"
+
+          printf '%s\n' "${RESULT_IMAGE}" > image-ref.txt
+          echo "Pushed \`${RESULT_IMAGE}\`" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload image reference
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: flashattn-sglang-image-ref
+          path: image-ref.txt
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Clean up local image and log out of registry
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -n "${RESULT_IMAGE:-}" ]]; then docker image rm -f "${RESULT_IMAGE}" >/dev/null 2>&1; fi
+          docker logout "${REGISTRY}" || true
+          rm -rf -- context
+
+  model-test:
+    name: Chef · SGLang model regression
+    needs: [authorize, publish-image]
+    uses: HYGON-AI/ci-workflows/.github/workflows/chef-model-test.yml@57030a29e3d5da6c909d46115b5e033539fef42d
+    with:
+      source_repo: ${{ github.repository }}
+      source_pr: ${{ github.event.pull_request.number }}
+      source_sha: ${{ needs.authorize.outputs.source_sha }}
+      image: ${{ needs.publish-image.outputs.image }}
+      image_id: ${{ needs.publish-image.outputs.image_id }}
+      hardware: all
+      models_file: .github/ci/chef-models.json
+      models_ref: ${{ github.event.pull_request.base.sha }}
+    secrets:
+      CHEF_DISPATCH_TOKEN: ${{ secrets.CHEF_DISPATCH_TOKEN }}

@@ -1,0 +1,85 @@
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# SPDX-License-Identifier: BSD-3-Clause
+name: PR Authorize
+
+# Reusable PR approval gate for workflows that run PR code on self-hosted
+# runners. The caller owns the trigger-specific `if:` and passes the PR event
+# values explicitly; this workflow verifies the label actor's write access,
+# pins the approved PR head through the PR merge commit, and exposes that
+# commit as source_sha.
+
+on:
+  workflow_call:
+    inputs:
+      pr_number:
+        description: Pull request number from the caller event
+        required: true
+        type: string
+      head_sha:
+        description: Pull request head SHA from the caller event
+        required: true
+        type: string
+      base_sha:
+        description: Pull request base SHA from the caller event
+        required: true
+        type: string
+      label_actor:
+        description: User who applied the approval label
+        required: true
+        type: string
+    outputs:
+      source_sha:
+        description: Commit to build and test (the approved PR merge commit)
+        value: ${{ jobs.authorize.outputs.source_sha }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  authorize:
+    name: Authorize PR
+    runs-on: hygon-cpu
+    timeout-minutes: 20
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Check out trusted base for fork merge resolution
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.base_sha }}
+          persist-credentials: false
+
+      - name: Authorize and resolve the source commit
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL_ACTOR: ${{ inputs.label_actor }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          APPROVED_HEAD: ${{ inputs.head_sha }}
+        run: |
+          set -euo pipefail
+          : "${LABEL_ACTOR:?}"
+          [[ "${PR_NUMBER}" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid PR number."; exit 1; }
+          [[ "${APPROVED_HEAD}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Invalid approved PR head SHA."; exit 1; }
+
+          permission="$(curl -fsS --retry 3 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/collaborators/${LABEL_ACTOR}/permission" \
+            | sed -n 's/.*"permission"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')"
+          case "${permission}" in
+            admin|write) ;;
+            *) echo "::error::run-hygon-ci must be applied by someone with repository write access."; exit 1 ;;
+          esac
+
+          # Read the merge object without checking out fork code on the CPU runner.
+          git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+          sha="$(git rev-parse FETCH_HEAD)"
+          head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+          if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+            echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+            exit 1
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
