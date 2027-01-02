@@ -1222,7 +1222,11 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
 
     void *cu_seqlens_q_d = cu_seqlens_q.data_ptr();
 
-    const bool use_varlen_tiny_dim64 = can_use_varlen_tiny_dim64_fwd(
+    const int total_q = q.sizes()[0];
+    const bool empty_varlen = max_seqlen_q <= 0 || max_seqlen_k <= 0 ||
+            total_q <= 0 || (!paged_KV && k.size(0) <= 0);
+
+    const bool use_varlen_tiny_dim64 = !empty_varlen && can_use_varlen_tiny_dim64_fwd(
             q, k, v, out_, q.scalar_type(), head_size_og, head_size_value, num_heads, num_heads_k,
             paged_KV, is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right,
             p_dropout, softcap, return_softmax, seqused_k, leftpad_k_, alibi_slopes_,
@@ -1235,7 +1239,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     if (hg_window_size_left >= max_seqlen_k) { hg_window_size_left = -1; }
     if (hg_window_size_right >= max_seqlen_k) { hg_window_size_right = -1; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    if (head_size_og == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+    if (!empty_varlen && head_size_og == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
         TORCH_CHECK(
             can_use_hg_hdim16_varlen_fwd(
                 q.scalar_type(), head_size_og, head_size_value, p_dropout,
@@ -1254,7 +1258,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
             return_softmax, gen_, q_descale_, k_descale_, v_descale_, true, s_aux_);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
-    if (can_use_hg_prefix_fwd(
+    if (!empty_varlen && can_use_hg_prefix_fwd(
             q.scalar_type(), paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
             q_descale_, k_descale_, v_descale_, s_aux_, softcap,
             p_dropout, head_size_og, head_size_value, max_seqlen_q, max_seqlen_k,
@@ -1291,7 +1295,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
                 true /*is_bf16_output*/);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
-    if (can_use_hg_d32_varlen_fwd(
+    if (!empty_varlen && can_use_hg_d32_varlen_fwd(
             q, k, v, max_seqlen_q, max_seqlen_k, hg_is_causal,
             hg_window_size_left, hg_window_size_right, p_dropout, softcap,
             return_softmax, paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
@@ -1328,7 +1332,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
             && !alibi_slopes_.has_value()
             && p_dropout == 0.f && softcap == 0.f && !return_softmax
             && max_seqlen_k > 0 && is_causal && window_size_left < 0;
-    if (!use_varlen_tiny_dim64
+    if (!empty_varlen && !use_varlen_tiny_dim64
             && (use_hg_b16_d192_varlen
                 || use_hg_fp8_d192_varlen || use_hg_fp8_d192_d128_varlen)) {
         const bool hg_call_is_causal =  is_causal;
@@ -1370,8 +1374,6 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         return hg_result;
     }
 #endif
-
-    const int total_q = q.sizes()[0];
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og <= 512, "FlashAttention forward only supports head dimension at most 512");
@@ -1607,7 +1609,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         params.s_aux_ptr = nullptr;
     }
 
-    if (max_seqlen_k > 0) {
+    if (!empty_varlen) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         params.needs_backward = needs_backward;
         if (!is_mla)
@@ -2071,6 +2073,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const int head_size_value = v.size(2);
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
+    const bool empty_varlen = max_seqlen_q <= 0 || max_seqlen_k <= 0 ||
+            total_q <= 0 || total_k <= 0;
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size % 8 == 0 && head_size_value % 8 == 0,
                 "Q/K and V head dimensions must be multiples of 8");
@@ -2106,7 +2110,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
 #ifdef HAS_HG_DISPATCH
-    if (head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
+    if (!empty_varlen && head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
         TORCH_CHECK(
             can_use_hg_hdim16_varlen_bwd(
                 q.scalar_type(), head_size, head_size_value, p_dropout,
@@ -2136,7 +2140,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     const bool use_hg_d128 = can_use_hg_varlen_bwd(
         q.scalar_type(), alibi_slopes_, head_size, head_size_value,
         total_q, total_k, max_seqlen_k, window_size_left, window_size_right, p_dropout);
-    if (use_hg_d32 || use_hg_d128) {
+    if (!empty_varlen && (use_hg_d32 || use_hg_d128)) {
         if (print_param || print_hg_path) {
             printf("[flash_attn] HG VARLEN BWD PATH q=(%d,%d,%d) k=(%d,%d,%d) v=(%d,%d,%d) dout=(%d,%d,%d) batch_size=%d max_seqlen_q=%d max_seqlen_k=%d\n",
                 (int)q.size(0), (int)q.size(1), (int)q.size(2),
@@ -2285,10 +2289,11 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0) {
+    if (!empty_varlen) {
         launch(params, stream);
     } else {
-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
+        // Empty Q/K or zero max lengths: return zero gradients without launching.
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();

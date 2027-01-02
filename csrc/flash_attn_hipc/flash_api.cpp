@@ -774,7 +774,12 @@ fwd_base(at::Tensor &q,
     }
 
     const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    run_mha_fwd(params, stream);
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        run_mha_fwd(params, stream);
+    } else {
+        out.zero_();
+        softmax_lse.fill_(std::numeric_limits<float>::infinity());
+    }
 
     if (fa_debug != nullptr && std::strcmp(fa_debug, "dropout") == 0 && p_dropout > 0) {
         HIP_CHECK(hipDeviceSynchronize());
@@ -2492,7 +2497,14 @@ bwd_base(const at::Tensor &dout,  // batch_size x num_heads x seqlen_q x head_si
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
     const hipStream_t stream = nullptr;//at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    launch(params, stream, /*configure=*/false);
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        launch(params, stream, /*configure=*/false);
+    } else {
+        dq_padded.zero_();
+        dk_expanded.zero_();
+        dv_expanded.zero_();
+        softmax_d.zero_();
+    }
     // For MQA/GQA we need to sum dK and dV across the groups
     if (num_heads_k != num_heads) {
         if(layout == 0){
@@ -2657,6 +2669,8 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
     const int head_size = sizes[2];
     const int total_k = k.size(0);
     const int num_heads_k = k.size(1);
+    const bool empty_varlen = max_seqlen_q <= 0 || max_seqlen_k <= 0 ||
+            total_q <= 0 || total_k <= 0;
     const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
@@ -2812,7 +2826,14 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
     const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    launch(params, stream, /*configure=*/false);
+    if (!empty_varlen) {
+        launch(params, stream, /*configure=*/false);
+    } else {
+        dq_padded.zero_();
+        dk_expanded.zero_();
+        dv_expanded.zero_();
+        softmax_d.zero_();
+    }
     // For MQA/GQA we need to sum dK and dV across the groups
     if (num_heads_k != num_heads) {
         // inner::sum_out(dk_padded, at::reshape(dk_expanded, {total_k, num_heads_k, num_heads / num_heads_k, head_size_rounded}), 2);
@@ -2926,6 +2947,20 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     const int head_size = sizes[1];
     const int total_k_heads = k.size(0);
     const int total_k = cu_seqlens_k[-1].item<int>();
+
+    // Match the official FA behavior: empty varlen inputs return zero gradients
+    // without deriving head counts or launching a kernel. Deriving num_heads_k
+    // from total_k before this guard divides by zero when K is empty.
+    if (max_seqlen_q <= 0 || max_seqlen_k <= 0 || total_q <= 0 || total_k <= 0) {
+        at::Tensor dq = dq_.has_value() ? dq_.value() : torch::zeros_like(q);
+        at::Tensor dk = dk_.has_value() ? dk_.value() : torch::zeros_like(k);
+        at::Tensor dv = dv_.has_value() ? dv_.value() : torch::zeros_like(v);
+        dq.zero_();
+        dk.zero_();
+        dv.zero_();
+        return {dq, dk, dv, torch::zeros_like(softmax_lse)};
+    }
+
     const int num_heads_k = total_k_heads / total_k;
     const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
 

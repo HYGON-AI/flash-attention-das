@@ -670,7 +670,7 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
         params.s_aux_ptr = nullptr;
     }
 
-    if (max_seqlen_k > 0) {
+    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_fwd_attnmask(params, stream);
     } else {
@@ -1265,9 +1265,10 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0) {
+    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
         run_mha_bwd_attnmask(params, stream);
     } else {
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
