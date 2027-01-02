@@ -12,10 +12,12 @@ import flash_attn_2_cuda as flash_attn_cuda
 DEFAULT_FA_VERSION = 2
 FA_BATCH_INVARIANCE_ENABLE = os.environ.get("FA_BATCH_INVARIANCE_ENABLE", "0") == "1"
 
-def _check_softcap(softcap, path):
+def _check_softcap(softcap):
     if softcap is None or softcap <= 0.0:
         return
-    raise ValueError(f"{path} does not support softcap; set softcap <= 0 to disable it.")
+    raise ValueError(
+        "softcap is not supported by flash-attention-das; set softcap <= 0 to disable it."
+    )
 
 def maybe_contiguous(x):
     return x.contiguous() if x is not None and x.stride(-1) != 1 else x
@@ -69,6 +71,7 @@ def _flash_attn_forward(
     torch.Tensor,
     torch.Tensor,
 ]:
+    _check_softcap(softcap)
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.fwd(
         q,
@@ -105,6 +108,7 @@ def _flash_attn_forward_fake(
     s_aux :Optional[torch.Tensor] = None,
     needs_backward: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_softcap(softcap)
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     batch_size, seqlen_q, num_heads, head_size = q.shape
     seqlen_k = k.shape[1]
@@ -148,6 +152,7 @@ def _flash_attn_varlen_forward(
     out:Optional[torch.Tensor]=None,
     needs_backward: bool = False,
 )-> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    _check_softcap(softcap)
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = flash_attn_cuda.varlen_fwd(
         q,
@@ -205,8 +210,7 @@ def varlen_fwd_fake(
         return_softmax: bool,
         needs_backward: bool = False,) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # q shape:total_q x num_heads x head_size
-    if block_table is not None:
-        _check_softcap(softcap, "paged varlen attention")
+    _check_softcap(softcap)
     num_heads = q.size(1)
     total_q = q.size(0)
     batch_size = cu_seqlens_q.size(0) - 1
@@ -248,7 +252,7 @@ def fwd_kvcache_fake(
     num_splits: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
 
-    _check_softcap(softcap, "flash_attn_with_kvcache")
+    _check_softcap(softcap)
     batch_size, seqlen_q, num_heads, head_size = q.shape
     
     # 创建输出张量的形状
@@ -285,6 +289,7 @@ def _flash_attn_backward(
     rng_state: Optional[torch.Tensor] = None,
     bhsd:bool = False,
 ) -> torch.Tensor:
+    _check_softcap(softcap)
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     return flash_attn_cuda.bwd(
         dout,
@@ -332,6 +337,7 @@ def _flash_attn_backward_fake(
     rng_state: Optional[torch.Tensor] = None,
     bhsd:bool = False,
 ) -> torch.Tensor:
+    _check_softcap(softcap)
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     if dq is None:
         dq = torch.empty_like(q)
@@ -382,6 +388,7 @@ def _flash_attn_varlen_backward(
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
 ) -> torch.Tensor:
+    _check_softcap(softcap)
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     (
         dq,
@@ -445,6 +452,7 @@ def _flash_attn_varlen_backward_fake(
     rng_state: Optional[torch.Tensor] = None,
     zero_tensors: bool = False,
 ) -> torch.Tensor:
+    _check_softcap(softcap)
     batch_size = cu_seqlens_q.numel() - 1
     total_q, num_heads, _ = q.shape
     return torch.empty(
@@ -493,7 +501,7 @@ def _flash_attn_attnmask_forward(
         softmax_scale: Softmax scale factor
         causal: Whether to apply causal masking
         window_size: (left, right) window sizes
-        softcap: Softmax cap value
+        softcap: Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: ALiBi slopes
         return_softmax: Whether to return softmax probabilities
         bhsd: Whether input is in [batch, heads, seq, dim] format
@@ -502,6 +510,7 @@ def _flash_attn_attnmask_forward(
     Returns:
         out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state
     """
+    _check_softcap(softcap)
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     if attn_mask.stride(-1) != 1:
         attn_mask = attn_mask.contiguous()
@@ -556,6 +565,7 @@ def _flash_attn_attnmask_backward(
     """
     Backward pass for FlashAttention with explicit attention mask.
     """
+    _check_softcap(softcap)
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     if attn_mask.stride(-1) != 1:
         attn_mask = attn_mask.contiguous()
@@ -626,6 +636,7 @@ def _flash_attn_varlen_attnmask_forward(
         s_aux: (nheads,), optional. Precomputed LogSumExp values for Attention Sinks.
         ...
     """
+    _check_softcap(softcap)
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     if attn_mask.stride(-1) != 1:
         attn_mask = attn_mask.contiguous()
@@ -688,6 +699,7 @@ def _flash_attn_varlen_attnmask_backward(
     """
     Variable-length backward pass for FlashAttention with explicit attention mask.
     """
+    _check_softcap(softcap)
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
     if attn_mask.stride(-1) != 1:
         attn_mask = attn_mask.contiguous()
@@ -744,6 +756,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         is_grad_enabled,
         bhsd = False
     ):
+        _check_softcap(softcap)
         is_grad = is_grad_enabled and qkv.requires_grad
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
@@ -828,6 +841,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
         return_softmax,
         needs_backward,
     ):
+        _check_softcap(softcap)
         is_grad = torch.is_grad_enabled() and qkv.requires_grad 
         if is_grad:
             cu_seqlens=cu_seqlens.clamp(max = qkv.shape[0])
@@ -919,6 +933,7 @@ class FlashAttnKVPackedFunc(torch.autograd.Function):
         is_grad_enabled,
         bhsd=False
     ):
+        _check_softcap(softcap)
         is_grad = is_grad_enabled and any(
             x.requires_grad for x in [q, kv]
         )
@@ -1010,6 +1025,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         return_softmax,
         needs_backward,
     ):
+        _check_softcap(softcap)
         is_grad = torch.is_grad_enabled() and any(x.requires_grad for x in [q, kv])
         if is_grad:
             cu_seqlens_q=cu_seqlens_q.clamp(max=q.shape[0])
@@ -1134,6 +1150,7 @@ class FlashAttnFunc(torch.autograd.Function):
         bhsd = False,
         s_aux = None  # Attention Sinks
     ):
+        _check_softcap(softcap)
         is_grad = is_grad_enabled and any(
             x.requires_grad for x in [q, k, v]
         )
@@ -1249,6 +1266,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         is_grad_enabled,
         out
     ):
+        _check_softcap(softcap)
         is_grad = is_grad_enabled and any(x.requires_grad for x in [q, k, v])
         if is_grad:
             cu_seqlens_q=cu_seqlens_q.clamp(max= q.shape[0])
@@ -1399,6 +1417,7 @@ class FlashAttnAttnmaskFunc(torch.autograd.Function):
         s_aux,
         bias
     ):
+        _check_softcap(softcap)
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = _flash_attn_attnmask_forward(
@@ -1488,6 +1507,7 @@ class FlashAttnVarlenAttnmaskFunc(torch.autograd.Function):
         seqused_k,
         s_aux,
     ):
+        _check_softcap(softcap)
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         out, q, k, v, out_padded, softmax_lse, S_dmask, rng_state = _flash_attn_varlen_attnmask_forward(
@@ -1592,7 +1612,7 @@ def flash_attn_qkvpacked_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of (-alibi_slope * |i - j|) is added to
             the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
@@ -1609,6 +1629,7 @@ def flash_attn_qkvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     return FlashAttnQKVPackedFunc.apply(
         qkv,
         dropout_p,
@@ -1670,7 +1691,7 @@ def flash_attn_kvpacked_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
@@ -1688,6 +1709,7 @@ def flash_attn_kvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     return FlashAttnKVPackedFunc.apply(
         q,
         kv,
@@ -1779,6 +1801,7 @@ def flash_attn_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     if not torch.is_grad_enabled() and not bhsd and k.shape[-2]>=16 and k.shape[1]>=8192:
         k=padding_bmhk(k)
     return FlashAttnFunc.apply(
@@ -1843,7 +1866,7 @@ def flash_attn_with_mask_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (combined with attn_mask).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Softmax cap value. 0.0 means deactivated.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. ALiBi slopes.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass.
         return_attn_probs: bool. Whether to return the attention probabilities.
@@ -1866,6 +1889,7 @@ def flash_attn_with_mask_func(
         >>> attn_mask[:, :, :, :128] = True
         >>> out = flash_attn_with_mask_func(q, k, v, attn_mask)
     """
+    _check_softcap(softcap)
     # Kernel expects bool mask. Convert non-bool:
     # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
     # - Float: 0 -> True (attend), -inf -> False (mask out).
@@ -1938,7 +1962,7 @@ def flash_attn_varlen_with_mask_func(
         softmax_scale: float. The scaling of QK^T before applying softmax.
         causal: bool. Whether to apply causal attention mask.
         window_size: (left, right). Sliding window size.
-        softcap: float. Softmax cap value.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: ALiBi slopes.
         deterministic: bool. Whether to use deterministic backward.
         return_attn_probs: bool. Whether to return attention probabilities.
@@ -1951,6 +1975,7 @@ def flash_attn_varlen_with_mask_func(
     Returns:
         out: (total_q, nheads, headdim).
     """
+    _check_softcap(softcap)
     # Kernel expects bool mask. Convert non-bool:
     # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
     # - Float: 0 -> True (attend), -inf -> False (mask out).
@@ -2015,7 +2040,7 @@ def flash_attn_varlen_qkvpacked_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of (-alibi_slope * |i - j|)
             is added to the attention score of query i and key j.
         deterministic: bool. Whether to use the deterministic implementation of the backward pass,
@@ -2032,6 +2057,7 @@ def flash_attn_varlen_qkvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     return FlashAttnVarlenQKVPackedFunc.apply(
         qkv,
         cu_seqlens,
@@ -2103,7 +2129,7 @@ def flash_attn_varlen_kvpacked_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
@@ -2121,6 +2147,7 @@ def flash_attn_varlen_kvpacked_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     return FlashAttnVarlenKVPackedFunc.apply(
         q,
         kv,
@@ -2212,7 +2239,7 @@ def flash_attn_varlen_func(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         alibi_slopes: (nheads,) or (batch_size, nheads), fp32. A bias of
             (-alibi_slope * |i + seqlen_k - seqlen_q - j|)
             is added to the attention score of query i and key j.
@@ -2230,6 +2257,7 @@ def flash_attn_varlen_func(
             The output of softmax (possibly with different scaling). It also encodes the dropout
             pattern (negative means that location was dropped, nonnegative means it was kept).
     """
+    _check_softcap(softcap)
     if block_table is None:
         return FlashAttnVarlenFunc.apply(
             q,
@@ -2352,7 +2380,6 @@ def flash_attn_varlen_func(
             and not return_attn_probs and (out is None or out.is_contiguous()))
     )
     if use_direct_paged and not FA_BATCH_INVARIANCE_ENABLE:
-        _check_softcap(softcap, "direct paged attention")
         if out==None:
             if q.dtype == torch.float8_e4m3fn or q.dtype == torch.float8_e5m2:
                 out = torch.empty(total_q, nheads_q, head_dim_v, device=q.device, dtype=torch.bfloat16)
@@ -2469,6 +2496,7 @@ def vllm_flash_attn_varlen_func(
     fa_version: int = DEFAULT_FA_VERSION,
     s_aux=None
 ):
+    _check_softcap(softcap)
     return flash_attn_varlen_func(
             q,
             k,
@@ -2597,7 +2625,7 @@ def flash_attn_with_kvcache(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         rotary_interleaved: bool. Only applicable if rotary_cos and rotary_sin are passed in.
             If True, rotary embedding will combine dimensions 0 & 1, 2 & 3, etc. If False,
             rotary embedding will combine dimensions 0 & rotary_dim / 2, 1 & rotary_dim / 2 + 1
@@ -2617,7 +2645,7 @@ def flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
-    _check_softcap(softcap, "flash_attn_with_kvcache")
+    _check_softcap(softcap)
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
@@ -2754,7 +2782,7 @@ def vllm_flash_attn_with_kvcache(
             Default to 1 / sqrt(headdim).
         causal: bool. Whether to apply causal attention mask (e.g., for auto-regressive modeling).
         window_size: (left, right). If not (-1, -1), implements sliding window local attention.
-        softcap: float. Anything > 0 activates softcapping attention.
+        softcap: float. Softcapping is unsupported; values <= 0 disable it.
         rotary_interleaved: bool. Only applicable if rotary_cos and rotary_sin are passed in.
             If True, rotary embedding will combine dimensions 0 & 1, 2 & 3, etc. If False,
             rotary embedding will combine dimensions 0 & rotary_dim / 2, 1 & rotary_dim / 2 + 1
@@ -2774,7 +2802,7 @@ def vllm_flash_attn_with_kvcache(
             logsumexp of each row of the matrix QK^T * scaling (e.g., log of the softmax
             normalization factor).
     """
-    _check_softcap(softcap, "vllm_flash_attn_with_kvcache")
+    _check_softcap(softcap)
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
