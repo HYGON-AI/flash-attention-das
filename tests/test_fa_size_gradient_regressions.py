@@ -354,7 +354,7 @@ def test_head_dim_boundary_dense_training(head_dim, hq, hk, causal, dtype):
     q0 = torch.randn(b, sq, hq, head_dim, device="cuda", dtype=dtype, generator=gen)
     k0 = torch.randn(b, sk, hk, head_dim, device="cuda", dtype=dtype, generator=gen)
     v0 = torch.randn(b, sk, hk, head_dim, device="cuda", dtype=dtype, generator=gen)
-    q, k, v = (x.detach().requires_grad_() for x in (q0, k0, v0))
+    q, k, v = (x.clone().requires_grad_() for x in (q0, k0, v0))
     out = flash_attn_func(q, k, v, dropout_p=0.0, causal=causal)
     grad_out = torch.randn(out.shape, device="cuda", dtype=dtype, generator=gen)
     grads = torch.autograd.grad(out, (q, k, v), grad_out)
@@ -412,7 +412,7 @@ def test_head_dim_boundary_qkvpacked_training(head_dim, varlen, causal, dtype):
         k0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
         v0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
         qkv0 = torch.stack((q0, k0, v0), dim=1)
-        qkv = qkv0.detach().requires_grad_()
+        qkv = qkv0.clone().requires_grad_()
         cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()],
                           device="cuda", dtype=torch.int32)
         out = flash_attn_varlen_qkvpacked_func(
@@ -423,7 +423,6 @@ def test_head_dim_boundary_qkvpacked_training(head_dim, varlen, causal, dtype):
         ref_out, ref_grads = _reference_varlen_grads(
             q0, k0, v0, grad_out, lengths, lengths, causal=causal
         )
-        ref_grad = torch.stack(ref_grads, dim=1)
         tag = "varlen-qkvpacked"
     else:
         b, s = 1, 17
@@ -431,23 +430,23 @@ def test_head_dim_boundary_qkvpacked_training(head_dim, varlen, causal, dtype):
         k0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
         v0 = torch.randn(q0.shape, device="cuda", dtype=dtype, generator=gen)
         qkv0 = torch.stack((q0, k0, v0), dim=2)
-        qkv = qkv0.detach().requires_grad_()
+        qkv = qkv0.clone().requires_grad_()
         out = flash_attn_qkvpacked_func(
             qkv, dropout_p=0.0, causal=causal
         )
         grad_out = torch.randn(out.shape, device="cuda", dtype=dtype, generator=gen)
         (dqkv,) = torch.autograd.grad(out, (qkv,), grad_out)
         ref_out, ref_grads = _reference_grads(q0, k0, v0, grad_out, causal=causal)
-        ref_grad = torch.stack(ref_grads, dim=2)
         tag = "dense-qkvpacked"
 
     assert torch.equal(qkv.detach(), qkv0)
+    # Both layouts end in (3, heads, head_dim).
     _assert_boundary_result(
         tag,
         out,
-        tuple(dqkv[:, :, i] for i in range(3)),
+        dqkv.unbind(dim=-3),
         ref_out,
-        tuple(ref_grad[:, :, i] for i in range(3)),
+        ref_grads,
         dtype,
         head_dim,
         causal,
