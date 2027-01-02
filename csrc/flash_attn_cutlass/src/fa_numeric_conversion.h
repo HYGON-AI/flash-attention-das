@@ -81,14 +81,22 @@ struct NumericArrayConverter {
     __forceinline__ __device__ static result_type convert(source_type const &source) {
         if constexpr (std::is_same_v<From, float> && std::is_same_v<To, hytlass::half_t>) {
             result_type result;
-            #pragma unroll
-            for (int i = 0; i < N / 2; ++i) {
-                auto packed = __builtin_amdgcn_cvt_pkrtz(source[2 * i], source[2 * i + 1]);
-                __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
-                                 &packed, sizeof(packed));
-            }
-            if constexpr (N % 2 != 0) {
-                result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);
+            if constexpr (Round == hytlass::FloatRoundStyle::round_toward_zero) {
+                #pragma unroll
+                for (int i = 0; i < N / 2; ++i) {
+                    auto packed = __builtin_amdgcn_cvt_pkrtz(source[2 * i], source[2 * i + 1]);
+                    __builtin_memcpy(reinterpret_cast<char *>(result.data()) + 2 * i * sizeof(To),
+                                     &packed, sizeof(packed));
+                }
+                if constexpr (N % 2 != 0) {
+                    result[N - 1] = NumericConverter<To, From, Round>{}(source[N - 1]);
+                }
+            } else {
+                // pkrtz always rounds toward zero, regardless of Round.
+                #pragma unroll
+                for (int i = 0; i < N; ++i) {
+                    result[i] = NumericConverter<To, From, Round>{}(source[i]);
+                }
             }
             return result;
         } else if constexpr (std::is_same_v<From, float> &&
