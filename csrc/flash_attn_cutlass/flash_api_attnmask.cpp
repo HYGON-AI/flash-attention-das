@@ -686,6 +686,7 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     } else {
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
+        if (return_softmax && !zero_tensors) { p.zero_(); }
     }
 
     at::Tensor out_padded = out;

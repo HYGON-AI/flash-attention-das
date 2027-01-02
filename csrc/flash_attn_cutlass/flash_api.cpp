@@ -1722,9 +1722,10 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         else
             run_mha_fwd_mla(params, stream, paged_KV);
     } else {
-        // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+        // Positive max lengths can give P storage even when Q or K has no tokens.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
+        if (return_softmax && !zero_tensors) { p.zero_(); }
     }
 
     at::Tensor out_padded = out;
