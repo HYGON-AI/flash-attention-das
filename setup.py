@@ -1011,6 +1011,8 @@ if not SKIP_CUDA_BUILD:
     generator_flag = []
     torch_dir = torch.__path__[0]
     hg_compile_defs = []
+    # Keep host validation and device SOFTCAP_SWITCH on the same feature setting.
+    softcap_compile_defs = ["-DFLASHATTENTION_DISABLE_SOFTCAP"]
     hg_link_args = []
     main_ext_archs = _normalize_hg_gfx_archs(FLASH_ATTN_MAIN_EXT_ARCHS)
     main_ext_arch_flags = _main_ext_arch_device_flag_placeholders(main_ext_archs)
@@ -1208,7 +1210,7 @@ if not SKIP_CUDA_BUILD:
                 "csrc/flash_attn_cutlass/src/f16bwd/flash_bwd_hdim512_bf16_causal_sm80.cu",
             ],
             extra_compile_args={
-                "cxx": ["-O3", "-w", "-std=c++20","-DHCU_ASM",] + generator_flag + hg_compile_defs,
+                "cxx": ["-O3", "-w", "-std=c++20","-DHCU_ASM",] + generator_flag + hg_compile_defs + softcap_compile_defs,
                 "nvcc": append_nvcc_threads(
                     [
                         "-O3",
@@ -1224,7 +1226,6 @@ if not SKIP_CUDA_BUILD:
                         # "-DFLASHATTENTION_DISABLE_BACKWARD",
                         # "-DFLASHATTENTION_DISABLE_DROPOUT",
                         # "-DFLASHATTENTION_DISABLE_ALIBI",
-                        "-DFLASHATTENTION_DISABLE_SOFTCAP",
                         # "-DFLASHATTENTION_DISABLE_UNEVEN_K",
                         # "-DFLASHATTENTION_DISABLE_LOCAL",
                         # "-Rpass-analysis=kernel-resource-usage",
@@ -1235,6 +1236,7 @@ if not SKIP_CUDA_BUILD:
                     ]
                     + generator_flag
                     + hg_compile_defs
+                    + softcap_compile_defs
                     + main_ext_arch_flags
                     + aicc_flags
                     # + cc_flag
