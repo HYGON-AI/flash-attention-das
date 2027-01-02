@@ -92,6 +92,27 @@ make_tiled_copy_C_warpcontiguousN(Copy_Atom<Args...> const& copy_atom,
     return make_tiled_copy_impl(copy_atom, tiled_mma.get_layoutC_TV(), t);
 }
 
+template<typename Kernel_traits, int MMA_N_SdP, typename Scores>
+__forceinline__ __device__ void apply_bwd_dropout(Dropout &dropout, Scores &acc_s,
+                                                  int m_block, int n_block, int row_in_block) {
+    constexpr int kBlockM = Kernel_traits::kBlockM;
+    constexpr int kBlockN = Kernel_traits::kBlockN;
+    constexpr int AtomLayoutMS = Kernel_traits::AtomLayoutMSdP;
+    const int warp_id = threadIdx.x / 64;
+#if defined(__gfx936__) || defined(__gfx938__) || defined(__gfx92a__)
+    // D32 prefetch forward indexes Philox by score coordinates, not 16x16 tiles.
+    if constexpr (Kernel_traits::kHeadDim == 32) {
+        static_assert(AtomLayoutMS == Kernel_traits::kNWarps);
+        dropout.template apply_dropout_continuous</*encode_dropout_in_sign_bit=*/true, /*StridedColumns=*/true>(
+            acc_s, m_block * kBlockM + row_in_block, n_block * kBlockN, AtomLayoutMS * 16);
+        return;
+    }
+#endif
+    dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
+        acc_s, m_block * (kBlockM / 16) + warp_id % AtomLayoutMS,
+        n_block * (kBlockN / 16) + (warp_id / AtomLayoutMS) * MMA_N_SdP, AtomLayoutMS);
+}
+
 template<typename Kernel_traits, bool Is_dropout, bool Is_causal, bool Is_local, bool Has_alibi, bool Is_even_MN, bool Is_even_K, bool Is_softcap, bool Is_first, bool Is_last, bool Seq_parallel=false, typename Params>
 inline __device__ void compute_dk_dv_1colblock(const Params &params, const int bidb, const int bidh, const int n_block) {
     using Element = typename Kernel_traits::Element;
@@ -501,16 +522,9 @@ inline __device__ void compute_dk_dv_1colblock(const Params &params, const int b
         // Compute the exponential value.
         flash::scale_apply_exp2</*scale_max=*/false>(scores, lse, params.scale_softmax_log2);
 
-        if constexpr(Is_dropout) {
-            const int warp_id = tidx / 64;
-            const int warp_row_stride = 16;
-            int block_row_idx = m_block * (kBlockM / 16) + warp_id % AtomLayoutMS;
-            int block_col_idx = n_block * (kBlockN / 16) + (warp_id / AtomLayoutMS) * MMA_N_SdP;
-            // Need col to be multiples of 32, since we're doing dropout with block of 16 x 32
-            // static_assert(MMA_N_SdP % 2 == 0);
-            dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
-                acc_s, block_row_idx, block_col_idx, AtomLayoutMS
-            );
+        if constexpr (Is_dropout) {
+            apply_bwd_dropout<Kernel_traits, MMA_N_SdP>(
+                dropout, acc_s, m_block, n_block, get<0>(taccScS_row(0)));
         }
 
         Tensor tPrP = !Is_dropout
@@ -1118,15 +1132,8 @@ inline __device__ void compute_dq_1rowblock(const Params &params, const int bidb
         // }
 
         if constexpr (Is_dropout) {
-            const int warp_id = tidx / 64;
-            const int warp_row_stride = 16;
-            int block_row_idx = m_block * (kBlockM / 16) + warp_id % AtomLayoutMS;
-            int block_col_idx = n_block * (kBlockN / 16) + (warp_id / AtomLayoutMS) * MMA_N_SdP;
-            // Need col to be multiples of 32, since we're doing dropout with block of 16 x 32
-            // static_assert(MMA_N_SdP % 2 == 0);
-            dropout.template apply_dropout</*encode_dropout_in_sign_bit=*/true>(
-                acc_s, block_row_idx, block_col_idx, AtomLayoutMS
-            );
+            apply_bwd_dropout<Kernel_traits, MMA_N_SdP>(
+                dropout, acc_s, m_block, n_block, get<0>(taccScS_row(0)));
         }
         // Convert scores from fp32 to fp16/bf16
         Tensor rP = !Is_dropout
@@ -3307,6 +3314,8 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
+    // Uneven packed Q/K/V can share cache lines with the unswizzled register loads.
+    constexpr bool kUseQKVCacheSwizzle = Is_even_K;
 
 
     // Shared memory.
@@ -3491,7 +3500,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
 
     #pragma unroll
     for (int i = 0; i < kStages; i++) {
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
     }
 
 
@@ -3513,7 +3522,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
         clear(acc_s_ori);
         // __syncthreads();
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gK, sK, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<2>();
         flash::gemm_k_rs(acc_s_ori, tSrQ, tSrK, tSsK, tiled_mma_sdp, smem_tiled_copy_KV, smem_thr_copy_KV, 0);
         asm volatile("s_barrier");
@@ -3521,7 +3530,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
         #pragma unroll
         for (int i = 0; i < kStages; i++)
         {
-            lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gV, sV, i, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, i, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
             s_waitcnt<2>();
             flash::gemm_k_rs(acc_s_ori, tSrQ, tSrK, tSsK, tiled_mma_sdp, smem_tiled_copy_KV, smem_thr_copy_KV, k0_loops - kStages + i);
             asm volatile("s_barrier");
@@ -3626,17 +3635,17 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
         clear(acc_dp_ori);
         asm volatile("s_barrier");
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gV, sV, 2, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, 2, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<2>();
         flash::gemm_k_rs(acc_dp_ori, tdPrdO, tdPrV, tdPsV, tiled_mma_sdp, smem_tiled_copy_KV, smem_thr_copy_KV, 0);
         asm volatile("s_barrier");
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gK, sKt, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gK, sKt, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<3>();
         flash::gemm_k_rs(acc_dp_ori, tdPrdO, tdPrV, tdPsV, tiled_mma_sdp, smem_tiled_copy_KV, smem_thr_copy_KV, 1);
         asm volatile("s_barrier");
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gK, sKt, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gK, sKt, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         s_waitcnt<4>();
         flash::gemm_k_rs(acc_dp_ori, tdPrdO, tdPrV, tdPsV, tiled_mma_sdp, smem_tiled_copy_KV, smem_thr_copy_KV, 2);
         asm volatile("s_barrier");
@@ -3667,8 +3676,8 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
         Tensor tdQrdS = flash::convert_type<Element>(dS_reshaped);
         asm volatile("s_barrier");
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gK, sKt, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gK, sKt, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gK, sKt, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gK, sKt, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         asm volatile("s_barrier");
 
         s_waitcnt<6>();
@@ -3689,7 +3698,7 @@ inline __device__ void compute_dq_1rowblock_16x64_dim96_prefetch(const Params &p
             gK.data() = gK.data() + (-int(kBlockN * params.k_row_stride));
             #pragma unroll 
             for (int i = 0; i < kStages; i++) {
-                lds_direct_copy<Is_even_K>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, i, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
             }
         }
         asm volatile("s_barrier");
@@ -6600,6 +6609,8 @@ inline __device__ void compute_dq_1rowblock_16x64_dim64_prefetch(const Params &p
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
+    // Uneven packed Q/K/V can share cache lines with the unswizzled register loads.
+    constexpr bool kUseQKVCacheSwizzle = Is_even_K;
 
 
     // Shared memory.
@@ -6806,11 +6817,11 @@ inline __device__ void compute_dq_1rowblock_16x64_dim64_prefetch(const Params &p
     }
     else
     {
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gK, sK, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gK, sK, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
 
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gV, sV, 0, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-        lds_direct_copy<Is_even_K, /*Is_even_MN=*/Is_even_MN>(gV, sV, 1, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, 0, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, 1, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
     }
 
 
@@ -6859,10 +6870,10 @@ inline __device__ void compute_dq_1rowblock_16x64_dim64_prefetch(const Params &p
         }
         else
         {
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gK, sKt, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gK, sKt, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gK, sKt, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gK, sKt, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gK, sKt, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gK, sKt, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gK, sKt, 2, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gK, sKt, 3, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
         }
 
         asm volatile("s_barrier");
@@ -7028,11 +7039,11 @@ inline __device__ void compute_dq_1rowblock_16x64_dim64_prefetch(const Params &p
             }
             else
             {
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true>(gK, sK, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true>(gK, sK, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, 0, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gK, sK, 1, params.k_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
             
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true>(gV, sV, 0, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
-                lds_direct_copy<Is_even_K, /*Is_even_MN=*/true>(gV, sV, 1, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, 0, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gV, sV, 1, params.v_row_stride, params.d, binfo.actual_seqlen_k - n_block * kBlockN);
             }
         }
 
@@ -9247,6 +9258,8 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
+    // Uneven packed Q/K/V can share cache lines with the unswizzled register loads.
+    constexpr bool kUseQKVCacheSwizzle = Is_even_K;
 
     extern __shared__ char smem_[];
     const int tidx = threadIdx.x;
@@ -9472,8 +9485,8 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
         lds_direct_copy_even_k<3, Is_even_MN, _16x64_64>(gdO, sdOt, params.do_row_stride, binfo.actual_seqlen_q - m_block * kBlockM);
 
     } else {
-        lds_direct_copy<Is_even_K, Is_even_MN>(gQ, sQ, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
-        lds_direct_copy<Is_even_K, Is_even_MN>(gQ, sQ, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
 
         lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gdO, sdOt, 0, params.do_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
         lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gdO, sdOt, 1, params.do_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
@@ -9675,10 +9688,10 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
             lds_direct_copy_even_k<2, Is_even_MN, _16x64_64>(gQ, sQt, params.q_row_stride, binfo.actual_seqlen_q - m_block * kBlockM);
             lds_direct_copy_even_k<3, Is_even_MN, _16x64_64>(gQ, sQt, params.q_row_stride, binfo.actual_seqlen_q - m_block * kBlockM);
         } else {
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gQ, sQt, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gQ, sQt, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gQ, sQt, 2, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64>(gQ, sQt, 3, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gQ, sQt, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gQ, sQt, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gQ, sQt, 2, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x64_64, 0, kUseQKVCacheSwizzle>(gQ, sQt, 3, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
         }
         // return;
         Tensor acc_dp_ori = partition_fragment_C(tiled_mma_sdp, Shape<Int<kBlockN>, Int<kBlockM>>{});  // (MMA=4, MMA_N, MMA_N)
@@ -9733,8 +9746,8 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim64_prefetch(const 
                 lds_direct_copy_even_k<2, true, _16x64_64>(gdO, sdOt, params.do_row_stride, binfo.actual_seqlen_q - m_block * kBlockM);
                 lds_direct_copy_even_k<3, true, _16x64_64>(gdO, sdOt, params.do_row_stride, binfo.actual_seqlen_q - m_block * kBlockM);
             } else {
-                lds_direct_copy<Is_even_K, true>(gQ, sQ, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
-                lds_direct_copy<Is_even_K, true>(gQ, sQ, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, 0, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, 1, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
             
                 lds_direct_copy<Is_even_K, true, _16x64_64>(gdO, sdOt, 0, params.do_row_stride, params.d_value, binfo.actual_seqlen_q - m_block * kBlockM);
                 lds_direct_copy<Is_even_K, true, _16x64_64>(gdO, sdOt, 1, params.do_row_stride, params.d_value, binfo.actual_seqlen_q - m_block * kBlockM);
@@ -10568,6 +10581,8 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
     using Element = typename Kernel_traits::Element;
     using ElementAccum = typename Kernel_traits::ElementAccum;
     using index_t = typename Kernel_traits::index_t;
+    // Uneven packed Q/K/V can share cache lines with the unswizzled register loads.
+    constexpr bool kUseQKVCacheSwizzle = Is_even_K;
 
     extern __shared__ char smem_[];
     const int tidx = threadIdx.x;
@@ -10774,7 +10789,7 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
     static_assert(kStages <= kS_loops && kStages <= kdV_loops && kStages <= kdP_loops && kStages <= kdK_loops, "kStages is error");
     #pragma unroll
     for (int i = 0; i < kStages; ++i) {
-        lds_direct_copy<Is_even_K, Is_even_MN>(gQ, sQ, i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+        lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
     }
     #pragma unroll
     for (; m_block >= m_block_min; m_block--) {
@@ -10784,7 +10799,7 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
 
         #pragma unroll
         for (int i = 0; i < kS_loops - kStages; ++i) {
-            lds_direct_copy<Is_even_K, Is_even_MN>(gQ, sQ, kStages + i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, kStages + i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
             s_waitcnt<2>();
             flash::gemm_k_rs(acc_s_ori, tSrK, tSrQ, tSsQ, tiled_mma_sdp, smem_tiled_copy_QdO, smem_thr_copy_QdO, i);
             S_BARRIER;
@@ -11005,7 +11020,7 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
 
         #pragma unroll
         for (int i = 0; i < 3; ++i) { // tail kStages
-            lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gQ, sQt, i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+            lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gQ, sQt, i, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
             s_waitcnt<6>();
             flash::gemm_k_rs(acc_dv, rP, tdVrdO, tdVsdOt, tiled_mma_dkv, smem_tiled_copy_QdOt, smem_thr_copy_QdOt, 1 + i);
             S_BARRIER;
@@ -11013,7 +11028,7 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
 
         Tensor tdKrdSt = flash::convert_type<Element>(acc_dp);
 
-        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins>(gQ, sQt, 3, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
+        lds_direct_copy<Is_even_K, Is_even_MN, _16x96_multi_ins, 0, kUseQKVCacheSwizzle>(gQ, sQt, 3, params.q_row_stride, params.d, binfo.actual_seqlen_q - m_block * kBlockM);
         s_waitcnt<6>();
         flash::gemm_k_rs(acc_dk, tdKrdSt, tdKrQt, tdKsQt, tiled_mma_dkv, smem_tiled_copy_QdOt, smem_thr_copy_QdOt, 0);
         S_BARRIER;
@@ -11035,7 +11050,7 @@ inline __device__ void compute_dk_dv_trans_1colblock_16x64_dim96_prefetch(const 
             gdO.data() = gdO.data() + (-int(kBlockM * params.do_row_stride));
             #pragma unroll
             for (int i = 0; i < kStages; ++i) { // tail kStages
-                lds_direct_copy<Is_even_K>(gQ, sQ, i, params.q_row_stride, params.d);
+                lds_direct_copy<Is_even_K, true, _64x32, 0, kUseQKVCacheSwizzle>(gQ, sQ, i, params.q_row_stride, params.d);
             }
         } 
 

@@ -69,7 +69,7 @@ struct Dropout {
         #endif
     }
 
-    template <bool encode_dropout_in_sign_bit=false, typename Engine, typename Layout>
+    template <bool encode_dropout_in_sign_bit=false, bool StridedColumns=false, typename Engine, typename Layout>
     __forceinline__ __device__ void apply_dropout_continuous(Tensor<Engine, Layout> &tensor_,
                                          int block_row_start, int block_col_start, int block_row_stride) {
         // convert shape from (4, MMA_M, MMA_N) to (8, MMA_M, MMA_N / 2)
@@ -89,9 +89,10 @@ struct Dropout {
             }
         };
         const int lane_id = threadIdx.x % 64;
-        const int col_idx_offset = block_col_start + (lane_id / 16) * 4;
+        // In a 16-column tile, 16x64 MMA owns columns 4*g+i and 16x16 MMA owns g+4*i.
+        const int col_idx_offset = block_col_start + (lane_id / 16) * (StridedColumns ? 1 : 4);
         const int stride_between_each_repeat = 16;
-        const int stride_between_each_thread = 1;
+        const int stride_between_each_thread = StridedColumns ? 4 : 1;
 
         for (int i = 0; i < size<1>(tensor); ++i)
         {
