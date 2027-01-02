@@ -112,6 +112,67 @@ def test_extreme_varlen(fa, repeats):
                        constant_v=True)
 
 
+@pytest.mark.skipif(
+    os.getenv("FA_RUN_PRESSURE_TESTS") != "1",
+    reason=(
+        "Uniform key-shift invariance is an opt-in numerical pressure test. "
+        "Set FA_RUN_PRESSURE_TESTS=1 to run it; it is not a model-loss gate."
+    ),
+)
+def test_varlen_uniform_key_shift_invariance_pressure(fa):
+    """Check a row-constant score shift on the reported long varlen shape.
+
+    Adding the same value to one key channel should add a constant to the
+    focus row's logits, leaving its softmax output and dQ unchanged in exact
+    arithmetic.  The 19,418/38, H=56, D=128 shape and shift=1392 match the
+    full-scan pressure scenario.  The test is opt-in because the 1e-3 L2
+    bound measures numerical stress rather than a direct training-loss error.
+    """
+    device = torch.device("cuda")
+    dtype = torch.bfloat16
+    q_lengths = (19418, 38)
+    k_lengths = (19418, 38)
+    total_q = sum(q_lengths)
+    total_k = sum(k_lengths)
+    generator = torch.Generator(device=device).manual_seed(1392)
+    q_base = torch.randn((total_q, 56, 128), device=device, dtype=dtype, generator=generator)
+    k_base = torch.randn((total_k, 56, 128), device=device, dtype=dtype, generator=generator)
+    v_base = torch.randn((total_k, 56, 128), device=device, dtype=dtype, generator=generator)
+    # Make the first query's shifted channel explicit.  All keys receive the
+    # same BF16 shift in that channel, so this row's score shift is constant.
+    q_base[0, :, 0] = 0
+    q_base[0, 0, 0] = 1
+    q_a = q_base.clone().requires_grad_()
+    k_a = k_base.clone().requires_grad_()
+    v_a = v_base.clone().requires_grad_()
+    q_b = q_base.clone().requires_grad_()
+    k_b = k_base.clone()
+    k_b[..., 0] = k_b[..., 0] + torch.tensor(1392, device=device, dtype=dtype)
+    k_b.requires_grad_()
+    v_b = v_base.clone().requires_grad_()
+    cu_q = torch.tensor([0, q_lengths[0], total_q], device=device, dtype=torch.int32)
+    cu_k = torch.tensor([0, k_lengths[0], total_k], device=device, dtype=torch.int32)
+    out_a = fa.flash_attn_varlen_func(
+        q_a, k_a, v_a, cu_q, cu_k, max(q_lengths), max(k_lengths), causal=False
+    )
+    out_b = fa.flash_attn_varlen_func(
+        q_b, k_b, v_b, cu_q, cu_k, max(q_lengths), max(k_lengths), causal=False
+    )
+    grad_out = torch.randn(out_a.shape, device=device, dtype=dtype, generator=generator)
+    (dq_a,) = torch.autograd.grad(out_a, (q_a,), grad_out, retain_graph=False)
+    (dq_b,) = torch.autograd.grad(out_b, (q_b,), grad_out, retain_graph=False)
+    out_l2 = (out_a[0, 0].float() - out_b[0, 0].float()).norm().item()
+    dq_l2 = (dq_a[0, 0].float() - dq_b[0, 0].float()).norm().item()
+    assert torch.isfinite(out_a[0, 0]).all() and torch.isfinite(out_b[0, 0]).all()
+    assert torch.isfinite(dq_a[0, 0]).all() and torch.isfinite(dq_b[0, 0]).all()
+    failures = []
+    if out_l2 > 1e-3:
+        failures.append(f"output L2={out_l2:.6g}")
+    if dq_l2 > 1e-3:
+        failures.append(f"dQ L2={dq_l2:.6g}")
+    assert not failures, "focus-row drift after uniform key shift: " + ", ".join(failures)
+
+
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
 @pytest.mark.parametrize("length,dim,key,position", [
     (8191, 128, 100, -1), (8192, 128, 992, 127), (8193, 128, 1000, 128),

@@ -14,7 +14,9 @@ The test is a size-level detector for fixed-shift softmax and backward-gradient
 regressions.  The 39 BF16 non-causal two-key cases that reproduce the same dQ
 mismatch on H20, BW1000, and BW1100 are kept as explicit H20-alignment skips.
 The remaining 42 cases continue to run.  Set ``-rs`` to see the skip reason for
-each size.  This file is separate from the official 8,420-size catalog.
+each size.  Set ``FA_SOFTMAX_INCLUDE_H20_SHARED=1`` to execute the 39 shared
+cases as a separate opt-in H20 comparison.  This file is separate from the
+official 8,420-size catalog.
 
 Run from this directory with::
 
@@ -249,13 +251,8 @@ def _h20_skip_reason(case, flag):
     )
 
 
-@pytest.mark.parametrize("flag", ["unset", "1"], ids=["default", "batch_invariance_enabled"])
-def test_expanded_softmax_matrix(flag):
-    """Run the expanded analytic matrix in an isolated FA import process."""
-
-    cases = _supported_cases()
-    assert len(_matrix()) == 81
-    assert len(cases) == 42
+def _run_worker(cases, flag):
+    """Run a case set in a fresh interpreter and return its JSON results."""
     env = os.environ.copy()
     if flag == "unset":
         env.pop("FA_BATCH_INVARIANCE_ENABLE", None)
@@ -271,7 +268,7 @@ def test_expanded_softmax_matrix(flag):
         timeout=int(os.getenv("FA_SOFTMAX_TIMEOUT", "3600")),
     )
     if completed.returncode != 0:
-        pytest.fail(
+        raise AssertionError(
             f"softmax worker exited {completed.returncode}\n"
             f"stdout={completed.stdout[-4000:]}\n"
             f"stderr={completed.stderr[-4000:]}"
@@ -279,10 +276,37 @@ def test_expanded_softmax_matrix(flag):
     try:
         results = json.loads(completed.stdout.strip().splitlines()[-1])
     except Exception as exc:
-        pytest.fail(f"worker did not return JSON: {exc}\n{completed.stdout[-4000:]}\n{completed.stderr[-4000:]}")
-    failures = [r for r in results if r.get("status") != "pass"]
+        raise AssertionError(
+            f"worker did not return JSON: {exc}\n"
+            f"{completed.stdout[-4000:]}\n{completed.stderr[-4000:]}"
+        ) from exc
     assert len(results) == len(cases), f"worker returned {len(results)} of {len(cases)} cases"
+    failures = [r for r in results if r.get("status") != "pass"]
     assert not failures, f"flag={flag} failures\n{json.dumps(failures, indent=2, ensure_ascii=False)}"
+    return results
+
+
+@pytest.mark.parametrize("flag", ["unset", "1"], ids=["default", "batch_invariance_enabled"])
+def test_expanded_softmax_matrix(flag):
+    """Run the expanded analytic matrix in an isolated FA import process."""
+
+    cases = _supported_cases()
+    assert len(_matrix()) == 81
+    assert len(cases) == 42
+    _run_worker(cases, flag)
+
+
+@pytest.mark.parametrize("flag", ["unset", "1"], ids=["default", "batch_invariance_enabled"])
+def test_h20_shared_softmax_cases_optional(flag):
+    """Run the H20-aligned 39 cases when an explicit comparison is requested."""
+    if os.getenv("FA_SOFTMAX_INCLUDE_H20_SHARED") != "1":
+        pytest.skip(
+            "H20 shared cases remain explicit alignment skips. Set "
+            "FA_SOFTMAX_INCLUDE_H20_SHARED=1 to run them on H20 for comparison."
+        )
+    cases = _h20_shared_cases()
+    assert len(cases) == 39
+    _run_worker(cases, flag)
 
 
 @pytest.mark.parametrize("flag", ["unset", "1"], ids=["default", "batch_invariance_enabled"])

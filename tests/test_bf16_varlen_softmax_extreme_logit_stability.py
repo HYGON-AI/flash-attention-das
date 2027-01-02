@@ -86,6 +86,54 @@ def probe(label, key, device, torch, attention, seq_len=SEQ_LEN, head_dim=HEAD_D
     return ok
 
 
+def probe_score_distribution(
+    label, key_values, device, torch, attention, *, seq_len, head_dim
+):
+    """Probe several score distributions around the fixed-shift boundary.
+
+    ``probe`` exercises one dominant key.  This variant keeps the same
+    constant-value invariant while placing two or more representable BF16
+    scores near the dominant key.  It catches threshold code that behaves
+    correctly for a single peak but loses a neighbouring reduction term.
+    """
+    q = torch.zeros((seq_len, 1, head_dim), device=device, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.ones_like(q)
+    q[:, 0, 0] = 1
+    for position, key in enumerate(key_values):
+        if position >= seq_len:
+            raise ValueError("key_values cannot exceed seq_len")
+        k[position, 0, 0] = key
+    cu = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
+    scale = 1 / math.sqrt(head_dim)
+    output, lse, _ = attention(
+        q, k, v, cu, cu, seq_len, seq_len,
+        dropout_p=0.0, softmax_scale=scale, causal=False, return_attn_probs=True,
+    )
+    lse = lse.reshape(-1)[:seq_len]
+    actual_keys = [float(k[position, 0, 0].item()) for position in range(len(key_values))]
+    expected_scores = torch.zeros(seq_len, device=device, dtype=torch.float32)
+    expected_scores[:len(actual_keys)] = torch.tensor(
+        actual_keys, device=device, dtype=torch.float32
+    ) * scale
+    expected_lse = torch.logsumexp(expected_scores, dim=0).item()
+    output_error = (output.float() - 1.0).abs().amax().item()
+    lse_error = (lse.float() - expected_lse).abs().amax().item()
+    ok = (
+        torch.isfinite(output).all().item()
+        and torch.isfinite(lse).all().item()
+        and output_error <= 2 ** -7
+        and lse_error <= 0.1
+    )
+    print(
+        f"{label:36} {'OK' if ok else 'BAD'} keys={actual_keys} "
+        f"expected_lse={expected_lse:.5f} O max_error={output_error:.6g} "
+        f"LSE max_error={lse_error:.6g}",
+        flush=True,
+    )
+    return ok
+
+
 def _run_probes(repeats, prime_elements):
     """Return ``(cold_ok, large_ok, safe_ok)`` for the full probe sequence."""
     import torch
@@ -145,6 +193,15 @@ SIZE_HEAD_DIMS = (16, 32, 40, 48, 56, 59, 64, 72, 80, 96, 111, 112, 128, 160, 19
 SIZE_SHORT_SEQ_LENS = (63, 64, 65, 127, 128, 129, 511, 512, 513, 1024)
 SIZE_KEYS = (0, 1, 64, 384, 768, 1536, 3072)
 
+# Scaled-logit offsets straddle the BF16 fixed-shift boundary.  The resulting
+# keys are quantized by the input tensor before the expected LSE is computed.
+FIXED_SHIFT_OFFSETS = (-2.0, 0.0, 2.0)
+FIXED_SHIFT_DISTRIBUTIONS = {
+    "single_peak": (0,),
+    "two_peak": (0, -1),
+    "tail": (0, -4, -8, -16),
+}
+
 
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("seq_len", [8191, 8192, 8193, 19418])
@@ -177,6 +234,30 @@ def test_bf16_varlen_softmax_fixed_shift_threshold(head_dim, seq_len, peak):
         assert output.shape == q.shape and lse.numel() >= seq_len
         assert (output.float() - 1.0 / mass).abs().amax().item() <= 2 ** -7
         assert (lse.reshape(-1)[:seq_len].float() - expected_lse).abs().amax().item() <= 0.1
+
+
+@pytest.mark.parametrize("head_dim", [128, 256])
+@pytest.mark.parametrize("seq_len", [8192, 19418])
+@pytest.mark.parametrize("distribution", tuple(FIXED_SHIFT_DISTRIBUTIONS))
+@pytest.mark.parametrize("offset", FIXED_SHIFT_OFFSETS)
+def test_bf16_varlen_softmax_fixed_shift_score_distributions(
+    head_dim, seq_len, distribution, offset
+):
+    """Exercise multiple BF16 score distributions around scaled score 88."""
+    torch, attention = _cuda_varlen()
+    device = torch.device("cuda:0")
+    base_key = int(round((88.0 + offset) * math.sqrt(head_dim)))
+    key_values = [base_key + delta for delta in FIXED_SHIFT_DISTRIBUTIONS[distribution]]
+    with torch.no_grad():
+        assert probe_score_distribution(
+            f"dist={distribution} d={head_dim} s={seq_len} off={offset:+g}",
+            key_values,
+            device,
+            torch,
+            attention,
+            seq_len=seq_len,
+            head_dim=head_dim,
+        )
 
 
 def _cuda_varlen():

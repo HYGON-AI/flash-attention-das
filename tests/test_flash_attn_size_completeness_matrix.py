@@ -122,9 +122,9 @@ LONG_CASES = [
 ]
 
 
-def _new_generator():
+def _new_generator(seed=CASE_SEED):
     """Create a per-case generator without mutating PyTorch's global RNG."""
-    return torch.Generator(device=DEVICE).manual_seed(CASE_SEED)
+    return torch.Generator(device=DEVICE).manual_seed(seed)
 
 
 def _randn(shape, *, dtype, generator):
@@ -288,6 +288,61 @@ def test_size_completeness_kvpacked_boundaries(dtype, causal, sq, sk, hq, hkv, d
     _assert_close("dQ", dq, ref[1], pt[1], mult=3)
     _assert_close("dKV", dkv, torch.stack(ref[2:], dim=2), torch.stack(pt[2:], dim=2), mult=3)
     assert torch.equal(q, q0) and torch.equal(kv, torch.stack((k0, v0), dim=2))
+
+
+def test_size_completeness_bf16_mqa_dv_boundary_replay():
+    """Replay the reported BF16 MQA dV boundary with a fixed dOut seed.
+
+    This is the exact B=1, Q=127, K=128, Hq/Hkv=32/1, D=256, causal case
+    from the full-scan report.  The independent seed makes a one-element
+    boundary deviation reproducible and keeps dK and dV diagnostics separate.
+    """
+    from flash_attn import flash_attn_kvpacked_func
+
+    dtype = torch.bfloat16
+    generator = _new_generator(442)
+    q0, k0, v0 = _dense_inputs(
+        1, 127, 128, 32, 1, 256, dtype, generator=generator
+    )
+    q = q0.clone().requires_grad_()
+    kv0 = torch.stack((k0, v0), dim=2)
+    kv = kv0.clone().requires_grad_()
+    out = flash_attn_kvpacked_func(q, kv, causal=True)
+    grad_out = _randn_like(out, generator=generator)
+    dq, dkv = torch.autograd.grad(out, (q, kv), grad_out)
+    ref = _reference(q0, k0, v0, grad_out, causal=True, upcast=True)
+    pt = _reference(q0, k0, v0, grad_out, causal=True, upcast=False)
+    for name, got, expected_ref, expected_pt, mult in (
+        ("out", out, ref[0], pt[0], 2),
+        ("dQ", dq, ref[1], pt[1], 3),
+        ("dK", dkv[:, :, 0], ref[2], pt[2], 3),
+        ("dV", dkv[:, :, 1], ref[3], pt[3], 3),
+    ):
+        got_diff = (got.float() - expected_ref.float()).abs().max().item()
+        pt_diff = (expected_pt.float() - expected_ref.float()).abs().max().item()
+        print(
+            f"[bf16 replay seed=442] {name} max_diff={got_diff:.6g} "
+            f"baseline_limit={mult * pt_diff + 5e-3:.6g}",
+            flush=True,
+        )
+    _assert_close("replay out", out, ref[0], pt[0], mult=2)
+    _assert_close("replay dQ", dq, ref[1], pt[1], mult=3)
+    _assert_close(
+        "replay dK",
+        dkv[:, :, 0],
+        ref[2],
+        pt[2],
+        mult=3,
+    )
+    _assert_close(
+        "replay dV",
+        dkv[:, :, 1],
+        ref[3],
+        pt[3],
+        mult=3,
+    )
+    assert torch.equal(q, q0), "Q input mutated"
+    assert torch.equal(kv, kv0), "KV input mutated"
 
 
 def _varlen_reference(q, k, v, q_lengths, k_lengths, grad_out, *, causal, upcast=True):
