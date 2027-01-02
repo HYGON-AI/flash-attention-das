@@ -13,9 +13,10 @@ DEFAULT_FA_VERSION = 2
 FA_BATCH_INVARIANCE_ENABLE = os.environ.get("FA_BATCH_INVARIANCE_ENABLE", "0") == "1"
 
 def _check_softcap(softcap):
-    torch._check(
-        softcap is None or softcap <= 0.0,
-        lambda: "softcap is not supported by flash-attention-das; set softcap <= 0 to disable it.",
+    if softcap is None or softcap <= 0.0:
+        return
+    raise ValueError(
+        "softcap is not supported by flash-attention-das; set softcap <= 0 to disable it."
     )
 
 def maybe_contiguous(x):
