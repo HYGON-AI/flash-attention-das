@@ -91,6 +91,17 @@ def _flash_attn_forward(
     return out, softmax_lse, S_dmask, rng_state
 
 
+def _fake_softmax(q, batch, heads, sq, sk, dropout_p, return_softmax, causal=False):
+    if not return_softmax or dropout_p <= 0:
+        return q.new_empty((0,))
+    if flash_attn_cuda.use_hg_hdim16_fwd(q, sq, sk, causal):
+        block_q = block_k = 16
+    else:
+        block_q = 256 if round_multiple(q.size(-1), 32) == 64 else 128
+        block_k = 128
+    return q.new_empty((batch, heads, round_multiple(sq, block_q), round_multiple(sk, block_k)))
+
+
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_forward")
 def _flash_attn_forward_fake(
     q: torch.Tensor,
@@ -109,14 +120,17 @@ def _flash_attn_forward_fake(
     needs_backward: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     _check_softcap(softcap)
-    q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
-    batch_size, seqlen_q, num_heads, head_size = q.shape
-    seqlen_k = k.shape[1]
-    out = torch.empty_like(q)
-    softmax_lse = torch.empty((batch_size, num_heads, seqlen_q), dtype=torch.float32, device=q.device, layout=q.layout)
-    p = torch.empty((0,), dtype=q.dtype, device=q.device, layout=q.layout)
-    if return_softmax:
-        p = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128), round_multiple(seqlen_k, 128)), dtype=q.dtype, device=q.device, layout=q.layout)
+    q = maybe_contiguous(q)
+    batch_size, num_heads, seqlen_q, head_size = (q if bhsd else q.transpose(1, 2)).shape
+    seqlen_k = k.size(2 if bhsd else 1)
+    value_dim = v.size(-1)
+    if head_size == value_dim and value_dim % 8 == 0:
+        out = torch.empty_like(q)
+    else:
+        out = q.new_empty((*q.shape[:-1], round_multiple(value_dim, 8)))[..., :value_dim]
+    softmax_lse = q.new_empty((batch_size, num_heads, seqlen_q), dtype=torch.float32)
+    p = _fake_softmax(q, batch_size, num_heads, seqlen_q, seqlen_k, dropout_p, return_softmax,
+                      causal and not (seqlen_q == 1 and alibi_slopes is None))
     rng_state = torch.empty((2,), dtype=torch.int64, device=q.device)
     return out, softmax_lse, p, rng_state
 
@@ -214,14 +228,17 @@ def varlen_fwd_fake(
     num_heads = q.size(1)
     total_q = q.size(0)
     batch_size = cu_seqlens_q.size(0) - 1
-    out = torch.empty_like(q)
-    softmax_lse = torch.empty((num_heads, total_q), dtype=torch.float32, device=q.device)
-    seqlen_q_rounded = round_multiple(max_seqlen_q, 128)
-    seqlen_k_rounded = round_multiple(max_seqlen_k, 128)
-    if return_softmax:
-        p = torch.empty([batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded], dtype=q.dtype, device=q.device)
-    else:
-        p = torch.empty([0], dtype=q.dtype, device=q.device)
+    value_dim = v.size(-1)
+    # Native varlen returns a V-width view, preserving aligned external outputs.
+    if out is None or value_dim % 8:
+        dtype = torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
+        if out is not None:
+            dtype = out.dtype
+        out = q.new_empty((total_q, num_heads, round_multiple(value_dim, 8)), dtype=dtype)
+        if value_dim % 8:
+            out = out[..., :value_dim]
+    softmax_lse = q.new_empty((num_heads, total_q), dtype=torch.float32)
+    p = _fake_softmax(q, batch_size, num_heads, max_seqlen_q, max_seqlen_k, p_dropout, return_softmax)
     rng_state = torch.empty([2], dtype=torch.int64, device=q.device)
     return out, softmax_lse, p, rng_state
 
@@ -338,16 +355,8 @@ def _flash_attn_backward_fake(
     bhsd:bool = False,
 ) -> torch.Tensor:
     _check_softcap(softcap)
-    dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
-    if dq is None:
-        dq = torch.empty_like(q)
-    if dk is None:
-        dk = torch.empty_like(k)
-    if dv is None:
-        dv = torch.empty_like(v)
-    batch_size, seqlen_q, num_heads, _ = q.shape
-    softmax_d = torch.empty((batch_size, num_heads, round_multiple(seqlen_q, 128)), device=q.device, dtype=torch.float32)
-    return softmax_d
+    batch_size, num_heads, seqlen_q, _ = (q if bhsd else q.transpose(1, 2)).shape
+    return q.new_empty((batch_size, num_heads, round_multiple(seqlen_q, 128)), dtype=torch.float32)
 
 
 if torch.__version__ >= "2.4.0":
@@ -362,8 +371,7 @@ def _pad_varlen_bwd(q, k, v, out):
             for x in (q, k, v, out)]
 
 
-@_torch_custom_op_wrapper("flash_attn::_flash_attn_varlen_backward",mutates_args=("dq", "dk", "dv"),device_types="cuda",)
-def _flash_attn_varlen_backward(
+def _flash_attn_varlen_backward_impl(
     dout: torch.Tensor,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -426,6 +434,13 @@ def _flash_attn_varlen_backward(
     return softmax_d
 
 
+_flash_attn_varlen_backward = _torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_varlen_backward",
+    mutates_args=("dq", "dk", "dv"),
+    device_types="cuda",
+)(_flash_attn_varlen_backward_impl)
+
+
 @_torch_register_fake_wrapper("flash_attn::_flash_attn_varlen_backward")
 def _flash_attn_varlen_backward_fake(
     dout: torch.Tensor,
@@ -453,19 +468,101 @@ def _flash_attn_varlen_backward_fake(
     zero_tensors: bool = False,
 ) -> torch.Tensor:
     _check_softcap(softcap)
-    batch_size = cu_seqlens_q.numel() - 1
-    total_q, num_heads, _ = q.shape
-    return torch.empty(
-        (num_heads, total_q + 128 * batch_size),
-        device=q.device,
-        dtype=torch.float32,
+    shape = flash_attn_cuda.varlen_bwd_output_shape(
+        q, k, v, cu_seqlens_q, max_seqlen_q, max_seqlen_k, dropout_p, causal,
+        window_size_left, window_size_right, softcap, alibi_slopes,
+    )
+    return torch.empty(shape, device=q.device, dtype=torch.float32)
+
+
+@_torch_custom_op_wrapper(
+    "flash_attn::_flash_attn_varlen_packed_backward",
+    mutates_args=("dq", "dpacked"),
+    device_types="cuda",
+)
+def _flash_attn_varlen_packed_backward(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    dq: Optional[torch.Tensor],
+    dpacked: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    softcap: float,
+    alibi_slopes: Optional[torch.Tensor],
+    deterministic: bool,
+    qkv_packed: bool,
+    rng_state: Optional[torch.Tensor] = None,
+    zero_tensors: bool = False,
+) -> torch.Tensor:
+    # Keep writable views inside the opaque op so Inductor only handles their
+    # complete base buffer and cannot lose the individual storage offsets.
+    if qkv_packed:
+        if dq is not None:
+            raise ValueError("QKV-packed backward expects dq=None")
+        dq, dk, dv = dpacked.unbind(1)
+    else:
+        if dq is None:
+            raise ValueError("KV-packed backward requires dq")
+        dk, dv = dpacked.unbind(1)
+    return _flash_attn_varlen_backward_impl(
+        dout, q, k, v, out, softmax_lse, dq, dk, dv,
+        cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        dropout_p, softmax_scale, causal, window_size_left, window_size_right,
+        softcap, alibi_slopes, deterministic, rng_state, zero_tensors,
+    )
+
+
+@_torch_register_fake_wrapper("flash_attn::_flash_attn_varlen_packed_backward")
+def _flash_attn_varlen_packed_backward_fake(
+    dout: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    softmax_lse: torch.Tensor,
+    dq: Optional[torch.Tensor],
+    dpacked: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    dropout_p: float,
+    softmax_scale: float,
+    causal: bool,
+    window_size_left: int,
+    window_size_right: int,
+    softcap: float,
+    alibi_slopes: Optional[torch.Tensor],
+    deterministic: bool,
+    qkv_packed: bool,
+    rng_state: Optional[torch.Tensor] = None,
+    zero_tensors: bool = False,
+) -> torch.Tensor:
+    return _flash_attn_varlen_backward_fake(
+        dout, q, k, v, out, softmax_lse, dq, None, None,
+        cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k,
+        dropout_p, softmax_scale, causal, window_size_left, window_size_right,
+        softcap, alibi_slopes, deterministic, rng_state, zero_tensors,
     )
 
 
 if torch.__version__ >= "2.4.0":
     _wrapped_flash_attn_varlen_backward = torch.ops.flash_attn._flash_attn_varlen_backward
+    _wrapped_flash_attn_varlen_packed_backward = torch.ops.flash_attn._flash_attn_varlen_packed_backward
 else:
     _wrapped_flash_attn_varlen_backward = _flash_attn_varlen_backward
+    _wrapped_flash_attn_varlen_packed_backward = _flash_attn_varlen_packed_backward
 
 
 ####################################################################################################
@@ -888,16 +985,15 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
         q, k, v, out = _pad_varlen_bwd(q, k, v, out)
         qkv_shape = q.shape[:-2] + (3, *q.shape[-2:])
         dqkv = torch.empty(qkv_shape, dtype=q.dtype, device=q.device)
-        _wrapped_flash_attn_varlen_backward(
+        _wrapped_flash_attn_varlen_packed_backward(
             dout,
             q,
             k,
             v,
             out,
             softmax_lse,
-            dqkv[:, 0],
-            dqkv[:, 1],
-            dqkv[:, 2],
+            None,
+            dqkv,
             cu_seqlens,
             cu_seqlens,
             ctx.max_seqlen,
@@ -910,6 +1006,7 @@ class FlashAttnVarlenQKVPackedFunc(torch.autograd.Function):
             ctx.softcap,
             ctx.alibi_slopes,
             ctx.deterministic,
+            qkv_packed=True,
             rng_state=rng_state,
         )
         dqkv = dqkv[..., : dout.shape[-1]]  # We could have padded the head dimension
@@ -1077,7 +1174,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
         dq = torch.empty_like(q)
         kv_shape = k.shape[:-2] + (2, *k.shape[-2:])
         dkv = torch.empty(kv_shape, dtype=k.dtype, device=k.device)
-        _wrapped_flash_attn_varlen_backward(
+        _wrapped_flash_attn_varlen_packed_backward(
             dout,
             q,
             k,
@@ -1085,8 +1182,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             out,
             softmax_lse,
             dq,
-            dkv[:, 0],
-            dkv[:, 1],
+            dkv,
             cu_seqlens_q,
             cu_seqlens_k,
             ctx.max_seqlen_q,
@@ -1099,6 +1195,7 @@ class FlashAttnVarlenKVPackedFunc(torch.autograd.Function):
             ctx.softcap,
             ctx.alibi_slopes,
             ctx.deterministic,
+            qkv_packed=False,
             rng_state=rng_state,
         )
         dq = dq[..., : dout.shape[-1]]  # We could have padded the head dimension
