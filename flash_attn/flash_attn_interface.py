@@ -91,10 +91,10 @@ def _flash_attn_forward(
     return out, softmax_lse, S_dmask, rng_state
 
 
-def _fake_softmax(q, batch, heads, sq, sk, dropout_p, return_softmax, causal=False):
+def _fake_softmax(q, batch, heads, sq, sk, dropout_p, return_softmax, causal=False, empty_varlen=False):
     if not return_softmax or dropout_p <= 0:
         return q.new_empty((0,))
-    if flash_attn_cuda.use_hg_hdim16_fwd(q, sq, sk, causal):
+    if not empty_varlen and flash_attn_cuda.use_hg_hdim16_fwd(q, sq, sk, causal):
         block_q = block_k = 16
     else:
         block_q = 256 if round_multiple(q.size(-1), 32) == 64 else 128
@@ -238,7 +238,13 @@ def varlen_fwd_fake(
         if value_dim % 8:
             out = out[..., :value_dim]
     softmax_lse = q.new_empty((num_heads, total_q), dtype=torch.float32)
-    p = _fake_softmax(q, batch_size, num_heads, max_seqlen_q, max_seqlen_k, p_dropout, return_softmax)
+    # Empty varlen inputs bypass HG D16 and use CUTLASS softmax padding.
+    empty_varlen = return_softmax and p_dropout > 0 and (
+        max_seqlen_q <= 0 or max_seqlen_k <= 0 or total_q <= 0
+        or (block_table is None and k.size(0) <= 0)
+    )
+    p = _fake_softmax(q, batch_size, num_heads, max_seqlen_q, max_seqlen_k, p_dropout, return_softmax,
+                      empty_varlen=empty_varlen)
     rng_state = torch.empty([2], dtype=torch.int64, device=q.device)
     return out, softmax_lse, p, rng_state
 
@@ -1254,12 +1260,16 @@ class FlashAttnFunc(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         head_size_og = q.size(3)
-        if not (head_size_og == v.size(3) or (head_size_og == 192 and v.size(3) == 128)):
+        head_size_v_og = v.size(3)
+        if not (head_size_og == head_size_v_og or (head_size_og == 192 and head_size_v_og == 128)):
             raise ValueError("FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128")
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
+        qk_pad = (-head_size_og) % 8
+        v_pad = (-head_size_v_og) % 8
+        if qk_pad:
+            q = torch.nn.functional.pad(q, [0, qk_pad])
+            k = torch.nn.functional.pad(k, [0, qk_pad])
+        if v_pad:
+            v = torch.nn.functional.pad(v, [0, v_pad])
         out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_forward(
             q,
             k,
@@ -1293,7 +1303,11 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.deterministic = deterministic
             ctx.bhsd = bhsd
             ctx.qk_headdim = head_size_og
-        out = out_padded[..., :head_size_og]
+            ctx.v_headdim = head_size_v_og
+        # Q/K and V may have different head dimensions (MLA uses 192/128).
+        # The output follows V's dimension, while Q/K and their gradients keep
+        # the Q/K dimension.
+        out = out_padded[..., :head_size_v_og]
         return out if not return_softmax else (out, softmax_lse, S_dmask)
 
     @staticmethod
@@ -1304,6 +1318,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 dv = _single_key_dv(dout.transpose(1, 2), v.transpose(1, 2), softmax_lse).transpose(1, 2)
             else:
                 dv = _single_key_dv(dout, v, softmax_lse)
+            dv = dv[..., :ctx.v_headdim]
             return (torch.zeros_like(q[..., :ctx.qk_headdim]), torch.zeros_like(k[..., :ctx.qk_headdim]), dv) + (None,) * 11
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _wrapped_flash_attn_backward(
@@ -1370,10 +1385,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             cu_seqlens_k=cu_seqlens_k.clamp(max= k.shape[0])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        if(q.shape[0]==cu_seqlens_q.shape[0]-1) and torch.all(torch.diff(cu_seqlens_q) == 1).item():
-            max_seqlen_q=1
-        if(k.shape[0]==cu_seqlens_k.shape[0]-1) and torch.all(torch.diff(cu_seqlens_k) == 1).item():
-            max_seqlen_k=1
+        # Unset lengths use a shape-only upper bound, including singleton batches.
+        # Reading GPU offsets with .item() would prevent CUDA Graph capture.
+        if max_seqlen_q is None or max_seqlen_q == 0:
+            max_seqlen_q = q.shape[0]
+        if max_seqlen_k is None or max_seqlen_k == 0:
+            max_seqlen_k = k.shape[0]
         ctx.single_key = (
             max_seqlen_k == 1 and k.size(0) > 0 and q.dtype == torch.float16 and dropout_p == 0
             and s_aux is None and block_table is None and q_descale is k_descale is v_descale is None
@@ -1987,14 +2004,29 @@ def flash_attn_with_mask_func(
         >>> out = flash_attn_with_mask_func(q, k, v, attn_mask)
     """
     _check_softcap(softcap)
-    # Kernel expects bool mask. Convert non-bool:
-    # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
-    # - Float: 0 -> True (attend), -inf -> False (mask out).
-    if attn_mask.dtype != torch.bool:
-        if attn_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
-            attn_mask = (attn_mask != 0)
+    if bias is not None:
+        # The additive-mask+bias kernel expects the mask and bias in the
+        # Q/K/V dtype. Preserve additive float masks; convert boolean/integer
+        # masks to the equivalent 0 / -inf additive representation.
+        integer_mask = attn_mask.dtype in (
+            torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64
+        )
+        if attn_mask.dtype == torch.bool or integer_mask:
+            mask_bool = attn_mask if attn_mask.dtype == torch.bool else (attn_mask != 0)
+            zero = torch.zeros((), dtype=q.dtype, device=q.device)
+            neg_inf = torch.full((), float("-inf"), dtype=q.dtype, device=q.device)
+            attn_mask = torch.where(mask_bool, zero, neg_inf)
         else:
-            attn_mask = (attn_mask == 0)
+            attn_mask = attn_mask.to(dtype=q.dtype)
+    else:
+        # Kernel expects bool mask. Convert non-bool:
+        # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
+        # - Float: 0 -> True (attend), -inf -> False (mask out).
+        if attn_mask.dtype != torch.bool:
+            if attn_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+                attn_mask = (attn_mask != 0)
+            else:
+                attn_mask = (attn_mask == 0)
     return FlashAttnAttnmaskFunc.apply(
         q,
         k,

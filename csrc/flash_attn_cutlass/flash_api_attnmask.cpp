@@ -61,6 +61,9 @@ void set_params_fprop(Flash_fwd_params &params,
 
 void set_params_alibi(Flash_fwd_params &params, c10::optional<at::Tensor> &alibi_slopes_, int batch_size, int num_heads);
 
+void set_bwd_rng_state(Flash_bwd_params &params, const c10::optional<at::Tensor> &rng_state,
+                       const at::Tensor &q, bool is_dropout);
+
 void set_params_dgrad(Flash_bwd_params &params,
                       const size_t b,
                       const size_t seqlen_q,
@@ -254,7 +257,12 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
         CHECK_SHAPE(attn_mask, batch_size, num_heads, seqlen_q, seqlen_k);
     }
 
+    TORCH_CHECK(!s_aux_.has_value(),
+                "attnmask does not support s_aux because its kernels do not apply attention sinks");
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+
+    TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
+                "attnmask does not support sliding-window local attention");
 
     // Backward correctness requires masked_value = -inf so that P=0 at masked positions
     TORCH_CHECK(std::isinf(masked_value) && masked_value < 0,
@@ -363,8 +371,8 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
     auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
 
     at::Tensor p;
-    if (return_softmax&&p_dropout>0.0f) {
-        // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+    if (return_softmax) {
+        TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
     }
     else {
@@ -426,7 +434,7 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
         params.s_aux_ptr = nullptr;
     }
 
-    if (seqlen_k > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (use_additive_mask_bias) {
             if (use_attn_bias_only) {
@@ -531,7 +539,12 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     // Validate mask shape: [b, h, max_seqlen_q, max_seqlen_k]
     CHECK_SHAPE(attn_mask, batch_size, num_heads, max_seqlen_q, max_seqlen_k);
 
+    TORCH_CHECK(!s_aux_.has_value(),
+                "attnmask does not support s_aux because its kernels do not apply attention sinks");
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+
+    TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
+                "attnmask does not support sliding-window local attention");
 
     // Backward correctness requires masked_value = -inf so that P=0 at masked positions
     TORCH_CHECK(std::isinf(masked_value) && masked_value < 0,
@@ -598,8 +611,8 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     auto softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(at::kFloat));
 
     at::Tensor p;
-    if (return_softmax&&p_dropout>0.0f) {
-        // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+    if (return_softmax) {
+        TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
     }
     else {
@@ -670,12 +683,13 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
         params.s_aux_ptr = nullptr;
     }
 
-    if (max_seqlen_k > 0) {
+    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         run_mha_fwd_attnmask(params, stream);
     } else {
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
+        if (return_softmax && !zero_tensors) { p.zero_(); }
     }
 
     at::Tensor out_padded = out;
@@ -989,26 +1003,13 @@ mha_bwd_attnmask(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads x
                               head_size_value_rounded);
     params.dq_accum_split_stride = 0;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if (rng_state.has_value()) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if (is_dropout) {
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         run_mha_bwd_attnmask(params, stream);
     } else {
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
@@ -1248,26 +1249,13 @@ mha_varlen_bwd_attnmask(const at::Tensor &dout,   // total_q x num_heads x head_
     params.dq_accum_split_stride = 0;
     params.total_q = total_q;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if (rng_state.has_value()) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if (is_dropout) {
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0) {
+    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         run_mha_bwd_attnmask(params, stream);
     } else {
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();

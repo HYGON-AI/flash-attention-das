@@ -88,6 +88,7 @@ at::Tensor fused_zero_copy(
     auto dst = at::empty(
         {B, H, mask_seqlen_q_padded, mask_seqlen_k_padded},
         attn_mask.options().dtype(at::kBool)).contiguous();
+    if (dst.numel() == 0) return dst;
 
     const int padded_k_vec = mask_seqlen_k_padded / VEC;
 

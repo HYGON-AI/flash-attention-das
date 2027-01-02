@@ -87,10 +87,9 @@ void run_flash_bwd_attnmask_prefetch(Flash_bwd_params_attnmask &params, cudaStre
 
     BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
         EVENK_SWITCH(is_even_K, IsEvenKConst, [&] {
-            LOCAL_SWITCH((params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal, Is_local, [&] {
+            LOCAL_SWITCH(false, Is_local, [&] {
                 ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
                     SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                        constexpr bool Is_local = false;
                         BOOL_SWITCH(is_even_MN_trans, IsEvenMNTransConst, [&] {
                             // Launch dK/dV kernel
                             auto kernel_dkdv = &flash_bwd_dk_dv_attnmask_kernel<
@@ -154,10 +153,9 @@ void run_flash_bwd_attnmask_seqk_parallel_trans(Flash_bwd_params_attnmask &param
     BOOL_SWITCH(is_even_MN_trans, IsEvenMNTransConst, [&] {
         BOOL_SWITCH(is_even_MN, IsEvenMNConst, [&] {
             EVENK_SWITCH(is_even_K, IsEvenKConst, [&] {
-                LOCAL_SWITCH((params.window_size_left >= 0 || params.window_size_right >= 0) && !params.is_causal, Is_local, [&] {
+                LOCAL_SWITCH(false, Is_local, [&] {
                     ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
                         SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                            constexpr bool Is_local = false;
                             // Launch dK/dV kernel
                             auto kernel_dkdv = &flash_bwd_dk_dv_attnmask_kernel<
                                 Kernel_trans_traits, 

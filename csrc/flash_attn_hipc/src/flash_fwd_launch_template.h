@@ -1062,10 +1062,9 @@ void run_mha_fwd_attnmask_portable_(Flash_fwd_params_attnmask &params, hipStream
     dim3 grid(num_m_block, params.h, params.b);
 
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
-    const bool is_swa = (params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal;
+    const bool is_swa = false;
 
     constexpr bool IsDropout=false;
     BOOL_SWITCH(is_even_MN, IsEvenMN, [&] {
@@ -1116,10 +1115,9 @@ void run_mha_fwd_attnmask_gfx936_(Flash_fwd_params_attnmask &params, hipStream_t
     }
 
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
-    const bool is_swa = (params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal;
+    const bool is_swa = false;
 
     constexpr bool IsDropout=false;
     BOOL_SWITCH(is_even_MN, IsEvenMN, [&] {
@@ -1176,7 +1174,7 @@ void run_mha_fwd_attnmask_gfx938_(Flash_fwd_params_attnmask &params, hipStream_t
     auto& instance = DeviceProperties<Kernel_traits, FAFUNC::FORWARD, true/*MLS_Enabled*/>::GetInstance();
     params.cu_count = instance.cu_count;
     size_t smem_size = instance.lds_size;
-    const bool is_swa = ((params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal);
+    const bool is_swa = false;
 
     int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;
     dim3 grid(num_m_block, params.h, params.b);
@@ -1186,7 +1184,6 @@ void run_mha_fwd_attnmask_gfx938_(Flash_fwd_params_attnmask &params, hipStream_t
 
     const bool is_varlen = params.cu_seqlens_q != nullptr && params.cu_seqlens_k != nullptr;
     const bool is_even_MN = !is_varlen && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
     const bool needs_extra_mask = !is_even_MN && (!is_varlen || params.cu_seqlens_q != params.cu_seqlens_k);
@@ -1226,7 +1223,7 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
             if constexpr (Headdim == 32 && Use_additive_mask && Use_attn_bias && !Use_mask && !Is_causal) {
                 if (params.seqlen_q == 49 && params.seqlen_k == 49 && params.layout == 1 &&
                     params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr &&
-                    params.p_dropout == 0.f && params.p_ptr == nullptr &&
+                    params.p_dropout == 1.f && params.p_ptr == nullptr &&
                     params.alibi_slopes_ptr == nullptr && params.s_aux_ptr == nullptr &&
                     params.softcap == 0.f && params.window_size_left < 0 &&
                     params.window_size_right < 0) {
@@ -1244,7 +1241,7 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
                         // A 64-row tile increases parallelism on small inference grids.
                         const uint64_t row_ctas = static_cast<uint64_t>(params.b) * params.h *
                             ((params.seqlen_q + 127) / 128);
-                        if (row_ctas <= 64 && params.p_dropout == 0.f &&
+                        if (row_ctas <= 64 && params.p_dropout == 1.f &&
                             params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr) {
                             run_mha_fwd_attnmask_portable_<T, Headdim, HeaddimV, Is_causal,
                                 Use_mask, Use_additive_mask, Use_attn_bias, 16>(params, stream);
@@ -1255,7 +1252,9 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
                     return;
                 }
             }
-        } else if (arch_id >= 938) {
+        } else if (arch_id >= 938 &&
+                   (params.cu_seqlens_q != nullptr) == (params.cu_seqlens_k != nullptr)) {
+            // SimplifyBlockInfo reads both offsets. Use the portable path for one-sided varlen.
             // Avoid instantiating the gfx938 launcher for D<128.
             if constexpr (Headdim >= 128) {
                 run_mha_fwd_attnmask_gfx938_<T, Headdim, HeaddimV, Is_causal, Use_mask, Use_additive_mask, Use_attn_bias>(params, stream);
@@ -1287,8 +1286,10 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
 // Resolve mask flags from params; only D32 instantiates bias/additive modes.
 template<typename T, int Headdim, int HeaddimV, bool Is_causal>
 void run_mha_fwd_attnmask_mode_(Flash_fwd_params_attnmask &params, hipStream_t stream) {
+    // Zero-width masks may have a null data pointer. The empty-K epilogue
+    // runs before any mask, bias or Q/K/V loads in every specialization.
+    const bool use_mask = params.mask_ptr != nullptr || params.seqlen_k == 0;
     if constexpr (Headdim <= 32) {
-        const bool use_mask = params.mask_ptr != nullptr;
         const bool use_additive_mask = params.additive_mask_ptr != nullptr;
         const bool use_attn_bias = params.attn_bias_ptr != nullptr;
         if (use_additive_mask && use_attn_bias) {
@@ -1302,7 +1303,6 @@ void run_mha_fwd_attnmask_mode_(Flash_fwd_params_attnmask &params, hipStream_t s
             std::abort();
         }
     } else {
-        const bool use_mask = params.mask_ptr != nullptr;
         if (use_mask) {
             run_mha_fwd_attnmask_impl_<T, Headdim, HeaddimV, Is_causal, true, false, false>(params, stream);
         } else {

@@ -88,6 +88,7 @@ void run_mha_fwd(Flash_fwd_params &params, hipStream_t stream, bool force_split_
         }
     }
     else if (params.attn_mask != nullptr) {
+        if (params.b == 0 || params.seqlen_q == 0) return;
         // Legacy prefix mask: FP16 D64/D128; HEADDIM_128_ONLY excludes D64.
         // Use attnmask for per-element masks.
         const bool d_supported =
@@ -280,9 +281,22 @@ inline void attnmask_require(bool cond, const char* msg) {
     }
 }
 
-// Check dispatch constraints; callers validate tensor shapes and strides.
-inline void attnmask_check_common(Flash_fwd_params_attnmask &params) {
+// Empty Q has no output rows. Empty K still needs the O/LSE epilogue.
+inline bool attnmask_prepare(Flash_fwd_params_attnmask &params) {
+    attnmask_require(params.b >= 0 && params.seqlen_q >= 0 && params.seqlen_k >= 0,
+                     "attnmask requires nonnegative batch and sequence lengths");
     attnmask_require(!params.is_e4m3 && !params.is_e5m2, "attnmask only supports fp16/bf16");
+    // All HIPC attn-mask kernels are instantiated without dropout and do not
+    // produce a P buffer. Keep the C interface from silently changing either
+    // request into a different operation.
+    attnmask_require(params.p_dropout == 1.f, "attnmask does not support dropout");
+    attnmask_require(params.p_ptr == nullptr, "attnmask does not support return_softmax");
+    // Accept both raw causal windows and the normalized form from set_params_fprop.
+    const bool causal_window = params.is_causal && params.window_size_right == 0 &&
+        (params.window_size_left < 0 || params.window_size_left >= params.seqlen_k);
+    attnmask_require((params.window_size_left < 0 && params.window_size_right < 0) || causal_window,
+                     "attnmask does not support sliding-window local attention");
+    if (params.b == 0 || params.seqlen_q == 0) return false;
     if (params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr) {
         params.is_seqlens_k_cumulative = true;
     }
@@ -295,16 +309,17 @@ inline void attnmask_check_common(Flash_fwd_params_attnmask &params) {
     if (params.window_size_right >= params.seqlen_k) {
         params.window_size_right = -1;
     }
+    return true;
 }
 
 inline void attnmask_check_bias(const Flash_fwd_params_attnmask &params) {
-    attnmask_require(params.attn_bias_ptr != nullptr, "attnmask bias requires attn_bias_ptr");
+    attnmask_require(params.seqlen_k == 0 || params.attn_bias_ptr != nullptr, "attnmask bias requires attn_bias_ptr");
     attnmask_require(params.d == 32, "attnmask bias only supports headdim=32");
 }
 
 inline void attnmask_check_additive(const Flash_fwd_params_attnmask &params) {
-    attnmask_require(params.additive_mask_ptr != nullptr, "attnmask additive requires additive_mask_ptr");
-    attnmask_require(params.attn_bias_ptr != nullptr, "attnmask additive requires attn_bias_ptr");
+    attnmask_require(params.seqlen_k == 0 || params.additive_mask_ptr != nullptr, "attnmask additive requires additive_mask_ptr");
+    attnmask_require(params.seqlen_k == 0 || params.attn_bias_ptr != nullptr, "attnmask additive requires attn_bias_ptr");
     attnmask_require(params.num_windows > 0, "attnmask additive requires num_windows > 0");
     attnmask_require(params.d == 32, "attnmask additive only supports headdim=32");
 }
@@ -321,7 +336,7 @@ static bool attnmask_try_strided(Flash_fwd_params_attnmask& params,
     if (!use_additive && params.additive_mask_ptr != nullptr) return false;
     const int arch_id = attnmask_arch_id();
     if ((arch_id != 936 && arch_id != 938) || params.d != 32 || params.layout != 1 ||
-        params.is_causal || params.p_dropout != 0.f || params.p_ptr != nullptr ||
+        params.is_causal || params.p_dropout != 1.f || params.p_ptr != nullptr ||
         params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr ||
         params.alibi_slopes_ptr != nullptr || params.s_aux_ptr != nullptr ||
         params.softcap != 0.f || params.window_size_left >= 0 || params.window_size_right >= 0 ||
@@ -355,8 +370,8 @@ static bool attnmask_try_strided(Flash_fwd_params_attnmask& params,
 
 void run_mha_fwd_attnmask(Flash_fwd_params_attnmask &params, hipStream_t stream) {
 #if defined(BUILD_FA_FWD) && !defined(FLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
-    attnmask_check_common(params);
-    attnmask_require(params.mask_ptr != nullptr, "attnmask requires mask_ptr");
+    if (!attnmask_prepare(params)) return;
+    attnmask_require(params.seqlen_k == 0 || params.mask_ptr != nullptr, "attnmask requires mask_ptr");
     attnmask_require(params.d == 32 || params.d == 64 || params.d == 128,
                      "attnmask only supports headdim=32/64/128");
 
@@ -377,7 +392,7 @@ void run_mha_fwd_attnmask(Flash_fwd_params_attnmask &params, hipStream_t stream)
 
 void run_mha_fwd_attnmask_bias(Flash_fwd_params_attnmask &params, hipStream_t stream) {
 #if defined(BUILD_FA_FWD) && !defined(FLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
-    attnmask_check_common(params);
+    if (!attnmask_prepare(params)) return;
     attnmask_check_bias(params);
     if (attnmask_try_strided(params, stream, false)) return;
 
@@ -392,10 +407,10 @@ void run_mha_fwd_attnmask_bias(Flash_fwd_params_attnmask &params, hipStream_t st
 
 void run_mha_fwd_attnmask_bias_144(Flash_fwd_params_attnmask &params, hipStream_t stream) {
 #if defined(BUILD_FA_FWD) && !defined(FLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
-    attnmask_check_common(params);
-    attnmask_check_bias(params);
     attnmask_require(params.seqlen_q == 144 && params.seqlen_k == 144,
                      "attnmask bias_144 requires seqlen_q == seqlen_k == 144");
+    if (!attnmask_prepare(params)) return;
+    attnmask_check_bias(params);
     attnmask_require(!params.is_causal, "attnmask bias_144 only supports non-causal attention");
 
     FP16_SWITCH(!params.is_bf16, [&] {
@@ -409,7 +424,7 @@ void run_mha_fwd_attnmask_bias_144(Flash_fwd_params_attnmask &params, hipStream_
 
 void run_mha_fwd_attnmask_additive(Flash_fwd_params_attnmask &params, hipStream_t stream) {
 #if defined(BUILD_FA_FWD) && !defined(FLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
-    attnmask_check_common(params);
+    if (!attnmask_prepare(params)) return;
     attnmask_check_additive(params);
     if (attnmask_try_strided(params, stream, true)) return;
 
@@ -424,10 +439,10 @@ void run_mha_fwd_attnmask_additive(Flash_fwd_params_attnmask &params, hipStream_
 
 void run_mha_fwd_attnmask_additive_144(Flash_fwd_params_attnmask &params, hipStream_t stream) {
 #if defined(BUILD_FA_FWD) && !defined(FLASH_ATTN_HDIM16_C_INTERFACE_ONLY)
-    attnmask_check_common(params);
-    attnmask_check_additive(params);
     attnmask_require(params.seqlen_q == 144 && params.seqlen_k == 144,
                      "attnmask additive_144 requires seqlen_q == seqlen_k == 144");
+    if (!attnmask_prepare(params)) return;
+    attnmask_check_additive(params);
     attnmask_require(!params.is_causal,
                      "attnmask additive_144 only supports non-causal attention");
 

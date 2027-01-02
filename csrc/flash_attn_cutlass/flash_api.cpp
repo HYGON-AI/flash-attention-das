@@ -522,6 +522,7 @@ static inline bool can_use_hg_varlen_bwd(
 #endif
 
 enum class VarlenBwdBackend {
+    Empty,
     Cutlass,
     Hg16,
     Hg,
@@ -546,6 +547,11 @@ static VarlenBwdBackend select_varlen_bwd_backend(
     if (is_causal) { window_size_right = 0; }
     if (window_size_left >= max_seqlen_k) { window_size_left = -1; }
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
+
+    // Empty inputs use the CUTLASS buffer layout without launching a kernel.
+    if (max_seqlen_q <= 0 || max_seqlen_k <= 0 || total_q <= 0 || total_k <= 0) {
+        return VarlenBwdBackend::Empty;
+    }
 
 #ifdef HAS_HG_DISPATCH
     if (head_size == 16 && head_size_value == 16 && is_hg_hdim16_arch()) {
@@ -580,6 +586,7 @@ static std::vector<c10::SymInt> varlen_bwd_softmax_shape(
         const c10::SymInt total_q,
         const c10::SymInt max_seqlen_q) {
     switch (backend) {
+        case VarlenBwdBackend::Empty:
         case VarlenBwdBackend::Cutlass:
             return {num_heads, total_q + 128 * batch_size};
         case VarlenBwdBackend::Hg16:
@@ -810,6 +817,20 @@ void set_params_fprop(Flash_fwd_params &params,
 
     params.unpadded_lse = unpadded_lse;
     params.seqlenq_ngroups_swapped = seqlenq_ngroups_swapped;
+}
+
+void set_bwd_rng_state(Flash_bwd_params &params, const c10::optional<at::Tensor> &rng_state,
+                       const at::Tensor &q, bool is_dropout) {
+    // Backward must replay the forward dropout mask using the saved seed and offset.
+    if (is_dropout) {
+        TORCH_CHECK(rng_state.has_value() && rng_state->defined() &&
+                    rng_state->device() == q.device() && rng_state->scalar_type() == at::kLong &&
+                    rng_state->is_contiguous() && rng_state->numel() == 2,
+                    "Dropout backward requires the forward rng_state (two contiguous int64 values on the query device)");
+    }
+    if (rng_state.has_value() && rng_state->defined()) {
+        params.rng_state = reinterpret_cast<uint64_t *>(rng_state->data_ptr());
+    }
 }
 
 void set_params_dgrad(Flash_bwd_params &params,
@@ -1141,8 +1162,8 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
     auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
     at::Tensor p;
     // Only return softmax if there's dropout to reduce compilation time
-    if (return_softmax&&p_dropout>0.0f) {
-        // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+    if (return_softmax) {
+        TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
     }
     else {
@@ -1203,7 +1224,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
         params.s_aux_ptr = nullptr;
     }
 
-    if (seqlen_k > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (!is_mla) {
             params.needs_backward = needs_backward;
@@ -1212,7 +1233,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
             run_mha_fwd_mla(params, stream);
         }
     } else {
-        // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+        // Empty Q has no rows. With empty K every query is fully masked.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
@@ -1320,7 +1341,11 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
 
     void *cu_seqlens_q_d = cu_seqlens_q.data_ptr();
 
-    const bool use_varlen_tiny_dim64 = can_use_varlen_tiny_dim64_fwd(
+    const int total_q = q.sizes()[0];
+    const bool empty_varlen = max_seqlen_q <= 0 || max_seqlen_k <= 0 ||
+            total_q <= 0 || (!paged_KV && k.size(0) <= 0);
+
+    const bool use_varlen_tiny_dim64 = !empty_varlen && can_use_varlen_tiny_dim64_fwd(
             q, k, v, out_, q.scalar_type(), head_size_og, head_size_value, num_heads, num_heads_k,
             paged_KV, is_causal, max_seqlen_q, max_seqlen_k, window_size_left, window_size_right,
             p_dropout, softcap, return_softmax, seqused_k, leftpad_k_, alibi_slopes_,
@@ -1333,7 +1358,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     if (hg_window_size_left >= max_seqlen_k) { hg_window_size_left = -1; }
     if (hg_window_size_right >= max_seqlen_k) { hg_window_size_right = -1; }
     if (hg_is_causal) { hg_window_size_right = 0; }
-    if (use_hg_hdim16_fwd(q, max_seqlen_q, max_seqlen_k, hg_is_causal)) {
+    if (!empty_varlen && use_hg_hdim16_fwd(q, max_seqlen_q, max_seqlen_k, hg_is_causal)) {
         TORCH_CHECK(
             can_use_hg_hdim16_varlen_fwd(
                 q.scalar_type(), head_size_og, head_size_value, p_dropout,
@@ -1352,7 +1377,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
             return_softmax, gen_, q_descale_, k_descale_, v_descale_, true, s_aux_);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
-    if (can_use_hg_prefix_fwd(
+    if (!empty_varlen && can_use_hg_prefix_fwd(
             q.scalar_type(), paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
             q_descale_, k_descale_, v_descale_, s_aux_, softcap,
             p_dropout, head_size_og, head_size_value, max_seqlen_q, max_seqlen_k,
@@ -1389,7 +1414,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
                 true /*is_bf16_output*/);
         return make_hg_varlen_fwd_result(std::move(hg_result));
     }
-    if (can_use_hg_d32_varlen_fwd(
+    if (!empty_varlen && can_use_hg_d32_varlen_fwd(
             q, k, v, max_seqlen_q, max_seqlen_k, hg_is_causal,
             hg_window_size_left, hg_window_size_right, p_dropout, softcap,
             return_softmax, paged_KV, seqused_k, leftpad_k_, alibi_slopes_,
@@ -1426,7 +1451,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
             && !alibi_slopes_.has_value()
             && p_dropout == 0.f && softcap == 0.f && !return_softmax
             && max_seqlen_k > 0 && is_causal && window_size_left < 0;
-    if (!use_varlen_tiny_dim64
+    if (!empty_varlen && !use_varlen_tiny_dim64
             && (use_hg_b16_d192_varlen
                 || use_hg_fp8_d192_varlen || use_hg_fp8_d192_d128_varlen)) {
         const bool hg_call_is_causal =  is_causal;
@@ -1468,8 +1493,6 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         return hg_result;
     }
 #endif
-
-    const int total_q = q.sizes()[0];
 
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size_og <= 512, "FlashAttention forward only supports head dimension at most 512");
@@ -1574,8 +1597,8 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
     auto softmax_lse = torch::empty({num_heads, total_q}, opts.dtype(at::kFloat));
     at::Tensor p;
     // Only return softmax if there's dropout to reduce compilation time
-    if (return_softmax&&p_dropout>0.0f) {
-        // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+    if (return_softmax) {
+        TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
     }
     else {
@@ -1705,7 +1728,7 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         params.s_aux_ptr = nullptr;
     }
 
-    if (max_seqlen_k > 0) {
+    if (!empty_varlen) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         params.needs_backward = needs_backward;
         if (!is_mla)
@@ -1713,9 +1736,10 @@ mha_varlen_fwd_impl(at::Tensor &q,  // total_q x num_heads x head_size, total_q 
         else
             run_mha_fwd_mla(params, stream, paged_KV);
     } else {
-        // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+        // Positive max lengths can give P storage even when Q or K has no tokens.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
+        if (return_softmax && !zero_tensors) { p.zero_(); }
     }
 
     at::Tensor out_padded = out;
@@ -2044,28 +2068,12 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
 
     auto launch = &run_mha_bwd;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if ( rng_state.has_value() ) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if( is_dropout ) {
-        // See Note [Acquire lock when using random generators]
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
-    if (seqlen_q > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         launch(params, stream);
     } else {
-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
@@ -2353,29 +2361,14 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
 
     auto launch = &run_mha_bwd;
 
-    auto gen = at::get_generator_or_default<at::CUDAGeneratorImpl>(
-        gen_, at::cuda::detail::getDefaultCUDAGenerator());
-
-    // We use a custom RNG that increases the offset by batch_size * nheads * 32.
-    int64_t counter_offset = params.b * params.h * 32;
-
-    if ( rng_state.has_value() ) {
-        params.rng_state = reinterpret_cast<uint64_t*>(rng_state.value().data_ptr());
-    } else if( is_dropout ) {
-        // See Note [Acquire lock when using random generators]
-        std::lock_guard<std::mutex> lock(gen->mutex_);
-        params.philox_args = gen->philox_cuda_state(counter_offset);
-        auto seeds = at::cuda::philox::unpack(params.philox_args);
-        params.rng_state[0] = std::get<0>(seeds);
-        params.rng_state[1] = std::get<1>(seeds);
-    }
-
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (max_seqlen_q > 0) {
+    if (backend != VarlenBwdBackend::Empty) {
+        set_bwd_rng_state(params, rng_state, q, is_dropout);
         launch(params, stream);
     } else {
-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
+        // Empty Q/K or zero max lengths: return zero gradients without launching.
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
@@ -2544,8 +2537,8 @@ mha_fwd_padding_mask(at::Tensor &q,         // batch_size x seqlen_q x num_heads
     auto softmax_lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
     at::Tensor p;
     // Only return softmax if there's dropout to reduce compilation time
-    if (return_softmax&&p_dropout>0.0f) {
-        // TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
+    if (return_softmax) {
+        TORCH_CHECK(p_dropout > 0.0f, "return_softmax is only supported when p_dropout > 0.0");
         p = torch::empty({batch_size, num_heads, seqlen_q_rounded, seqlen_k_rounded}, opts);
     }
     else {

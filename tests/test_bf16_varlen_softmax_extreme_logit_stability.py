@@ -148,27 +148,35 @@ SIZE_KEYS = (0, 1, 64, 384, 768, 1536, 3072)
 
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("seq_len", [8191, 8192, 8193, 19418])
-@pytest.mark.parametrize("delta", [-1, 0, 1])
-def test_bf16_varlen_softmax_fixed_shift_threshold(head_dim, seq_len, delta):
-    """Check both sides of the BF16 fixed-shift score threshold.
-
-    The threshold is approximately 88 in scaled-logit space.  Testing the
-    neighbouring representable keys catches host/device guard mismatches and
-    stale workspace flags without relying on one allocator history.
-    """
+@pytest.mark.parametrize("peak", [87.5, 88.0, 88.5])
+def test_bf16_varlen_softmax_fixed_shift_threshold(head_dim, seq_len, peak):
+    """Check adjacent BF16 scores around the kernel's base-2 limit of 88."""
     torch, attention = _cuda_varlen()
     device = torch.device("cuda:0")
-    key = int(round(88.0 * math.sqrt(head_dim))) + delta
+    # The kernel compares QK * softmax_scale * log2(e) to 88. With ln(2)
+    # as the scale, each exactly representable key is its own base-2 score.
+    scale = math.log(2.0)
     with torch.no_grad():
-        assert probe(
-            f"threshold d={head_dim} s={seq_len} k={key}",
-            key,
-            device,
-            torch,
-            attention,
-            seq_len=seq_len,
-            head_dim=head_dim,
+        q = torch.zeros((seq_len, 1, head_dim), device=device, dtype=torch.bfloat16)
+        k = torch.zeros_like(q)
+        v = torch.zeros_like(q)
+        q[:, 0, 0] = 1
+        k[0, 0, 0] = peak
+        k[-1, 0, 0] = peak - 1
+        v[0] = 1
+        cu = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
+        output, lse, _ = attention(
+            q, k, v, cu, cu, seq_len, seq_len,
+            dropout_p=0.0, softmax_scale=scale, causal=False, return_attn_probs=True,
         )
+        # The first and last keys compete across tiles. Only the first
+        # contributes to O, so a missing peak changes both O and LSE.
+        assert k[0, 0, 0].item() == peak
+        mass = 1.0 + 0.5 + (seq_len - 2) * 2.0 ** (-peak)
+        expected_lse = peak * scale + math.log(mass)
+        assert output.shape == q.shape and lse.numel() >= seq_len
+        assert (output.float() - 1.0 / mass).abs().amax().item() <= 2 ** -7
+        assert (lse.reshape(-1)[:seq_len].float() - expected_lse).abs().amax().item() <= 0.1
 
 
 def _cuda_varlen():
