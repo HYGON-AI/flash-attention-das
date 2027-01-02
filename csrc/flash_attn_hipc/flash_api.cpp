@@ -1340,6 +1340,7 @@ std::vector<at::Tensor> varlen_fwd(
     const auto query_size   = q.sizes();
     const auto k_size       = k.sizes();
     const auto v_size       = v.sizes();
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Varlen Q and K head counts must be positive");
     const int head_size_og  = use_bshd_layout ? query_size[2]: query_size[1];
     const int head_size_value = use_bshd_layout ? v_size[2]: v_size[1]; //TODO:FBH
     const int total_q       = use_bshd_layout ? query_size[0] * query_size[1] / num_heads: query_size[0] / num_heads; // cu_seqlens_q[-1].item<int>();
@@ -1553,7 +1554,12 @@ std::vector<at::Tensor> varlen_fwd(
     }
 
     const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    run_mha_fwd(params, stream);
+    if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
+        run_mha_fwd(params, stream);
+    } else {
+        out.zero_();
+        softmax_lse.fill_(std::numeric_limits<float>::infinity());
+    }
 
     if (fa_debug != nullptr && std::strcmp(fa_debug, "dropout") == 0 && p_dropout > 0) {
         HIP_CHECK(hipDeviceSynchronize());
@@ -1673,6 +1679,18 @@ at::Tensor varlen_fwd_bshd_infer(
 
 
 
+// Packed BHSD flattens tokens and heads into one axis. An empty axis
+// does not encode the number of heads needed for LSE and dropout.
+static int packed_bhsd_num_heads(const at::Tensor &tensor, int total, const char *name) {
+    TORCH_CHECK(total > 0, "BHSD varlen requires a positive total ", name, " length");
+    TORCH_CHECK(tensor.dim() == 2 && tensor.size(1) > 0,
+                name, " must have shape (total_tokens * num_heads, head_dim) with positive head_dim");
+    TORCH_CHECK(tensor.size(0) > 0 && tensor.size(0) % total == 0,
+                name, " rows must be a positive multiple of its total sequence length");
+    TORCH_CHECK(tensor.numel() <= std::numeric_limits<int>::max(), name, " must fit in 32-bit indexing");
+    return tensor.size(0) / total;
+}
+
 std::vector<at::Tensor> varlen_fwd_bhsd(
         const at::Tensor &q,
         const at::Tensor &k,
@@ -1716,28 +1734,26 @@ std::vector<at::Tensor> varlen_fwd_bhsd(
     CHECK_CONTIGUOUS(cu_seqlens_q);
     CHECK_CONTIGUOUS(cu_seqlens_k);
 
-    const auto sizes = q.sizes();
-    const int total_q_heads = q.numel() / sizes[1];
-    const int total_q       = cu_seqlens_q[-1].item<int>();
-    const int batch_size    = cu_seqlens_q.numel() - 1;
-    const int num_heads     = total_q_heads / total_q;
-    const int head_size_og  = sizes[1];
-    const int head_size_value = v.size(1);
-    const int total_k_heads = k.numel() / k.size(1);
-    const int total_k       = cu_seqlens_k[-1].item<int>();
-    const int num_heads_k   = total_k_heads / total_k;
+    const int batch_size = cu_seqlens_q.numel() - 1;
     TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
+    CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+    const int total_q = cu_seqlens_q[-1].item<int>();
+    const int total_k = cu_seqlens_k[-1].item<int>();
+    const int num_heads = packed_bhsd_num_heads(q, total_q, "Q");
+    const int num_heads_k = packed_bhsd_num_heads(k, total_k, "K");
+    TORCH_CHECK(max_seqlen_q > 0 && max_seqlen_k > 0,
+                "Nonempty BHSD varlen inputs require positive maximum sequence lengths");
+    const int total_q_heads = q.size(0);
+    const int total_k_heads = k.size(0);
+    const int head_size_og = q.size(1);
+    const int head_size_value = v.size(1);
     TORCH_CHECK(head_size_og <= 256, "FlashAttention forward only supports head dimension at most 256");
     TORCH_CHECK(head_size_value <= 256, "FlashAttention forward only supports head dimension at most 256 for V");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK(int64_t(total_q_heads * head_size_og) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
-    TORCH_CHECK(int64_t(total_k_heads * head_size_og) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
 
-    CHECK_SHAPE(q, total_q_heads, head_size_og);
     CHECK_SHAPE(k, total_k_heads, head_size_og);
     CHECK_SHAPE(v, total_k_heads, head_size_og);
-    CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
-    CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
@@ -2686,6 +2702,7 @@ hg_varlen_bwd_bshd(const at::Tensor &dout,  // total_q_heads x head_size, total_
     TORCH_CHECK(head_size_value <= 256, "FlashAttention backward only supports head dimension at most 256");
 
 
+    TORCH_CHECK(num_heads > 0 && num_heads_k > 0, "Varlen Q and K head counts must be positive");
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
     TORCH_CHECK(int64_t(total_q * num_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
     TORCH_CHECK(int64_t(total_k * num_heads_k * head_size) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
@@ -2945,41 +2962,39 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     CHECK_CONTIGUOUS(cu_seqlens_q);
     CHECK_CONTIGUOUS(cu_seqlens_k);
 
-    const auto sizes = q.sizes();
-
-    const int total_q_heads = sizes[0];
-    const int total_q = cu_seqlens_q[-1].item<int>();
     const int batch_size = cu_seqlens_q.numel() - 1;
-    const int num_heads = total_q_heads / total_q;
-    const int head_size_value = v.size(-1);
-    const int head_size = sizes[1];
-    const int total_k_heads = k.size(0);
+    TORCH_CHECK(batch_size > 0, "batch size must be positive");
+    CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
+    CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
+    const int total_q = cu_seqlens_q[-1].item<int>();
     const int total_k = cu_seqlens_k[-1].item<int>();
 
-    // Match the official FA behavior: empty varlen inputs return zero gradients
-    // without deriving head counts or launching a kernel. Deriving num_heads_k
-    // from total_k before this guard divides by zero when K is empty.
+    // Empty gradients can be filled without inferring either packed head count.
     if (max_seqlen_q <= 0 || max_seqlen_k <= 0 || total_q <= 0 || total_k <= 0) {
-        at::Tensor dq = dq_.has_value() ? dq_.value() : torch::zeros_like(q);
-        at::Tensor dk = dk_.has_value() ? dk_.value() : torch::zeros_like(k);
-        at::Tensor dv = dv_.has_value() ? dv_.value() : torch::zeros_like(v);
+        at::Tensor dq = dq_.has_value() ? dq_.value() : torch::empty_like(q);
+        at::Tensor dk = dk_.has_value() ? dk_.value() : torch::empty_like(k);
+        at::Tensor dv = dv_.has_value() ? dv_.value() : torch::empty_like(v);
         dq.zero_();
         dk.zero_();
         dv.zero_();
         return {dq, dk, dv, torch::zeros_like(softmax_lse)};
     }
 
-    const int num_heads_k = total_k_heads / total_k;
+    const int num_heads = packed_bhsd_num_heads(q, total_q, "Q");
+    const int num_heads_k = packed_bhsd_num_heads(k, total_k, "K");
+    const int total_q_heads = q.size(0);
+    const int total_k_heads = k.size(0);
+    const int head_size = q.size(1);
+    const int head_size_value = v.size(-1);
+    CHECK_SHAPE(k, total_k_heads, head_size);
+    CHECK_SHAPE(v, total_k_heads, head_size_value);
     const int bwd_headdim_granularity = bwd_headdim_staging_granularity(head_size, head_size_value);
 
-    TORCH_CHECK(batch_size > 0, "batch size must be positive");
     TORCH_CHECK(head_size <= 256, "FlashAttention backward only supports head dimension at most 256");
     TORCH_CHECK(head_size_value <= 256, "FlashAttention backward only supports head dimension at most 256");
 
 
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-    TORCH_CHECK(int64_t(total_q_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of q must be smaller than the representation range of int");
-    TORCH_CHECK(int64_t(total_k_heads * head_size) < /*2^31*/int64_t(2147483648), "The data amount of k/v must be smaller than the representation range of int");
     auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, bwd_headdim_granularity);
     const int head_size_value_rounded = round_multiple(head_size_value, bwd_headdim_granularity);
@@ -2991,8 +3006,6 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     if (window_size_right >= max_seqlen_k) { window_size_right = -1; }
 
     CHECK_SHAPE(dout, total_q_heads, dout.size(-1));
-    CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
-    CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
     auto opts = q.options();
     at::Tensor q_padded, k_padded, v_padded, out_padded, dq_padded, dk_padded, dv_padded, dout_padded;
