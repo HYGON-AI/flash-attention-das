@@ -1152,7 +1152,7 @@ fwd_attn_mask(at::Tensor &q,
 
     // Faster to transpose q from (b, 1, (nheads_kv ngroups), d) to (b, ngroups, nheads_kv, d) in this case
     // H/t Daniel Haziza
-    const int seqlenq_ngroups_swapped = seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size_og % 8 == 0;
+    const int seqlenq_ngroups_swapped = seqlen_k > 0 && seqlen_q == 1 && num_heads > num_heads_k && window_size_left < 0 && window_size_right < 0 && p_dropout == 0.f && head_size_og % 8 == 0;
     if (seqlenq_ngroups_swapped) {
         const int ngroups = num_heads / num_heads_k;
         q = q.reshape({batch_size, num_heads_k, ngroups, head_size_og});
@@ -1247,7 +1247,11 @@ fwd_attn_mask(at::Tensor &q,
                      /*is_seqlens_k_cumulative*/false,
                      /*layout*/layout
                      );
-    params.attn_mask = attn_mask.data_ptr<int32_t>();
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        TORCH_CHECK(attn_mask.numel() > 0 && attn_mask.device() == q.device(),
+                    "fwd_attn_mask requires a prefix length on the query device");
+        params.attn_mask = attn_mask.data_ptr<int32_t>();
+    }
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
@@ -1259,7 +1263,12 @@ fwd_attn_mask(at::Tensor &q,
     }
 
     const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
-    run_mha_fwd(params, stream);
+    if (seqlen_q > 0 && seqlen_k > 0) {
+        run_mha_fwd(params, stream);
+    } else {
+        out.zero_();
+        softmax_lse.fill_(std::numeric_limits<float>::infinity());
+    }
 
     at::Tensor out_padded = out;
     if (head_size_og_value % 32 != 0) {

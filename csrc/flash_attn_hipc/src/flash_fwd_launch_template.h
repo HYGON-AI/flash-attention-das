@@ -1255,7 +1255,9 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
                     return;
                 }
             }
-        } else if (arch_id >= 938) {
+        } else if (arch_id >= 938 &&
+                   (params.cu_seqlens_q != nullptr) == (params.cu_seqlens_k != nullptr)) {
+            // SimplifyBlockInfo reads both offsets. Use the portable path for one-sided varlen.
             // Avoid instantiating the gfx938 launcher for D<128.
             if constexpr (Headdim >= 128) {
                 run_mha_fwd_attnmask_gfx938_<T, Headdim, HeaddimV, Is_causal, Use_mask, Use_additive_mask, Use_attn_bias>(params, stream);
@@ -1287,8 +1289,10 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
 // Resolve mask flags from params; only D32 instantiates bias/additive modes.
 template<typename T, int Headdim, int HeaddimV, bool Is_causal>
 void run_mha_fwd_attnmask_mode_(Flash_fwd_params_attnmask &params, hipStream_t stream) {
+    // Zero-width masks may have a null data pointer. The empty-K epilogue
+    // runs before any mask, bias or Q/K/V loads in every specialization.
+    const bool use_mask = params.mask_ptr != nullptr || params.seqlen_k == 0;
     if constexpr (Headdim <= 32) {
-        const bool use_mask = params.mask_ptr != nullptr;
         const bool use_additive_mask = params.additive_mask_ptr != nullptr;
         const bool use_attn_bias = params.attn_bias_ptr != nullptr;
         if (use_additive_mask && use_attn_bias) {
@@ -1302,7 +1306,6 @@ void run_mha_fwd_attnmask_mode_(Flash_fwd_params_attnmask &params, hipStream_t s
             std::abort();
         }
     } else {
-        const bool use_mask = params.mask_ptr != nullptr;
         if (use_mask) {
             run_mha_fwd_attnmask_impl_<T, Headdim, HeaddimV, Is_causal, true, false, false>(params, stream);
         } else {

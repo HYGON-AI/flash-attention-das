@@ -18,6 +18,27 @@
 
 namespace flash {
 
+// Use the normal output strides and preserve the sink contribution to LSE.
+template<int kBlockM, int kHeadDimV, typename Element, typename ElementAccum, typename Params>
+__forceinline__ __device__ void store_empty_k_rows(
+        const Params &params, int bidh, int headdim_split_id, int64_t row_offset_o,
+        int row_offset_lse, int seqlen_o_stride, int rows, int head_dim_limit) {
+    ElementAccum empty_lse = INFINITY;
+    if (params.s_aux_ptr != nullptr) {
+        const float sink_value = fwd_attention_sink_load(params.s_aux_ptr, params.s_aux_type, bidh);
+        if (sink_value != -INFINITY && sink_value == sink_value) {
+            empty_lse = sink_value;
+        }
+    }
+    Element *o_ptr = reinterpret_cast<Element *>(params.o_ptr) + row_offset_o;
+    ElementAccum *lse_ptr = params.softmax_lse_ptr != nullptr && headdim_split_id == 0
+        ? reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr) + row_offset_lse
+        : nullptr;
+    fwd_epilogue_store_empty_k<kBlockM, kHeadDimV, Element, ElementAccum>(
+        o_ptr, lse_ptr, seqlen_o_stride, rows,
+        head_dim_limit, empty_lse);
+}
+
 template<typename Kernel_traits, bool Is_training, bool Is_dropout, bool Is_causal, bool Is_local, bool Is_even_MN, bool Return_softmax, bool Has_alibi, int Layout, typename Params>
 // Legacy Q/K/V staging.
 inline __device__ void compute_attn_mha_1rowblock_legacy(const Params &params, const int bidb, const int __bidh, const int m_block, const int WARP_ID) {
@@ -423,20 +444,9 @@ inline __device__ void compute_attn_mha_1rowblock_gfx936(const Params &params, c
     fwd_prologue_compute_offset<Layout, kBlockM, kBlockN, kHeadDim, kHeadDimV, kHeadDimVOrigin, SplitD, Is_even_MN, false/*Is_PaddingMask*/, Params, decltype(binfo), decltype(row_offset_q)>(seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse, headdim_split_id, bidb, bidh, __bidh, m_block, n_block_min, binfo, params);
 
     if (binfo.actual_seqlen_k == 0) {
-        ElementAccum empty_lse = INFINITY;
-        if (params.s_aux_ptr != nullptr) {
-            const float sink_value = fwd_attention_sink_load(params.s_aux_ptr, params.s_aux_type, bidh);
-            if (sink_value != -INFINITY && sink_value == sink_value) {
-                empty_lse = sink_value;
-            }
-        }
-        Element *o_ptr = reinterpret_cast<Element *>(params.o_ptr) + row_offset_o;
-        ElementAccum *lse_ptr = params.softmax_lse_ptr != nullptr && headdim_split_id == 0
-            ? reinterpret_cast<ElementAccum *>(params.softmax_lse_ptr) + row_offset_lse
-            : nullptr;
-        fwd_epilogue_store_empty_k<kBlockM, kHeadDimV, Element, ElementAccum>(
-            o_ptr, lse_ptr, seqlen_o_stride, binfo.actual_seqlen_q - m_block * kBlockM,
-            params.d_value - headdim_split_id * kHeadDimV, empty_lse);
+        store_empty_k_rows<kBlockM, kHeadDimV, Element, ElementAccum>(
+            params, bidh, headdim_split_id, row_offset_o, row_offset_lse, seqlen_o_stride,
+            binfo.actual_seqlen_q - m_block * kBlockM, params.d_value - headdim_split_id * kHeadDimV);
         return;
     }
     #if 0
@@ -1847,10 +1857,10 @@ inline __device__ void compute_attn_mha_attn_mask_1rowblock(const Params &params
     const flash::BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
     int actual_seqlen_q = binfo.actual_seqlen_q;
     int actual_seqlen_k = binfo.actual_seqlen_k;
-    const int mask_actual_seqlen_k = std::max(0, std::min(params.attn_mask[0], actual_seqlen_k));
-
     // 判断任务边界
-    if (m_block * kBlockM >= actual_seqlen_q || actual_seqlen_k == 0) return;
+    if (m_block * kBlockM >= actual_seqlen_q) return;
+    const int mask_actual_seqlen_k = actual_seqlen_k == 0
+        ? 0 : std::max(0, std::min(params.attn_mask[0], actual_seqlen_k));
 
     // Shared Q/K/V LDS uses the compact footprint (lds_size).
     extern __shared__ Element smem[];
@@ -1875,6 +1885,13 @@ inline __device__ void compute_attn_mha_attn_mask_1rowblock(const Params &params
         seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse,
         headdim_split_id, bidb, bidh, bidh, m_block, n_block_min, binfo, params
     );
+    if (mask_actual_seqlen_k == 0) {
+        row_offset_lse = (bidb * params.h + bidh) * params.seqlen_q + m_block * kBlockM;
+        store_empty_k_rows<kBlockM, kHeadDimV, Element, ElementAccum>(
+            params, bidh, headdim_split_id, row_offset_o, row_offset_lse, seqlen_o_stride,
+            binfo.actual_seqlen_q - m_block * kBlockM, kHeadDimV);
+        return;
+    }
 
     // 准备 Q/K/V/O 的 buffer resource
     auto gQ = prepare_for_buffer_load<kHeadDim, Element, false>(reinterpret_cast<Element*>(params.q_ptr) + row_offset_q);
@@ -3832,7 +3849,7 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock_gfx936(const Params &
     const flash::BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
 
     // 处理边界
-    if (m_block * kBlockM >= binfo.actual_seqlen_q || binfo.actual_seqlen_k == 0) return;
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
     // 分配 lds
     extern __shared__ Element smem[];
@@ -3854,6 +3871,12 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock_gfx936(const Params &
     int row_offset_lse;
     int headdim_split_id = 0;
     fwd_prologue_compute_offset<Layout, kBlockM, kBlockN, kHeadDim, kHeadDimV, kHeadDimVOrigin, SplitD, Is_even_MN, false/*Is_PaddingMask*/, Params, decltype(binfo), decltype(row_offset_q)>(seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse, headdim_split_id, bidb, bidh, __bidh, m_block, n_block_min, binfo, params);
+    if (binfo.actual_seqlen_k == 0) {
+        store_empty_k_rows<kBlockM, kHeadDimV, Element, ElementAccum>(
+            params, bidh, headdim_split_id, row_offset_o, row_offset_lse, seqlen_o_stride,
+            binfo.actual_seqlen_q - m_block * kBlockM, kHeadDimV);
+        return;
+    }
     // 根据起始数据偏移量准备 Q/K/V 的 buffer resource 寄存器
     auto gQ = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.q_ptr) + row_offset_q);
     auto gK = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
@@ -4250,7 +4273,7 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock(const Params &params,
     const flash::BlockInfo</*Varlen=*/!Is_even_MN> binfo(params, bidb);
 
     // 处理边界
-    if (m_block * kBlockM >= binfo.actual_seqlen_q || binfo.actual_seqlen_k == 0) return;
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
 
     // 分配 lds
     extern __shared__ Element smem[];
@@ -4272,6 +4295,12 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock(const Params &params,
     int row_offset_lse;
     int headdim_split_id = 0;
     fwd_prologue_compute_offset<Layout, kBlockM, kBlockN, kHeadDim, kHeadDimV, kHeadDimVOrigin, SplitD, Is_even_MN, false/*Is_PaddingMask*/, Params, decltype(binfo), decltype(row_offset_q)>(seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse, headdim_split_id, bidb, bidh, __bidh, m_block, n_block_min, binfo, params);
+    if (binfo.actual_seqlen_k == 0) {
+        store_empty_k_rows<kBlockM, kHeadDimV, Element, ElementAccum>(
+            params, bidh, headdim_split_id, row_offset_o, row_offset_lse, seqlen_o_stride,
+            binfo.actual_seqlen_q - m_block * kBlockM, kHeadDimV);
+        return;
+    }
     // 根据起始数据偏移量准备 Q/K/V 的 buffer resource 寄存器
     auto gQ = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.q_ptr) + row_offset_q);
     auto gK = prepare_for_buffer_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
@@ -4731,7 +4760,7 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock_gfx938(const Params &
     const BlockInfoType binfo(params, bidb);
 
     // 处理边界
-    if (m_block * kBlockM >= binfo.actual_seqlen_q || binfo.actual_seqlen_k == 0) return;
+    if (m_block * kBlockM >= binfo.actual_seqlen_q) return;
     int warp_offset_in_seq_q = m_block * kBlockM + warp_id * WARP_M;
 
     // 分配 lds
@@ -4756,6 +4785,12 @@ inline __device__ void compute_attn_mha_attnmask_1rowblock_gfx938(const Params &
         seqlen_q_stride, seqlen_k_stride, seqlen_v_stride, seqlen_o_stride, row_offset_q, row_offset_k, row_offset_v, row_offset_o, row_offset_lse,
         headdim_split_id, bidb, bidh, bidh, m_block, n_block_min, binfo, params
     );
+    if (binfo.actual_seqlen_k == 0) {
+        store_empty_k_rows<kBlockM, kHeadDimV, Element, ElementAccum>(
+            params, bidh, headdim_split_id, row_offset_o, row_offset_lse, seqlen_o_stride,
+            binfo.actual_seqlen_q - m_block * kBlockM, kHeadDimV);
+        return;
+    }
     // 根据起始数据偏移量准备 Q/K/V 的 buffer resource 寄存器
     auto q_ptr = prepare_for_matrix_load<kHeadDim>(reinterpret_cast<Element*>(params.q_ptr) + row_offset_q);
     auto k_ptr = prepare_for_matrix_load<kHeadDim>(reinterpret_cast<Element*>(params.k_ptr) + row_offset_k);
