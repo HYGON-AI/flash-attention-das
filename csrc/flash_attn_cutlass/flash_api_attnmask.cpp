@@ -256,6 +256,9 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
+    TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
+                "attnmask does not support sliding-window local attention");
+
     // Backward correctness requires masked_value = -inf so that P=0 at masked positions
     TORCH_CHECK(std::isinf(masked_value) && masked_value < 0,
                 "attnmask requires masked_value = -INFINITY for backward pass correctness");
@@ -532,6 +535,9 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     CHECK_SHAPE(attn_mask, batch_size, num_heads, max_seqlen_q, max_seqlen_k);
 
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
+
+    TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
+                "attnmask does not support sliding-window local attention");
 
     // Backward correctness requires masked_value = -inf so that P=0 at masked positions
     TORCH_CHECK(std::isinf(masked_value) && masked_value < 0,
