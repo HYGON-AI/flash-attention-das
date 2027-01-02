@@ -1247,10 +1247,8 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             cu_seqlens_k=cu_seqlens_k.clamp(max= k.shape[0])
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
-        if(q.shape[0]==cu_seqlens_q.shape[0]-1) and torch.all(torch.diff(cu_seqlens_q) == 1).item():
-            max_seqlen_q=1
-        if(k.shape[0]==cu_seqlens_k.shape[0]-1) and torch.all(torch.diff(cu_seqlens_k) == 1).item():
-            max_seqlen_k=1
+        # Keep the caller's length bounds. Reading GPU offsets with .item()
+        # synchronizes the stream and prevents CUDA Graph capture.
         ctx.single_key = (
             max_seqlen_k == 1 and k.size(0) > 0 and q.dtype == torch.float16 and dropout_p == 0
             and s_aux is None and block_table is None and q_descale is k_descale is v_descale is None
