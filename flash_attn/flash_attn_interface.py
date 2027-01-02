@@ -1869,14 +1869,29 @@ def flash_attn_with_mask_func(
         >>> attn_mask[:, :, :, :128] = True
         >>> out = flash_attn_with_mask_func(q, k, v, attn_mask)
     """
-    # Kernel expects bool mask. Convert non-bool:
-    # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
-    # - Float: 0 -> True (attend), -inf -> False (mask out).
-    if attn_mask.dtype != torch.bool:
-        if attn_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
-            attn_mask = (attn_mask != 0)
+    if bias is not None:
+        # The additive-mask+bias kernel expects the mask and bias in the
+        # Q/K/V dtype. Preserve additive float masks; convert boolean/integer
+        # masks to the equivalent 0 / -inf additive representation.
+        integer_mask = attn_mask.dtype in (
+            torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64
+        )
+        if attn_mask.dtype == torch.bool or integer_mask:
+            mask_bool = attn_mask if attn_mask.dtype == torch.bool else (attn_mask != 0)
+            zero = torch.zeros((), dtype=q.dtype, device=q.device)
+            neg_inf = torch.full((), float("-inf"), dtype=q.dtype, device=q.device)
+            attn_mask = torch.where(mask_bool, zero, neg_inf)
         else:
-            attn_mask = (attn_mask == 0)
+            attn_mask = attn_mask.to(dtype=q.dtype)
+    else:
+        # Kernel expects bool mask. Convert non-bool:
+        # - Integer (uint8/int8/...): 1 -> True (attend), 0 -> False (mask out).
+        # - Float: 0 -> True (attend), -inf -> False (mask out).
+        if attn_mask.dtype != torch.bool:
+            if attn_mask.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+                attn_mask = (attn_mask != 0)
+            else:
+                attn_mask = (attn_mask == 0)
     return FlashAttnAttnmaskFunc.apply(
         q,
         k,
