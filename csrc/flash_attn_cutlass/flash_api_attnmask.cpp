@@ -431,7 +431,7 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
         params.s_aux_ptr = nullptr;
     }
 
-    if (seqlen_k > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (use_additive_mask_bias) {
             if (use_attn_bias_only) {
@@ -1016,9 +1016,10 @@ mha_bwd_attnmask(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads x
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    if (seqlen_q > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         run_mha_bwd_attnmask(params, stream);
     } else {
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
