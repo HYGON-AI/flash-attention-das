@@ -1244,11 +1244,15 @@ struct Flash_fwd_kernel_16x64_prefetch_traits_dim64 : public Base {
     static constexpr int kSmemVSize = size(SmemLayoutVsplit{}) * sizeof(Element);
     static constexpr int kSmemSize = kSmemKSize + kSmemVSize;
     
-    using GmemLayoutAtom = Layout<Shape <_32, _8>, Stride< _8, _1>>;
+    // The fully masked tile epilogue must not clear past the end of a head.
+    static constexpr int kGmemThreadsPerRow = kHeadDimV / 8;
+    using GmemLayoutAtom = Layout<Shape<Int<kNThreads / kGmemThreadsPerRow>, Int<kGmemThreadsPerRow>>,
+                                  Stride<Int<kGmemThreadsPerRow>, _1>>;
     using GmemTiledCopyO = decltype(
         make_tiled_copy(Copy_Atom<DefaultCopy, Element>{},
                         GmemLayoutAtom{},
                         Layout<Shape<_1, _8>>{}));  // Val layout, 8 vals per store
+    static_assert(kHeadDimV == decltype(hute::tile_size<1>(GmemTiledCopyO{}))::value);
     using SmemLayoutAtomO = decltype(
         composition(Swizzle<3, 3, 3>{},
                     Layout<Shape<Int<8>, Int<kBlockKSmem>>,

@@ -502,7 +502,7 @@ void run_mha_bwd_hdim32(Flash_bwd_params &params, cudaStream_t stream) {
             /*AtomLayoutMSdP_*/4, /*AtomLayoutNdKV*/4, /*AtomLayoutMdQ*/4, /*Is_V_in_regs_*/false, 
             /*No_double_buffer_*/true, /*Is_Q_in_regs_*/false, /*Share_Q_K_smem_*/true,  T>;
         if (get_device_name() == "gfx936" || get_device_name() == "gfx938"|| get_device_name() == "gfx92a"){
-            run_flash_bwd_separate_seqk_parallel<kernel_traits, false, Is_causal, D32B16DkvTraits<T, true>>(params, stream);
+            run_flash_bwd_separate_seqk_parallel<kernel_traits, Is_dropout, Is_causal, D32B16DkvTraits<T, true>>(params, stream);
         }
         else{
             using kernel_trans_traits = Flash_bwd_kernel_trans_traits<Headdim, /*kBlockM_*/32, /*kBlockN_*/64, /*kNWarps_*/4,
