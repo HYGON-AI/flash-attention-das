@@ -254,6 +254,9 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
         CHECK_SHAPE(attn_mask, batch_size, num_heads, seqlen_q, seqlen_k);
     }
 
+    TORCH_CHECK(!s_aux_.has_value(),
+                "attnmask does not support s_aux because its kernels do not apply attention sinks");
+
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
     TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
@@ -414,20 +417,7 @@ mha_fwd_attnmask(at::Tensor &q,              // batch_size x seqlen_q x num_head
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    // Attention Sinks: set s_aux_ptr
-    if (s_aux_.has_value()) {
-        auto s_aux = s_aux_.value();
-        // s_aux must match Q/K/V dtype (Element type) for mixed precision
-        TORCH_CHECK(s_aux.dtype() == torch::kFloat16 || s_aux.dtype() == torch::kBFloat16,
-                    "s_aux must have dtype float16 or bfloat16 (to match Q/K/V). Got: ", s_aux.dtype());
-        TORCH_CHECK(num_heads <= 64, "Attention Sinks only supports up to 64 heads (shared memory limit), got ", num_heads);
-        CHECK_DEVICE(s_aux);
-        CHECK_SHAPE(s_aux, num_heads);
-        CHECK_CONTIGUOUS(s_aux);
-        params.s_aux_ptr = s_aux.data_ptr();
-    } else {
-        params.s_aux_ptr = nullptr;
-    }
+    params.s_aux_ptr = nullptr;
 
     if (seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -555,6 +545,9 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
     CHECK_SHAPE(cu_seqlens_q, batch_size + 1);
     CHECK_SHAPE(cu_seqlens_k, batch_size + 1);
 
+    TORCH_CHECK(!s_aux_.has_value(),
+                "attnmask does not support s_aux because its kernels do not apply attention sinks");
+
     check_seqused_k(seqused_k, batch_size, q.device());
 
     at::Tensor q_padded, k_padded, v_padded;
@@ -660,21 +653,7 @@ mha_varlen_fwd_attnmask(at::Tensor &q,              // total_q x num_heads x hea
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    // Attention Sinks: set s_aux_ptr
-    if (s_aux_.has_value()) {
-        auto s_aux = s_aux_.value();
-        // s_aux must match Q/K/V dtype (Element type) for mixed precision
-        TORCH_CHECK(s_aux.dtype() == torch::kFloat16 || s_aux.dtype() == torch::kBFloat16,
-                    "s_aux must have dtype float16 or bfloat16 (to match Q/K/V). Got: ", s_aux.dtype());
-        TORCH_CHECK(num_heads <= 64,
-                    "Attention Sinks only supports up to 64 heads (shared memory limit), got ", num_heads);
-        CHECK_DEVICE(s_aux);
-        CHECK_SHAPE(s_aux, num_heads);
-        CHECK_CONTIGUOUS(s_aux);
-        params.s_aux_ptr = s_aux.data_ptr();
-    } else {
-        params.s_aux_ptr = nullptr;
-    }
+    params.s_aux_ptr = nullptr;
 
     if (max_seqlen_q > 0 && max_seqlen_k > 0 && total_q > 0 && total_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
