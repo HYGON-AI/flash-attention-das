@@ -2594,7 +2594,7 @@ def flash_attn_with_kvcache(
         q: (batch_size, seqlen, nheads, headdim)
         k_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no block_table,
             or (num_blocks, page_block_size, nheads_k, headdim) if there's a block_table (i.e. paged KV cache)
-            page_block_size must be a multiple of 256.
+            CUTLASS direct paged attention requires page_block_size of 64 or 128 tokens.
         v_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no block_table,
             or (num_blocks, page_block_size, nheads_k, headdim) if there's a block_table (i.e. paged KV cache)
         k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
@@ -2752,11 +2752,11 @@ def vllm_flash_attn_with_kvcache(
 
     Arguments:
         q: (batch_size, seqlen, nheads, headdim)
-        k_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no block_table,
-            or (num_blocks, page_block_size, nheads_k, headdim) if there's a block_table (i.e. paged KV cache)
-            page_block_size must be a multiple of 256.
-        v_cache: (batch_size_cache, seqlen_cache, nheads_k, headdim) if there's no block_table,
-            or (num_blocks, page_block_size, nheads_k, headdim) if there's a block_table (i.e. paged KV cache)
+        k_cache, v_cache: Paged KV caches with 64 or 128 tokens per page.
+        layout: For B pages, H KV heads, S tokens per page and head dimension D,
+            0 (custom) uses K [B, H, S, D] and V [B, H, D, S],
+            1 (BHSD) uses [B, H, S, D] for both, and
+            2 (BSHD) uses [B, S, H, D] for both.
         k [optional]: (batch_size, seqlen_new, nheads_k, headdim). If not None, we concatenate
             k with k_cache, starting at the indices specified by cache_seqlens.
         v [optional]: (batch_size, seqlen_new, nheads_k, headdim). Similar to k.
@@ -2797,6 +2797,10 @@ def vllm_flash_attn_with_kvcache(
     """
     assert k_cache.stride(-1) == 1, "k_cache must have contiguous last dimension"
     assert v_cache.stride(-1) == 1, "v_cache must have contiguous last dimension"
+    if layout in (0, 1, 2) and k_cache.ndim == 4:
+        page_size = k_cache.shape[1 if layout == 2 else 2]
+        if page_size not in (64, 128):
+            raise RuntimeError(f"Direct PA requires 64-token or 128-token pages, got {page_size}")
     q, k, v = [maybe_contiguous(x) for x in (q, k, v)]
     if softmax_scale is None:
         softmax_scale = q.shape[-1] ** (-0.5)
