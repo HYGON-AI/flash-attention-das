@@ -90,7 +90,6 @@ void run_flash_fwd_attnmask(Flash_fwd_params_attnmask &params, cudaStream_t stre
                 BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
                     ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
                         SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                            constexpr bool Is_local = false;
                             auto kernel = &flash_fwd_attnmask_kernel<Kernel_traits,
                                 Is_dropout && !Is_softcap, Is_causal, Is_local && !Is_causal, Has_alibi,
                                 IsEvenMNConst && IsEvenKConst && !Is_local && !ReturnSoftmaxConst && Kernel_traits::kHeadDim <= 128,
@@ -129,7 +128,6 @@ void run_flash_fwd_attnmask_bias(Flash_fwd_params_attnmask &params, cudaStream_t
                 BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
                     ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
                         SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                            constexpr bool Is_local = false;
                             auto kernel = &flash_fwd_attnmask_bias_kernel<Kernel_traits,
                                 /*Is_dropout=*/false, Is_causal, Is_local && !Is_causal, Has_alibi,
                                 IsEvenMNConst && IsEvenKConst && !Is_local && !ReturnSoftmaxConst && Kernel_traits::kHeadDim <= 128,
@@ -168,7 +166,6 @@ void run_flash_fwd_attnmask_additive(Flash_fwd_params_attnmask &params, cudaStre
                 BOOL_SWITCH(return_softmax, ReturnSoftmaxConst, [&] {
                     ALIBI_SWITCH(params.alibi_slopes_ptr != nullptr, Has_alibi, [&] {
                         SOFTCAP_SWITCH(params.softcap > 0.0, Is_softcap, [&] {
-                            constexpr bool Is_local = false;
                             auto kernel = &flash_fwd_attnmask_additive_kernel<Kernel_traits,
                                 /*Is_dropout=*/false, Is_causal, Is_local && !Is_causal, Has_alibi,
                                 IsEvenMNConst && IsEvenKConst && !Is_local && !ReturnSoftmaxConst && Kernel_traits::kHeadDim <= 128,
