@@ -1105,7 +1105,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
         params.s_aux_ptr = nullptr;
     }
 
-    if (seqlen_k > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         auto stream = at::cuda::getCurrentCUDAStream().stream();
         if (!is_mla) {
             params.needs_backward = needs_backward;
@@ -1114,7 +1114,7 @@ mha_fwd_impl(at::Tensor &q,         // batch_size x seqlen_q x num_heads x head_
             run_mha_fwd_mla(params, stream);
         }
     } else {
-        // If seqlen_k == 0, then we have an empty tensor. We need to set the output to 0.
+        // Empty Q has no rows. With empty K every query is fully masked.
         out.zero_();
         softmax_lse.fill_(std::numeric_limits<float>::infinity());
     }
@@ -1966,10 +1966,10 @@ mha_bwd(const at::Tensor &dout,  // batch_size x seqlen_q x num_heads, x head_si
     }
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
-    if (seqlen_q > 0) {
+    if (seqlen_q > 0 && seqlen_k > 0) {
         launch(params, stream);
     } else {
-        // If seqlen_q == 0, then we have an empty tensor. We need to set the output to 0.
+        dq.zero_();
         dk_expanded.zero_();
         dv_expanded.zero_();
         softmax_d.zero_();
