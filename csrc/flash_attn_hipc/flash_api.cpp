@@ -1134,6 +1134,8 @@ fwd_attn_mask(at::Tensor &q,
                 "fwd_attn_mask does not support dropout, p_dropout must be 0, but got ", p_dropout);
     TORCH_CHECK(!return_softmax,
                 "fwd_attn_mask does not support return_softmax.");
+    TORCH_CHECK(window_size_left < 0 && window_size_right < 0,
+                "fwd_attn_mask does not support sliding-window local attention.");
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 
     if (window_size_left >= seqlen_k) { window_size_left = -1; }

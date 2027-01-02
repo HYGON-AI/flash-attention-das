@@ -1065,7 +1065,7 @@ void run_mha_fwd_attnmask_portable_(Flash_fwd_params_attnmask &params, hipStream
     const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
-    const bool is_swa = (params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal;
+    const bool is_swa = false;
 
     constexpr bool IsDropout=false;
     BOOL_SWITCH(is_even_MN, IsEvenMN, [&] {
@@ -1119,7 +1119,7 @@ void run_mha_fwd_attnmask_gfx936_(Flash_fwd_params_attnmask &params, hipStream_t
     const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
-    const bool is_swa = (params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal;
+    const bool is_swa = false;
 
     constexpr bool IsDropout=false;
     BOOL_SWITCH(is_even_MN, IsEvenMN, [&] {
@@ -1176,7 +1176,7 @@ void run_mha_fwd_attnmask_gfx938_(Flash_fwd_params_attnmask &params, hipStream_t
     auto& instance = DeviceProperties<Kernel_traits, FAFUNC::FORWARD, true/*MLS_Enabled*/>::GetInstance();
     params.cu_count = instance.cu_count;
     size_t smem_size = instance.lds_size;
-    const bool is_swa = ((params.window_size_left >= 0 || params.window_size_right >= 0) && !Is_causal);
+    const bool is_swa = false;
 
     int num_m_block = (params.seqlen_q + Kernel_traits::kBlockM - 1) / Kernel_traits::kBlockM;
     dim3 grid(num_m_block, params.h, params.b);

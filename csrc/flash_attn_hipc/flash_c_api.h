@@ -288,6 +288,8 @@ inline void attnmask_check_common(Flash_fwd_params_attnmask &params) {
     // request into a different operation.
     attnmask_require(params.p_dropout == 1.f, "attnmask does not support dropout");
     attnmask_require(params.p_ptr == nullptr, "attnmask does not support return_softmax");
+    attnmask_require(params.window_size_left < 0 && params.window_size_right < 0,
+                     "attnmask does not support sliding-window local attention");
     if (params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr) {
         params.is_seqlens_k_cumulative = true;
     }
