@@ -291,7 +291,10 @@ inline bool attnmask_prepare(Flash_fwd_params_attnmask &params) {
     // request into a different operation.
     attnmask_require(params.p_dropout == 1.f, "attnmask does not support dropout");
     attnmask_require(params.p_ptr == nullptr, "attnmask does not support return_softmax");
-    attnmask_require(params.window_size_left < 0 && params.window_size_right < 0,
+    // Accept both raw causal windows and the normalized form from set_params_fprop.
+    const bool causal_window = params.is_causal && params.window_size_right == 0 &&
+        (params.window_size_left < 0 || params.window_size_left >= params.seqlen_k);
+    attnmask_require((params.window_size_left < 0 && params.window_size_right < 0) || causal_window,
                      "attnmask does not support sliding-window local attention");
     if (params.b == 0 || params.seqlen_q == 0) return false;
     if (params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr) {
@@ -333,7 +336,7 @@ static bool attnmask_try_strided(Flash_fwd_params_attnmask& params,
     if (!use_additive && params.additive_mask_ptr != nullptr) return false;
     const int arch_id = attnmask_arch_id();
     if ((arch_id != 936 && arch_id != 938) || params.d != 32 || params.layout != 1 ||
-        params.is_causal || params.p_dropout != 0.f || params.p_ptr != nullptr ||
+        params.is_causal || params.p_dropout != 1.f || params.p_ptr != nullptr ||
         params.cu_seqlens_q != nullptr || params.cu_seqlens_k != nullptr ||
         params.alibi_slopes_ptr != nullptr || params.s_aux_ptr != nullptr ||
         params.softcap != 0.f || params.window_size_left >= 0 || params.window_size_right >= 0 ||

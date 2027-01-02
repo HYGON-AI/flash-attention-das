@@ -2978,15 +2978,34 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
     const int total_q = cu_seqlens_q[-1].item<int>();
     const int total_k = cu_seqlens_k[-1].item<int>();
 
-    // Empty gradients can be filled without inferring either packed head count.
-    if (max_seqlen_q <= 0 || max_seqlen_k <= 0 || total_q <= 0 || total_k <= 0) {
+    TORCH_CHECK(total_q >= 0 && total_k >= 0 && max_seqlen_q >= 0 && max_seqlen_k >= 0,
+                "BHSD varlen lengths must be nonnegative");
+    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
+    const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
+    if (max_seqlen_q == 0 || max_seqlen_k == 0 || total_q == 0 || total_k == 0) {
+        // Packed Q loses the head count when empty. LSE retains [heads, total_q].
+        TORCH_CHECK(softmax_lse.dim() == 2 && softmax_lse.size(0) > 0 &&
+                    softmax_lse.size(1) == total_q && q.size(0) == softmax_lse.size(0) * total_q,
+                    "Expected BHSD softmax_lse with shape [num_heads, total_q] matching packed Q");
+        auto check_grad = [](const c10::optional<at::Tensor> &grad, const at::Tensor &input,
+                             const char *name) {
+            if (!grad.has_value()) return;
+            TORCH_CHECK(grad->sizes() == input.sizes() && grad->device() == input.device() &&
+                        grad->scalar_type() == input.scalar_type(),
+                        name, " must match the input shape, device and dtype");
+        };
+        check_grad(dq_, q, "dq");
+        check_grad(dk_, k, "dk");
+        check_grad(dv_, v, "dv");
+        auto softmax_d = at::zeros({batch_size, softmax_lse.size(0), seqlen_q_rounded},
+                                   q.options().dtype(at::kFloat));
         at::Tensor dq = dq_.has_value() ? dq_.value() : torch::empty_like(q);
         at::Tensor dk = dk_.has_value() ? dk_.value() : torch::empty_like(k);
         at::Tensor dv = dv_.has_value() ? dv_.value() : torch::empty_like(v);
         dq.zero_();
         dk.zero_();
         dv.zero_();
-        return {dq, dk, dv, torch::zeros_like(softmax_lse)};
+        return {dq, dk, dv, softmax_d};
     }
 
     const int num_heads = packed_bhsd_num_heads(q, total_q, "Q");
@@ -3004,10 +3023,8 @@ mha_varlen_bwd_bhsd(const at::Tensor &dout,  // total_q_heads x head_size, total
 
 
     TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
-    auto round_multiple = [](int x, int m) { return (x + m - 1) / m * m; };
     const int head_size_rounded = round_multiple(head_size, bwd_headdim_granularity);
     const int head_size_value_rounded = round_multiple(head_size_value, bwd_headdim_granularity);
-    const int seqlen_q_rounded = round_multiple(max_seqlen_q, 128);
     const int seqlen_k_rounded = round_multiple(max_seqlen_k, 128);
     if (softcap > 0.f) { TORCH_CHECK(p_dropout == 0.f, "Softcapping does not support dropout for now"); }
 

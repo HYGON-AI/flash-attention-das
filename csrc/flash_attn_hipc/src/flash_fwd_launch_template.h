@@ -1062,7 +1062,6 @@ void run_mha_fwd_attnmask_portable_(Flash_fwd_params_attnmask &params, hipStream
     dim3 grid(num_m_block, params.h, params.b);
 
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
     const bool is_swa = false;
@@ -1116,7 +1115,6 @@ void run_mha_fwd_attnmask_gfx936_(Flash_fwd_params_attnmask &params, hipStream_t
     }
 
     const bool is_even_MN = params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
     const bool is_swa = false;
@@ -1186,7 +1184,6 @@ void run_mha_fwd_attnmask_gfx938_(Flash_fwd_params_attnmask &params, hipStream_t
 
     const bool is_varlen = params.cu_seqlens_q != nullptr && params.cu_seqlens_k != nullptr;
     const bool is_even_MN = !is_varlen && params.seqlen_k % Kernel_traits::kBlockN == 0 && params.seqlen_q % Kernel_traits::kBlockM == 0;
-    const bool is_dropout = params.p_dropout > 0.0f;
     const bool return_softmax = params.p_ptr != nullptr;
     const bool has_alibi = params.alibi_slopes_ptr != nullptr;
     const bool needs_extra_mask = !is_even_MN && (!is_varlen || params.cu_seqlens_q != params.cu_seqlens_k);
@@ -1226,7 +1223,7 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
             if constexpr (Headdim == 32 && Use_additive_mask && Use_attn_bias && !Use_mask && !Is_causal) {
                 if (params.seqlen_q == 49 && params.seqlen_k == 49 && params.layout == 1 &&
                     params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr &&
-                    params.p_dropout == 0.f && params.p_ptr == nullptr &&
+                    params.p_dropout == 1.f && params.p_ptr == nullptr &&
                     params.alibi_slopes_ptr == nullptr && params.s_aux_ptr == nullptr &&
                     params.softcap == 0.f && params.window_size_left < 0 &&
                     params.window_size_right < 0) {
@@ -1244,7 +1241,7 @@ void run_mha_fwd_attnmask_impl_(Flash_fwd_params_attnmask &params, hipStream_t s
                         // A 64-row tile increases parallelism on small inference grids.
                         const uint64_t row_ctas = static_cast<uint64_t>(params.b) * params.h *
                             ((params.seqlen_q + 127) / 128);
-                        if (row_ctas <= 64 && params.p_dropout == 0.f &&
+                        if (row_ctas <= 64 && params.p_dropout == 1.f &&
                             params.cu_seqlens_q == nullptr && params.cu_seqlens_k == nullptr) {
                             run_mha_fwd_attnmask_portable_<T, Headdim, HeaddimV, Is_causal,
                                 Use_mask, Use_additive_mask, Use_attn_bias, 16>(params, stream);
