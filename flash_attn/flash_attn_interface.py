@@ -1132,12 +1132,16 @@ class FlashAttnFunc(torch.autograd.Function):
         if softmax_scale is None:
             softmax_scale = q.shape[-1] ** (-0.5)
         head_size_og = q.size(3)
-        if not (head_size_og == v.size(3) or (head_size_og == 192 and v.size(3) == 128)):
+        head_size_v_og = v.size(3)
+        if not (head_size_og == head_size_v_og or (head_size_og == 192 and head_size_v_og == 128)):
             raise ValueError("FlashAttention forward only supports equal Q/K and V head dimensions or Q/K=192 and V=128")
-        if head_size_og % 8 != 0:
-            q = torch.nn.functional.pad(q, [0, 8 - head_size_og % 8])
-            k = torch.nn.functional.pad(k, [0, 8 - head_size_og % 8])
-            v = torch.nn.functional.pad(v, [0, 8 - head_size_og % 8])
+        qk_pad = (-head_size_og) % 8
+        v_pad = (-head_size_v_og) % 8
+        if qk_pad:
+            q = torch.nn.functional.pad(q, [0, qk_pad])
+            k = torch.nn.functional.pad(k, [0, qk_pad])
+        if v_pad:
+            v = torch.nn.functional.pad(v, [0, v_pad])
         out_padded, softmax_lse, S_dmask, rng_state = _wrapped_flash_attn_forward(
             q,
             k,
@@ -1171,7 +1175,11 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.deterministic = deterministic
             ctx.bhsd = bhsd
             ctx.qk_headdim = head_size_og
-        out = out_padded[..., :head_size_og]
+            ctx.v_headdim = head_size_v_og
+        # Q/K and V may have different head dimensions (MLA uses 192/128).
+        # The output follows V's dimension, while Q/K and their gradients keep
+        # the Q/K dimension.
+        out = out_padded[..., :head_size_v_og]
         return out if not return_softmax else (out, softmax_lse, S_dmask)
 
     @staticmethod
@@ -1182,6 +1190,7 @@ class FlashAttnFunc(torch.autograd.Function):
                 dv = _single_key_dv(dout.transpose(1, 2), v.transpose(1, 2), softmax_lse).transpose(1, 2)
             else:
                 dv = _single_key_dv(dout, v, softmax_lse)
+            dv = dv[..., :ctx.v_headdim]
             return (torch.zeros_like(q[..., :ctx.qk_headdim]), torch.zeros_like(k[..., :ctx.qk_headdim]), dv) + (None,) * 11
         dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
         _wrapped_flash_attn_backward(
